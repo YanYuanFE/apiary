@@ -531,6 +531,7 @@ export function App() {
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
   const refreshSeqRef = useRef(0);
   const [authTargetId, setAuthTargetId] = useState<string | null>(null);
+  const [authTargetProviderOverride, setAuthTargetProviderOverride] = useState<string | null>(null);
   const [authTab, setAuthTab] = useState<"oauth" | "import">("oauth");
   const [authUrl, setAuthUrl] = useState("");
   const [authUserCode, setAuthUserCode] = useState("");
@@ -542,9 +543,8 @@ export function App() {
 
   // Form states
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogData | null>(null);
-  const [newHiveId, setNewHiveId] = useState("");
+  const [newHiveLabel, setNewHiveLabel] = useState("");
   const [newHiveProvider, setNewHiveProvider] = useState("claude_code");
-  const [newHiveEmail, setNewHiveEmail] = useState("");
   const [newHiveEgress, setNewHiveEgress] = useState("");
   const [newHiveConcurrency, setNewHiveConcurrency] = useState("2");
   const [newHiveModelMode, setNewHiveModelMode] = useState<"all" | "custom">("all");
@@ -747,9 +747,8 @@ export function App() {
   }, [deleteTarget, hives]);
 
   function resetCreateHiveForm() {
-    setNewHiveId("");
+    setNewHiveLabel("");
     setNewHiveProvider("claude_code");
-    setNewHiveEmail("");
     setNewHiveEgress("");
     setNewHiveConcurrency("2");
     setNewHiveModelMode("all");
@@ -759,7 +758,7 @@ export function App() {
   }
 
   async function handleCreateHive() {
-    if (!newHiveId.trim() || submitting) return;
+    if (submitting) return;
     const rawConc = newHiveConcurrency.trim() || "2";
     const parsedConc = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
     if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
@@ -792,9 +791,7 @@ export function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          id: newHiveId.trim(),
-          label: newHiveId.trim(),
-          email: newHiveEmail.trim(),
+          label: newHiveLabel.trim(),
           egress_node_id: newHiveEgress.trim(),
           tz: boundNode?.timezone || "",
           lang: boundNode?.lang || "",
@@ -804,12 +801,20 @@ export function App() {
         }),
       });
       if (res.ok) {
-        const createdId = newHiveId.trim();
+        const created = (await res.json().catch(() => ({}))) as {
+          account?: { id?: string; provider?: string };
+        };
+        const createdId = created.account?.id ?? "";
+        const createdProvider = created.account?.provider ?? newHiveProvider;
         resetCreateHiveForm();
         setHiveDialogOpen(false);
-        toast.success(`已创建账号实例 ${createdId}，请继续完成 Claude 账号登录授权。`);
-        openAuthDialog(createdId);
+        toast.success(
+          `已创建账号实例 ${createdId}，请继续完成 ${providerLabel(createdProvider)} 账号登录授权。`,
+        );
         await refreshAll();
+        if (createdId) {
+          openAuthDialog(createdId, createdProvider);
+        }
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         toast.error(err.error ?? "创建账号实例失败。");
@@ -970,10 +975,13 @@ export function App() {
   }
 
   const authTargetProvider =
-    hives.find((h) => h.id === authTargetId)?.provider ?? "claude_code";
+    authTargetProviderOverride ??
+    hives.find((h) => h.id === authTargetId)?.provider ??
+    "claude_code";
 
-  function openAuthDialog(id: string) {
+  function openAuthDialog(id: string, explicitProvider?: string) {
     setAuthTargetId(id);
+    setAuthTargetProviderOverride(explicitProvider ?? null);
     setAuthTab("oauth");
     setAuthUrl("");
     setAuthUserCode("");
@@ -1743,30 +1751,17 @@ export function App() {
                             <SelectItem value="agy">
                               Antigravity TUI（Google agy 交互订阅）
                             </SelectItem>
-                            <SelectItem value="gemini" disabled>
-                              Google Gemini CLI（即将支持）
-                            </SelectItem>
                           </SelectContent>
                         </Select>
                       </div>
 
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <div className="space-y-1.5">
-                          <label className="text-[13px] font-medium">实例标识</label>
-                          <Input
-                            value={newHiveId}
-                            onChange={(e) => setNewHiveId(e.target.value)}
-                            placeholder="例如 claude-pro-01"
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-[13px] font-medium">订阅邮箱（可选）</label>
-                          <Input
-                            value={newHiveEmail}
-                            onChange={(e) => setNewHiveEmail(e.target.value)}
-                            placeholder="留空可在 OAuth 后自动识别"
-                          />
-                        </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">备注名称（可选）</label>
+                        <Input
+                          value={newHiveLabel}
+                          onChange={(e) => setNewHiveLabel(e.target.value)}
+                          placeholder="留空自动生成，账号邮箱将在登录授权后自动识别"
+                        />
                       </div>
 
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1854,7 +1849,6 @@ export function App() {
                         variant="accent"
                         disabled={
                           submitting ||
-                          !newHiveId.trim() ||
                           (newHiveModelMode === "custom" &&
                             newHiveModels.length === 0 &&
                             !newHiveCustomInput.trim())

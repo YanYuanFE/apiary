@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -779,14 +781,12 @@ func main() {
 				{"id": string(provider.ProviderCodex), "name": "OpenAI Codex（ChatGPT Plus / Pro 订阅）", "supported": true},
 				{"id": string(provider.ProviderGrok), "name": "Grok Build（SuperGrok / X Premium+ 订阅）", "supported": true},
 				{"id": string(provider.ProviderAgy), "name": "Antigravity TUI（Google agy 交互订阅）", "supported": true},
-				{"id": string(provider.ProviderGemini), "name": "Google Gemini CLI（即将支持）", "supported": false},
 			},
 			"models": map[string]any{
 				string(provider.ProviderClaudeCode): claudeModels,
 				string(provider.ProviderCodex):      provider.BuiltinModels(provider.ProviderCodex),
 				string(provider.ProviderGrok):       provider.BuiltinModels(provider.ProviderGrok),
 				string(provider.ProviderAgy):        provider.BuiltinModels(provider.ProviderAgy),
-				string(provider.ProviderGemini):     provider.BuiltinModels(provider.ProviderGemini),
 			},
 		})
 	})
@@ -851,9 +851,31 @@ func main() {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
+			if req.Provider == "" {
+				req.Provider = provider.ProviderClaudeCode
+			}
+			switch req.Provider {
+			case provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy:
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的订阅平台: " + string(req.Provider)})
+				return
+			}
+			req.ID = strings.TrimSpace(req.ID)
+			if req.ID == "" {
+				var rnd [4]byte
+				_, _ = rand.Read(rnd[:])
+				pfx := string(req.Provider)
+				if req.Provider == provider.ProviderClaudeCode {
+					pfx = "claude"
+				}
+				req.ID = pfx + "-" + hex.EncodeToString(rnd[:])
+			}
 			if !isValidResourceID(req.ID) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hive id: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"})
 				return
+			}
+			if strings.TrimSpace(req.Label) == "" {
+				req.Label = req.ID
 			}
 			req.GroupID = strings.TrimSpace(req.GroupID)
 			if !isValidGroupID(req.GroupID) {
@@ -866,15 +888,6 @@ func main() {
 			}
 			if req.EgressNodeID != "" && !isValidResourceID(req.EgressNodeID) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress_node_id"})
-				return
-			}
-			if req.Provider == "" {
-				req.Provider = provider.ProviderClaudeCode
-			}
-			switch req.Provider {
-			case provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy:
-			default:
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的订阅平台: " + string(req.Provider)})
 				return
 			}
 			normalizedModels, err := provider.NormalizeModelList(req.AllowedModels)
