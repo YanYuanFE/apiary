@@ -44,6 +44,13 @@ func RequiresEgressProxy(p ProviderName) bool {
 	return p == ProviderClaudeCode
 }
 
+// UsesContainer reports whether accounts of provider p run inside a dedicated per-account Docker container.
+// Only Claude Code uses per-account Docker containers + netd isolation; other providers (codex, grok, agy)
+// run directly in-process on the host (matching Magpie's architecture).
+func UsesContainer(p ProviderName) bool {
+	return p == ProviderClaudeCode
+}
+
 // NativeProtocol returns the primary wire protocol spoken by each Hive Worker.
 // Requests arriving on another protocol are translated via the gateway's Canonical IR.
 func (p ProviderName) NativeProtocol() Protocol {

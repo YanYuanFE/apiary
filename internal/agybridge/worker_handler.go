@@ -28,7 +28,8 @@ const (
 // Config configures an Agy TUI Hive Worker.
 type Config struct {
 	AgyBin      string // path to official `agy` binary (>= 1.5.19)
-	HomeDir     string // per-account isolated agy HOME (mounted volume)
+	HomeDir     string // per-account isolated agy HOME
+	ProxyURL    string // optional HTTP/SOCKS5 proxy URL when running in-process on host
 	MaxActive   int
 	StartWait   time.Duration
 	TurnTimeout time.Duration
@@ -207,7 +208,11 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 	cmd := exec.CommandContext(ctx, h.cfg.AgyBin, args...)
 	cmd.Dir = workDir
-	cmd.Env = AgyEnv(h.cfg.HomeDir, os.Environ())
+	env := AgyEnv(h.cfg.HomeDir, os.Environ())
+	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
+		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+	}
+	cmd.Env = env
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 50, Cols: 200})
 	if err != nil {

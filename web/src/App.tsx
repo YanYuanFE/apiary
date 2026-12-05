@@ -310,10 +310,18 @@ interface StagedRuntime {
   active: boolean;
 }
 
+interface RuntimeToolSummary {
+  tool: string;
+  staged_count: number;
+  active_version: string;
+  host_bin: string;
+}
+
 interface RuntimesData {
   runtimes_dir: string;
   active_claude_bin: string;
   default_abi: string;
+  tools?: RuntimeToolSummary[];
   items: StagedRuntime[];
 }
 
@@ -547,10 +555,6 @@ export function App() {
   const [newHiveProvider, setNewHiveProvider] = useState("claude_code");
   const [newHiveEgress, setNewHiveEgress] = useState("");
   const [newHiveConcurrency, setNewHiveConcurrency] = useState("2");
-  const [newHiveModelMode, setNewHiveModelMode] = useState<"all" | "custom">("all");
-  const [newHiveModels, setNewHiveModels] = useState<string[]>([]);
-  const [newHiveCustomInput, setNewHiveCustomInput] = useState("");
-  const [newHiveCustomTouched, setNewHiveCustomTouched] = useState(false);
   const [concurrencyTarget, setConcurrencyTarget] = useState<HiveAccount | null>(null);
   const [concurrencyValue, setConcurrencyValue] = useState("2");
   const [modelsTarget, setModelsTarget] = useState<HiveAccount | null>(null);
@@ -736,10 +740,11 @@ export function App() {
     });
   }, [guardEvents, guardFilter, guardSearch]);
 
-  const availableClaudeModels = useMemo<ModelOption[]>(() => {
-    const list = modelCatalog?.models?.claude_code;
-    return list && list.length > 0 ? list : FALLBACK_CLAUDE_MODELS;
-  }, [modelCatalog]);
+  function modelsForProvider(prov: string): ModelOption[] {
+    const list = modelCatalog?.models?.[prov];
+    if (list && list.length > 0) return list;
+    return prov === "claude_code" ? FALLBACK_CLAUDE_MODELS : [];
+  }
 
   const liveDeleteTarget = useMemo<HiveAccount | null>(() => {
     if (!deleteTarget) return null;
@@ -751,10 +756,6 @@ export function App() {
     setNewHiveProvider("claude_code");
     setNewHiveEgress("");
     setNewHiveConcurrency("2");
-    setNewHiveModelMode("all");
-    setNewHiveModels([]);
-    setNewHiveCustomInput("");
-    setNewHiveCustomTouched(false);
   }
 
   async function handleCreateHive() {
@@ -764,25 +765,6 @@ export function App() {
     if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
       toast.error("单号并发上限需填写 0（不限）至 20 之间的整数。");
       return;
-    }
-    let finalModels: string[] = [];
-    if (newHiveModelMode === "custom") {
-      const merged = [...newHiveModels];
-      if (newHiveCustomInput.trim()) {
-        const parsed = parseCustomModelTokens(newHiveCustomInput);
-        if (parsed.error) {
-          toast.error(parsed.error);
-          return;
-        }
-        for (const id of parsed.ids) {
-          if (!merged.includes(id)) merged.push(id);
-        }
-      }
-      if (merged.length === 0) {
-        toast.error("选择「仅接入指定模型」时请至少勾选一个模型，或切回「全部可用模型」。");
-        return;
-      }
-      finalModels = merged;
     }
     setSubmitting(true);
     try {
@@ -797,7 +779,7 @@ export function App() {
           lang: boundNode?.lang || "",
           provider: newHiveProvider,
           max_active_concurrency: parsedConc,
-          allowed_models: finalModels,
+          allowed_models: [],
         }),
       });
       if (res.ok) {
@@ -1093,7 +1075,11 @@ export function App() {
       });
       const data = (await res.json().catch(() => ({}))) as { container?: string; error?: string };
       if (res.ok) {
-        toast.success(`实例 ${id} 已重新拉起隔离容器 ${data.container ?? ""}`);
+        toast.success(
+          String(data.container ?? "").startsWith("local:")
+            ? `实例 ${id} 已启动进程内运行时`
+            : `实例 ${id} 已重新拉起隔离容器 ${data.container ?? ""}`,
+        );
         await refreshAll();
       } else {
         toast.error(data.error ?? "重新拉起实例失败。");
@@ -1344,16 +1330,18 @@ export function App() {
     }
   }
 
-  async function handleStageRuntime() {
+  async function handleStageRuntime(overrideTool?: string, overrideVersion?: string) {
     if (submitting) return;
+    const tool = overrideTool ?? newRuntimeTool;
+    const version = overrideVersion ?? (newRuntimeVersion.trim() || "latest");
     setSubmitting(true);
     try {
       const res = await fetch("/api/v1/runtimes/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          tool: newRuntimeTool,
-          version: newRuntimeVersion.trim() || "latest",
+          tool,
+          version,
           abi: newRuntimeAbi,
           activate: true,
         }),
@@ -1365,7 +1353,7 @@ export function App() {
       if (res.ok && data.staged) {
         setRuntimeDialogOpen(false);
         toast.success(
-          `已下载并设为默认：${data.staged.tool ?? newRuntimeTool} ${data.staged.version} (${data.staged.abi})，点击「生效并重启」即可切到运行中实例。`,
+          `已就绪并设为默认：${data.staged.tool ?? tool} ${data.staged.version} (${data.staged.abi})，点击「生效并重启」即可切到运行中实例。`,
         );
         await refreshAll();
       } else {
@@ -1812,27 +1800,9 @@ export function App() {
                           代理池暂无节点，可先创建实例再到「出口代理池」添加静态代理。
                         </p>
                       )}
-
-                      <ModelScopePicker
-                        mode={newHiveModelMode}
-                        onModeChange={(m) => {
-                          setNewHiveModelMode(m);
-                          if (m === "custom" && newHiveModels.length === 0 && !newHiveCustomTouched) {
-                            setNewHiveCustomTouched(true);
-                            setNewHiveModels(
-                              availableClaudeModels.filter(isProPresetModel).map((x) => x.id)
-                            );
-                          }
-                        }}
-                        chosen={newHiveModels}
-                        onChosenChange={(next) => {
-                          setNewHiveCustomTouched(true);
-                          setNewHiveModels(next);
-                        }}
-                        pendingInput={newHiveCustomInput}
-                        onPendingInputChange={setNewHiveCustomInput}
-                        catalog={availableClaudeModels}
-                      />
+                      <p className="text-xs text-[var(--muted-foreground)]">
+                        新建实例默认接入该订阅支持的全部模型；完成登录授权后可在实例列表中按需限制模型范围。
+                      </p>
                     </div>
                     <DialogFooter>
                       <Button
@@ -1847,12 +1817,7 @@ export function App() {
                       </Button>
                       <Button
                         variant="accent"
-                        disabled={
-                          submitting ||
-                          (newHiveModelMode === "custom" &&
-                            newHiveModels.length === 0 &&
-                            !newHiveCustomInput.trim())
-                        }
+                        disabled={submitting}
                         onClick={() => void handleCreateHive()}
                       >
                         {submitting ? "创建中..." : "确认创建"}
@@ -2424,13 +2389,13 @@ export function App() {
                           {h.container_running ? (
                             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-emerald-700">
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
-                              运行中
+                              {h.provider === "claude_code" ? "容器运行中" : "进程运行中"}
                             </span>
                           ) : (
                             h.status === "READY" && (
                               <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-amber-700">
                                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-                                容器离线
+                                {h.provider === "claude_code" ? "容器离线" : "未运行"}
                               </span>
                             )
                           )}
@@ -2896,7 +2861,66 @@ export function App() {
           {/* RUNTIMES */}
           {section === "runtimes" && (
             <div className="space-y-6">
-              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                {[
+                  {
+                    id: "claude",
+                    title: "Claude Code (claude)",
+                    desc: "Anthropic 官方二进制",
+                    actionLabel: "拉取最新版",
+                  },
+                  {
+                    id: "grok",
+                    title: "Grok Build (grok)",
+                    desc: "xAI 原生静态二进制",
+                    actionLabel: "一键拉取",
+                  },
+                  {
+                    id: "agy",
+                    title: "Antigravity CLI (agy)",
+                    desc: "Google agy 交互 CLI",
+                    actionLabel: "同步宿主机 agy",
+                  },
+                ].map((meta) => {
+                  const summary = (runtimes?.tools ?? []).find((t) => t.tool === meta.id);
+                  const activeVer = summary?.active_version || "";
+                  const hostBin = summary?.host_bin || "";
+                  return (
+                    <div
+                      key={meta.id}
+                      className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] p-4"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-[14px] font-semibold">{meta.title}</div>
+                          <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
+                            {meta.desc}
+                          </div>
+                        </div>
+                        <Badge
+                          variant={activeVer || hostBin ? "success" : "neutral"}
+                          title={hostBin ? `宿主机路径: ${hostBin}` : undefined}
+                        >
+                          {activeVer ? `v${activeVer}` : hostBin ? "宿主机已就绪" : "未配置"}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+                        <span>已落盘 {summary?.staged_count ?? 0} 个版本</span>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={submitting}
+                          onClick={() => void handleStageRuntime(meta.id, "latest")}
+                        >
+                          {submitting ? "处理中..." : meta.actionLabel}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 sm:grid-cols-2">
                 <div>
                   <div className="text-[13px] text-[var(--muted-foreground)]">只读挂载父目录</div>
                   <div className="mt-1 truncate font-mono text-[13px] font-medium">
@@ -2904,13 +2928,7 @@ export function App() {
                   </div>
                 </div>
                 <div>
-                  <div className="text-[13px] text-[var(--muted-foreground)]">宿主机当前生效二进制</div>
-                  <div className="mt-1 truncate font-mono text-[13px] font-medium">
-                    {runtimes?.active_claude_bin || "未配置 APIARY_CLAUDE_BIN"}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[13px] text-[var(--muted-foreground)]">目标容器 ABI</div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">自动识别容器架构</div>
                   <div className="mt-1 font-mono text-[13px] font-medium">
                     {runtimes?.default_abi || "linux-x64"}
                   </div>
@@ -3603,27 +3621,36 @@ export function App() {
             </DialogDescription>
           </DialogHeader>
           <div className="py-2">
-            <ModelScopePicker
-              mode={modelsEditMode}
-              onModeChange={(m) => {
-                setModelsEditMode(m);
-                if (m === "custom" && modelsEditChosen.length === 0 && !modelsEditCustomTouched) {
-                  setModelsEditCustomTouched(true);
-                  setModelsEditChosen(
-                    availableClaudeModels.filter(isProPresetModel).map((x) => x.id)
-                  );
-                }
-              }}
-              chosen={modelsEditChosen}
-              onChosenChange={(next) => {
-                setModelsEditCustomTouched(true);
-                setModelsEditChosen(next);
-              }}
-              pendingInput={modelsEditCustomInput}
-              onPendingInputChange={setModelsEditCustomInput}
-              catalog={availableClaudeModels}
-              discoveredExtra={modelsTarget?.discovered_models}
-            />
+            {(() => {
+              const targetProv = modelsTarget?.provider ?? "claude_code";
+              const provCatalog = modelsForProvider(targetProv);
+              return (
+                <ModelScopePicker
+                  provider={targetProv}
+                  mode={modelsEditMode}
+                  onModeChange={(m) => {
+                    setModelsEditMode(m);
+                    if (m === "custom" && modelsEditChosen.length === 0 && !modelsEditCustomTouched) {
+                      setModelsEditCustomTouched(true);
+                      setModelsEditChosen(
+                        targetProv === "claude_code"
+                          ? provCatalog.filter(isProPresetModel).map((x) => x.id)
+                          : provCatalog.map((x) => x.id)
+                      );
+                    }
+                  }}
+                  chosen={modelsEditChosen}
+                  onChosenChange={(next) => {
+                    setModelsEditCustomTouched(true);
+                    setModelsEditChosen(next);
+                  }}
+                  pendingInput={modelsEditCustomInput}
+                  onPendingInputChange={setModelsEditCustomInput}
+                  catalog={provCatalog}
+                  discoveredExtra={modelsTarget?.discovered_models}
+                />
+              );
+            })()}
           </div>
           <DialogFooter>
             <Button
@@ -3737,6 +3764,7 @@ export function App() {
 }
 
 function ModelScopePicker({
+  provider,
   mode,
   onModeChange,
   chosen,
@@ -3746,6 +3774,7 @@ function ModelScopePicker({
   catalog,
   discoveredExtra,
 }: {
+  provider: string;
   mode: "all" | "custom";
   onModeChange: (mode: "all" | "custom") => void;
   chosen: string[];
@@ -3831,7 +3860,9 @@ function ModelScopePicker({
             全部可用模型（推荐）
           </div>
           <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-            跟随订阅自身权限并自动读取 .claude.json 专属模型
+            {provider === "claude_code"
+              ? "跟随订阅自身权限并自动读取 .claude.json 专属模型"
+              : `跟随当前 ${providerLabel(provider)} 订阅支持的全部模型`}
           </div>
         </button>
 
@@ -3857,36 +3888,40 @@ function ModelScopePicker({
       {mode === "custom" && (
         <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 p-3">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-[var(--muted-foreground)]">快捷预设：</span>
-            <button
-              type="button"
-              onClick={() =>
-                onChosenChange(mergedOptions.filter(isProPresetModel).map((m) => m.id))
-              }
-              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
-            >
-              仅 Sonnet + Haiku（Pro 号推荐）
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onChosenChange(
-                  mergedOptions
-                    .filter(
-                      (m) =>
-                        m.family === "opus" ||
-                        m.family === "fable" ||
-                        m.id.includes("opus") ||
-                        m.id.includes("fable") ||
-                        ownDiscoveredSet.has(m.id)
+            <span className="text-[var(--muted-foreground)]">快捷操作：</span>
+            {provider === "claude_code" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChosenChange(mergedOptions.filter(isProPresetModel).map((m) => m.id))
+                  }
+                  className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                >
+                  仅 Sonnet + Haiku（Pro 号推荐）
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChosenChange(
+                      mergedOptions
+                        .filter(
+                          (m) =>
+                            m.family === "opus" ||
+                            m.family === "fable" ||
+                            m.id.includes("opus") ||
+                            m.id.includes("fable") ||
+                            ownDiscoveredSet.has(m.id)
+                        )
+                        .map((m) => m.id)
                     )
-                    .map((m) => m.id)
-                )
-              }
-              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
-            >
-              仅 Opus / Fable（Max 重载号）
-            </button>
+                  }
+                  className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                >
+                  仅 Opus / Fable（Max 重载号）
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => onChosenChange(mergedOptions.map((m) => m.id))}

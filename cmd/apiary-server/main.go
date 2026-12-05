@@ -16,9 +16,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -190,15 +192,91 @@ func main() {
 		return id, netStatus, nil
 	}
 
+	localWorkers := newLocalWorkerManager()
+	defer localWorkers.CloseAll()
+
+	resolveHostToolBin := func(tool, pinnedVer, envVar string) string {
+		if pinnedVer != "" {
+			if staged, err := runtimeMgr.ListStagedTool(tool, ""); err == nil {
+				for _, s := range staged {
+					if s.Version == pinnedVer {
+						return s.BinaryPath
+					}
+				}
+			}
+		}
+		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+			return v
+		}
+		if staged, err := runtimeMgr.ListStagedTool(tool, ""); err == nil && len(staged) > 0 {
+			for _, s := range staged {
+				if s.Active {
+					return s.BinaryPath
+				}
+			}
+			return staged[0].BinaryPath
+		}
+		if p, err := exec.LookPath(tool); err == nil {
+			return p
+		}
+		return ""
+	}
+
+	allRunningAccountIDs := func(ctx context.Context) map[string]bool {
+		merged := orch.RunningAccountIDs(ctx)
+		if merged == nil {
+			merged = make(map[string]bool)
+		}
+		for id := range localWorkers.RunningAccountIDs() {
+			merged[id] = true
+		}
+		return merged
+	}
+
+	isAccountWorkerRunning := func(ctx context.Context, accountID string) (bool, error) {
+		acc, err := st.GetHiveAccount(ctx, accountID)
+		if err != nil {
+			return false, err
+		}
+		if !provider.UsesContainer(acc.Provider) {
+			return localWorkers.IsRunning(accountID), nil
+		}
+		return orch.IsPodRunning(ctx, accountID)
+	}
+
+	stopAccountWorker := func(ctx context.Context, accountID, reason string) error {
+		localWorkers.Stop(accountID)
+		usesContainer := true
+		if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+			usesContainer = provider.UsesContainer(acc.Provider)
+		}
+		if !usesContainer {
+			// Best-effort cleanup of any legacy container from before the in-process migration;
+			// never fail if Docker is unavailable on this host.
+			if running, err := orch.IsPodRunning(ctx, accountID); err == nil && running {
+				_ = orch.StopPod(ctx, accountID)
+				_ = netdClient.CloseGate(ctx, accountID, reason)
+			}
+			return nil
+		}
+		running, err := orch.IsPodRunning(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		if running {
+			if serr := orch.StopPod(ctx, accountID); serr != nil {
+				return serr
+			}
+			_ = netdClient.CloseGate(ctx, accountID, reason)
+		}
+		return nil
+	}
+
 	ensureHivePodRunningLocked := func(ctx context.Context, accountID string) (string, string, string, error) {
 		if cliLoginMgr.HasActiveSession(accountID) {
 			return "", "", "", errors.New("实例正在授权，请先完成或取消登录")
 		}
 		acc, err := st.GetHiveAccount(ctx, accountID)
-		if err != nil {
-			return "", "", "", err
-		}
-		id, netStatus, err := ensureHiveNetworkLocked(ctx, acc)
 		if err != nil {
 			return "", "", "", err
 		}
@@ -209,29 +287,58 @@ func main() {
 		workerSock := claudebridge.WorkerSocketPath(dataDir, accountID)
 		_ = os.MkdirAll(volDir, 0o770)
 		_ = os.MkdirAll(filepath.Dir(workerSock), 0o770)
-		containerRuntimeBin := ""
-		toolName := "claude"
-		activeHostBin := claudeBin
-		switch acc.Provider {
-		case provider.ProviderGrok:
-			toolName = "grok"
-			activeHostBin = strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))
-		case provider.ProviderAgy:
-			toolName = "agy"
-			activeHostBin = strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
-		case provider.ProviderCodex:
-			toolName = ""
+
+		// Non-Claude providers (codex, grok, agy) run directly in-process (Magpie-style),
+		// without Docker containers or netd virtual networks.
+		if !provider.UsesContainer(acc.Provider) {
+			// Best-effort stop of any legacy container from before the in-process migration
+			// so it cannot hold the same worker.sock or volume.
+			if running, rerr := orch.IsPodRunning(ctx, accountID); rerr == nil && running {
+				_ = orch.StopPod(ctx, accountID)
+				_ = netdClient.CloseGate(ctx, accountID, "migrated to in-process worker")
+			}
+			var proxyURL string
+			if strings.TrimSpace(acc.EgressNodeID) != "" {
+				resolved, rerr := egressMgr.ResolveProxyURL(ctx, acc.EgressNodeID)
+				if rerr != nil {
+					return "", "", "", errors.New("解析出口节点代理失败: " + rerr.Error())
+				}
+				proxyURL = resolved
+			}
+			hostBin := ""
+			switch acc.Provider {
+			case provider.ProviderGrok:
+				hostBin = resolveHostToolBin("grok", acc.RuntimeVersion, "APIARY_GROK_BIN")
+			case provider.ProviderAgy:
+				hostBin = resolveHostToolBin("agy", acc.RuntimeVersion, "APIARY_AGY_BIN")
+			}
+			if err := localWorkers.Start(localWorkerSpec{
+				AccountID:  accountID,
+				Provider:   acc.Provider,
+				VolumeDir:  volDir,
+				SockPath:   workerSock,
+				ProxyURL:   proxyURL,
+				RuntimeBin: hostBin,
+			}); err != nil {
+				return "", "", "", err
+			}
+			return "local:" + accountID, "", workerSock, nil
 		}
-		if toolName != "" {
-			if acc.RuntimeVersion != "" {
-				containerRuntimeBin = apruntime.ContainerToolBinaryPath(toolName, acc.RuntimeVersion)
-			} else if staged, err := runtimeMgr.ListStagedTool(toolName, activeHostBin); err == nil && len(staged) > 0 {
-				containerRuntimeBin = staged[0].ContainerPath
-				for _, s := range staged {
-					if s.Active {
-						containerRuntimeBin = s.ContainerPath
-						break
-					}
+
+		// Claude Code uses strict per-account Docker container + netd frame-level isolation.
+		id, netStatus, err := ensureHiveNetworkLocked(ctx, acc)
+		if err != nil {
+			return "", "", "", err
+		}
+		containerRuntimeBin := ""
+		if acc.RuntimeVersion != "" {
+			containerRuntimeBin = apruntime.ContainerToolBinaryPath("claude", acc.RuntimeVersion)
+		} else if staged, err := runtimeMgr.ListStagedTool("claude", claudeBin); err == nil && len(staged) > 0 {
+			containerRuntimeBin = staged[0].ContainerPath
+			for _, s := range staged {
+				if s.Active {
+					containerRuntimeBin = s.ContainerPath
+					break
 				}
 			}
 		}
@@ -264,7 +371,7 @@ func main() {
 
 	// The caller holds the account lock for the probe and any teardown.
 	startProbeWorker := func(ctx context.Context, accountID string) (string, bool, error) {
-		running, err := orch.IsPodRunning(ctx, accountID)
+		running, err := isAccountWorkerRunning(ctx, accountID)
 		if err != nil {
 			return "", false, err
 		}
@@ -281,18 +388,16 @@ func main() {
 		if err != nil || acc.Status == hive.StatusReady {
 			return
 		}
-		if err := orch.StopPod(cleanupCtx, accountID); err != nil {
+		if err := stopAccountWorker(cleanupCtx, accountID, "temporary probe complete"); err != nil {
 			log.Printf("stop temporary hive %s: %v", accountID, err)
 		}
-		_ = netdClient.CloseGate(cleanupCtx, accountID, "temporary probe complete")
 	}
 
 	loadTracker := gateway.NewPodLoadTracker()
 	trafficMeter := gateway.NewTrafficMeter()
 	eventBus := newSSEHub()
 
-	// Reconcile both Docker containers AND apiary-netd virtual networks/gates (so an apiary-netd restart
-	// automatically rebuilds frame sockets & reopens gates for already-running Hive containers!).
+	// Reconcile both containerized (claude_code) AND in-process (codex/grok/agy) workers.
 	reconcileHives := func(parentCtx context.Context) {
 		ctx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
 		defer cancel()
@@ -300,11 +405,8 @@ func main() {
 		if err != nil {
 			return
 		}
-		running := orch.RunningAccountIDs(ctx)
+		running := allRunningAccountIDs(ctx)
 		netMap, netErr := netdClient.ListHives(ctx)
-		if netErr != nil {
-			return
-		}
 		restoredAny := false
 		for _, a := range accs {
 			if a.Email == "" && a.Provider == provider.ProviderClaudeCode {
@@ -335,11 +437,18 @@ func main() {
 					if _, started, err := startProbeWorker(ctx, a.ID); err != nil {
 						log.Printf("auto-reconcile hive %s failed: %v", a.ID, err)
 					} else if started {
-						log.Printf("auto-reconcile started container %s", hive.ContainerName(a.ID))
+						if provider.UsesContainer(a.Provider) {
+							log.Printf("auto-reconcile started container %s", hive.ContainerName(a.ID))
+						} else {
+							log.Printf("auto-reconcile started in-process worker %s (%s)", a.ID, a.Provider)
+						}
 						restoredAny = true
 					}
 				}
 				unlock()
+				continue
+			}
+			if !provider.UsesContainer(a.Provider) || netErr != nil {
 				continue
 			}
 			ns, exists := netMap[a.ID]
@@ -682,8 +791,7 @@ func main() {
 				eventBus.Broadcast("refresh")
 			case http.StatusForbidden:
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusBanned, "gateway", `{"reason":"upstream_403"}`)
-				_ = orch.StopPod(ctx, accountID)
-				_ = netdClient.CloseGate(ctx, accountID, "upstream 403 forbidden")
+				_ = stopAccountWorker(ctx, accountID, "upstream 403 forbidden")
 				eventBus.Broadcast("refresh")
 			}
 		},
@@ -801,7 +909,7 @@ func main() {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
-			runningMap := orch.RunningAccountIDs(r.Context())
+			runningMap := allRunningAccountIDs(r.Context())
 			type hiveListItem struct {
 				store.HiveAccount
 				ContainerRunning bool     `json:"container_running"`
@@ -960,7 +1068,7 @@ func main() {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
-			runningMap := orch.RunningAccountIDs(r.Context())
+			runningMap := allRunningAccountIDs(r.Context())
 			act, prk := loadTracker.Counts(accountID)
 			volDir := resolveVolumeDir(*acc)
 			discovered := []string{}
@@ -992,7 +1100,8 @@ func main() {
 			// Cancel again under lockAccountOp in case /auth/start finished spawning claude while we waited for the lock!
 			cliLoginMgr.Cancel(accountID)
 
-			if _, err := st.GetHiveAccount(r.Context(), accountID); err != nil {
+			targetAcc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
 					return
@@ -1015,12 +1124,19 @@ func main() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 25*time.Second)
 			defer cleanCancel()
 
-			_ = netdClient.CloseGate(cleanCtx, accountID, "deleting hive account")
-			if err := orch.RemovePod(cleanCtx, accountID); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "移除隔离容器失败: " + err.Error()})
-				return
+			localWorkers.Stop(accountID)
+			if provider.UsesContainer(targetAcc.Provider) {
+				_ = netdClient.CloseGate(cleanCtx, accountID, "deleting hive account")
+				if err := orch.RemovePod(cleanCtx, accountID); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "移除隔离容器失败: " + err.Error()})
+					return
+				}
+				_ = netdClient.DestroyHive(cleanCtx, accountID)
+			} else {
+				// Best-effort cleanup of any legacy container; never block non-Claude deletion if Docker is unavailable.
+				_ = orch.RemovePod(cleanCtx, accountID)
+				_ = netdClient.DestroyHive(cleanCtx, accountID)
 			}
-			_ = netdClient.DestroyHive(cleanCtx, accountID)
 
 			deletedAcc, err := st.DeleteHiveAccount(cleanCtx, accountID, "admin")
 			if err != nil {
@@ -1079,14 +1195,9 @@ func main() {
 				return
 			}
 			defer unfence()
-			// Ensure any running container has exited and released the ~/.claude volume BEFORE touching credentials!
-			running, err := orch.IsPodRunning(r.Context(), accountID)
-			if err == nil && running {
-				err = orch.StopPod(r.Context(), accountID)
-				_ = netdClient.CloseGate(r.Context(), accountID, "stopping pod for exclusive credential update")
-			}
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "无法确认容器已停止: " + err.Error()})
+			// Ensure any running worker (container or in-process) has exited before touching credentials!
+			if err := stopAccountWorker(r.Context(), accountID, "stopping pod for exclusive credential update"); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "无法确认运行实例已停止: " + err.Error()})
 				return
 			}
 			volDir := acc.VolumePath
@@ -1494,12 +1605,10 @@ func main() {
 					return
 				}
 				if req.To == hive.StatusSleeping || req.To == hive.StatusBanned {
-					_ = orch.StopPod(r.Context(), accountID)
-					_ = netdClient.CloseGate(r.Context(), accountID, "transitioned to "+string(req.To))
+					_ = stopAccountWorker(r.Context(), accountID, "transitioned to "+string(req.To))
 				} else if req.To == hive.StatusPaused {
 					if act, prk := loadTracker.Counts(accountID); act == 0 && prk == 0 {
-						_ = orch.StopPod(r.Context(), accountID)
-						_ = netdClient.CloseGate(r.Context(), accountID, "paused hive account")
+						_ = stopAccountWorker(r.Context(), accountID, "paused hive account")
 					}
 				}
 				if req.To == hive.StatusReady {
@@ -1584,8 +1693,7 @@ func main() {
 			case "stop":
 				unlock := lockAccountOp(accountID)
 				defer unlock()
-				_ = orch.StopPod(r.Context(), accountID)
-				_ = netdClient.CloseGate(r.Context(), accountID, "stopped by admin")
+				_ = stopAccountWorker(r.Context(), accountID, "stopped by admin")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "stopped": true})
 				return
 			case "egress":
@@ -1607,17 +1715,16 @@ func main() {
 				restarted := false
 				if req.EgressNodeID == "" {
 					if curAcc, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && curAcc != nil && !provider.RequiresEgressProxy(curAcc.Provider) {
-						if orch.RunningAccountIDs(r.Context())[accountID] {
+						if allRunningAccountIDs(r.Context())[accountID] {
 							if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
 								restarted = true
 							}
 						}
 					} else {
 						// For Claude Code, unbinding egress immediately stops container and closes gate.
-						_ = orch.StopPod(r.Context(), accountID)
-						_ = netdClient.CloseGate(r.Context(), accountID, "egress node unbound")
+						_ = stopAccountWorker(r.Context(), accountID, "egress node unbound")
 					}
-				} else if orch.RunningAccountIDs(r.Context())[accountID] {
+				} else if allRunningAccountIDs(r.Context())[accountID] {
 					if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
 						restarted = true
 					}
@@ -1691,8 +1798,25 @@ func main() {
 					return
 				case provider.ProviderGrok:
 					grokBin := strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))
-					if staged, serr := runtimeMgr.ListStagedTool("grok", grokBin); serr == nil && len(staged) > 0 && grokBin == "" {
-						grokBin = staged[0].BinaryPath
+					if grokBin == "" {
+						if staged, serr := runtimeMgr.ListStagedTool("grok", ""); serr == nil && len(staged) > 0 {
+							grokBin = staged[0].BinaryPath
+							for _, s := range staged {
+								if s.Active {
+									grokBin = s.BinaryPath
+									break
+								}
+							}
+						}
+					}
+					if grokBin == "" {
+						ver, binPath, ierr := grokbridge.InstallNativeCLI(r.Context(), httpCli, runtimeMgr.RootDir(), goruntime.GOOS, goruntime.GOARCH)
+						if ierr != nil {
+							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "自动下载 Grok Build CLI 失败，请先在「CLI 运行时」页面拉取 grok: " + ierr.Error()})
+							return
+						}
+						_, _ = runtimeMgr.SetActiveTool("grok", ver)
+						grokBin = binPath
 					}
 					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
 					authURL, waitFn, err := grokbridge.StartCLILogin(loginCtx, grokBin, volDir, proxyURL)
@@ -1721,8 +1845,21 @@ func main() {
 					return
 				case provider.ProviderAgy:
 					agyBin := strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
-					if staged, serr := runtimeMgr.ListStagedTool("agy", agyBin); serr == nil && len(staged) > 0 && agyBin == "" {
-						agyBin = staged[0].BinaryPath
+					if agyBin == "" {
+						if staged, serr := runtimeMgr.ListStagedTool("agy", ""); serr == nil && len(staged) > 0 {
+							agyBin = staged[0].BinaryPath
+							for _, s := range staged {
+								if s.Active {
+									agyBin = s.BinaryPath
+									break
+								}
+							}
+						}
+					}
+					if agyBin == "" {
+						if p, lerr := exec.LookPath("agy"); lerr == nil {
+							agyBin = p
+						}
 					}
 					if prev, ok := agyLoginSessions.LoadAndDelete(accountID); ok {
 						if ps, ok := prev.(*agybridge.LoginSession); ok {
@@ -1871,6 +2008,7 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 					return
 				}
+				localWorkers.Stop(accountID)
 				_ = orch.RemovePod(r.Context(), accountID)
 				_ = netdClient.DestroyHive(r.Context(), accountID)
 				// Archive old volume (credentials + local state) only after containment verification, then recreate a clean empty volume!
@@ -2290,14 +2428,34 @@ func main() {
 			{"agy", strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))},
 		}
 		var items []apruntime.StagedBinary
+		toolSummaries := make([]map[string]any, 0, len(tools))
 		for _, t := range tools {
-			if toolFilter != "" && t.name != toolFilter {
-				continue
-			}
 			list, err := runtimeMgr.ListStagedTool(t.name, t.activeBin)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
+			}
+			activeVer := ""
+			for _, s := range list {
+				if s.Active {
+					activeVer = s.Version
+					break
+				}
+			}
+			hostBin := t.activeBin
+			if hostBin == "" && t.name != "claude" {
+				if p, lerr := exec.LookPath(t.name); lerr == nil {
+					hostBin = p
+				}
+			}
+			toolSummaries = append(toolSummaries, map[string]any{
+				"tool":           t.name,
+				"staged_count":   len(list),
+				"active_version": activeVer,
+				"host_bin":       hostBin,
+			})
+			if toolFilter != "" && t.name != toolFilter {
+				continue
 			}
 			items = append(items, list...)
 		}
@@ -2308,6 +2466,7 @@ func main() {
 			"runtimes_dir":      runtimeMgr.RootDir(),
 			"active_claude_bin": claudeBin,
 			"default_abi":       apruntime.DetectContainerABI(),
+			"tools":             toolSummaries,
 			"items":             items,
 		})
 	})
@@ -2356,11 +2515,9 @@ func main() {
 			}
 			staged = s
 		case "grok":
-			targetArch := "amd64"
-			if strings.Contains(abi, "arm64") {
-				targetArch = "arm64"
-			}
-			ver, binPath, err := grokbridge.InstallNativeCLI(r.Context(), nil, runtimeMgr.RootDir(), "linux", targetArch)
+			// Grok runs directly on the host (in-process worker + host CLI login),
+			// so always download the native binary matching the host OS/arch.
+			ver, binPath, err := grokbridge.InstallNativeCLI(r.Context(), nil, runtimeMgr.RootDir(), goruntime.GOOS, goruntime.GOARCH)
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "下载 Grok Build 原生二进制失败: " + err.Error()})
 				return
@@ -2373,17 +2530,75 @@ func main() {
 			staged = &apruntime.StagedBinary{
 				Tool:          "grok",
 				Version:       ver,
-				ABI:           abi,
+				ABI:           goruntime.GOOS + "-" + goruntime.GOARCH,
 				BinaryPath:    binPath,
 				ContainerPath: apruntime.ContainerToolBinaryPath("grok", ver),
 				SizeBytes:     sz,
 				ModifiedAt:    time.Now().UTC().Format(time.RFC3339),
 			}
 		case "agy":
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": "请将目标容器架构的 agy 二进制放入 " + filepath.Join(runtimeMgr.RootDir(), "agy", "<version>", "agy") + " 后刷新列表并点击设为默认",
-			})
-			return
+			hostAgy := strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
+			if hostAgy == "" {
+				if p, lerr := exec.LookPath("agy"); lerr == nil {
+					hostAgy = p
+				}
+			}
+			if hostAgy == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": "宿主机未检测到 agy 二进制。请先在服务器安装 Antigravity CLI（https://antigravity.google/docs/cli）使 agy 在 PATH 中，或设置 APIARY_AGY_BIN",
+				})
+				return
+			}
+			ver := strings.TrimSpace(req.Version)
+			if ver == "" || strings.EqualFold(ver, "latest") {
+				vout, _ := exec.CommandContext(r.Context(), hostAgy, "--version").CombinedOutput()
+				reVer := regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.-]+)?`)
+				if m := reVer.FindString(string(vout)); m != "" {
+					ver = m
+				} else {
+					ver = "host-" + time.Now().UTC().Format("20060102")
+				}
+			}
+			if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`).MatchString(ver) || strings.Contains(ver, "..") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法版本号格式: " + ver})
+				return
+			}
+			realHostAgy, rerr := filepath.EvalSymlinks(hostAgy)
+			if rerr != nil || realHostAgy == "" {
+				realHostAgy = hostAgy
+			}
+			destDir := filepath.Join(runtimeMgr.RootDir(), "agy", ver)
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			destPath := filepath.Join(destDir, "agy")
+			tmpLink := destPath + ".tmp"
+			_ = os.Remove(tmpLink)
+			// Symlink to the real host binary so wrapper scripts / bundled assets stay intact.
+			if err := os.Symlink(realHostAgy, tmpLink); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "创建宿主机 agy 链接失败: " + err.Error()})
+				return
+			}
+			if err := os.Rename(tmpLink, destPath); err != nil {
+				_ = os.Remove(tmpLink)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			info, _ := os.Stat(realHostAgy)
+			var sz int64
+			if info != nil {
+				sz = info.Size()
+			}
+			staged = &apruntime.StagedBinary{
+				Tool:          "agy",
+				Version:       ver,
+				ABI:           goruntime.GOOS + "-" + goruntime.GOARCH,
+				BinaryPath:    destPath,
+				ContainerPath: apruntime.ContainerToolBinaryPath("agy", ver),
+				SizeBytes:     sz,
+				ModifiedAt:    time.Now().UTC().Format(time.RFC3339),
+			}
 		default:
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的运行时工具: " + tool})
 			return
@@ -2431,7 +2646,7 @@ func main() {
 			case "agy":
 				targetProv = provider.ProviderAgy
 			}
-			running := orch.RunningAccountIDs(r.Context())
+			running := allRunningAccountIDs(r.Context())
 			accs, _ := st.ListHiveAccounts(r.Context(), targetProv)
 			for _, a := range accs {
 				if !running[a.ID] || strings.TrimSpace(a.RuntimeVersion) != "" {
@@ -2530,6 +2745,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		localWorkers.CloseAll()
 	}()
 
 	log.Printf("apiary-server listening on %s (db=%s, netd=%s)", listenAddr, dbPath, netdSock)
