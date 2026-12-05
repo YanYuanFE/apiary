@@ -1861,6 +1861,15 @@ func main() {
 							agyBin = p
 						}
 					}
+					if agyBin == "" {
+						ver, binPath, ierr := agybridge.InstallNativeCLI(r.Context(), httpCli, runtimeMgr.RootDir(), goruntime.GOOS, goruntime.GOARCH)
+						if ierr != nil {
+							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "自动下载 Antigravity CLI (agy) 失败，请先在「CLI 运行时」页面一键安装: " + ierr.Error()})
+							return
+						}
+						_, _ = runtimeMgr.SetActiveTool("agy", ver)
+						agyBin = binPath
+					}
 					if prev, ok := agyLoginSessions.LoadAndDelete(accountID); ok {
 						if ps, ok := prev.(*agybridge.LoginSession); ok {
 							ps.Cancel()
@@ -2471,6 +2480,76 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("/api/v1/runtimes/check-updates", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		checkCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+
+		type updateItem struct {
+			Tool           string `json:"tool"`
+			CurrentVersion string `json:"current_version"`
+			LatestVersion  string `json:"latest_version"`
+			HasUpdate      bool   `json:"has_update"`
+			Error          string `json:"error,omitempty"`
+		}
+		toolOrder := []struct {
+			name    string
+			hostBin string
+		}{
+			{"claude", claudeBin},
+			{"grok", strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))},
+			{"agy", strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))},
+		}
+		results := make([]updateItem, len(toolOrder))
+		var wg sync.WaitGroup
+		for i, t := range toolOrder {
+			wg.Add(1)
+			go func(idx int, name, hostBin string) {
+				defer wg.Done()
+				item := updateItem{Tool: name}
+				if list, err := runtimeMgr.ListStagedTool(name, hostBin); err == nil {
+					for _, s := range list {
+						if s.Active {
+							item.CurrentVersion = s.Version
+							break
+						}
+					}
+				}
+				var latest string
+				var lerr error
+				switch name {
+				case "claude":
+					latest, lerr = runtimeMgr.LatestVersion(checkCtx)
+				case "grok":
+					latest, lerr = grokbridge.LatestNativeVersion(checkCtx, nil)
+				case "agy":
+					if m, merr := agybridge.FetchManifest(checkCtx, nil, goruntime.GOOS, goruntime.GOARCH); merr != nil {
+						lerr = merr
+					} else {
+						latest = m.Version
+					}
+				}
+				if lerr != nil {
+					item.Error = lerr.Error()
+				} else {
+					item.LatestVersion = latest
+					if latest != "" && item.CurrentVersion != "" && item.CurrentVersion != latest {
+						item.HasUpdate = true
+					}
+				}
+				results[idx] = item
+			}(i, t.name, t.hostBin)
+		}
+		wg.Wait()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"checked_at": time.Now().UTC().Format(time.RFC3339),
+			"tools":      results,
+		})
+	})
+
 	mux.HandleFunc("/api/v1/runtimes/stage", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -2537,55 +2616,14 @@ func main() {
 				ModifiedAt:    time.Now().UTC().Format(time.RFC3339),
 			}
 		case "agy":
-			hostAgy := strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
-			if hostAgy == "" {
-				if p, lerr := exec.LookPath("agy"); lerr == nil {
-					hostAgy = p
-				}
-			}
-			if hostAgy == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"error": "宿主机未检测到 agy 二进制。请先在服务器安装 Antigravity CLI（https://antigravity.google/docs/cli）使 agy 在 PATH 中，或设置 APIARY_AGY_BIN",
-				})
+			// Download and SHA-512 verify the official Antigravity CLI release directly from Google's
+			// updater manifest (matching https://antigravity.google/cli/install.sh).
+			ver, binPath, err := agybridge.InstallNativeCLI(r.Context(), nil, runtimeMgr.RootDir(), goruntime.GOOS, goruntime.GOARCH)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "下载安装 Antigravity CLI (agy) 失败: " + err.Error()})
 				return
 			}
-			ver := strings.TrimSpace(req.Version)
-			if ver == "" || strings.EqualFold(ver, "latest") {
-				vout, _ := exec.CommandContext(r.Context(), hostAgy, "--version").CombinedOutput()
-				reVer := regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.-]+)?`)
-				if m := reVer.FindString(string(vout)); m != "" {
-					ver = m
-				} else {
-					ver = "host-" + time.Now().UTC().Format("20060102")
-				}
-			}
-			if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`).MatchString(ver) || strings.Contains(ver, "..") {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法版本号格式: " + ver})
-				return
-			}
-			realHostAgy, rerr := filepath.EvalSymlinks(hostAgy)
-			if rerr != nil || realHostAgy == "" {
-				realHostAgy = hostAgy
-			}
-			destDir := filepath.Join(runtimeMgr.RootDir(), "agy", ver)
-			if err := os.MkdirAll(destDir, 0o755); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-				return
-			}
-			destPath := filepath.Join(destDir, "agy")
-			tmpLink := destPath + ".tmp"
-			_ = os.Remove(tmpLink)
-			// Symlink to the real host binary so wrapper scripts / bundled assets stay intact.
-			if err := os.Symlink(realHostAgy, tmpLink); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "创建宿主机 agy 链接失败: " + err.Error()})
-				return
-			}
-			if err := os.Rename(tmpLink, destPath); err != nil {
-				_ = os.Remove(tmpLink)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-				return
-			}
-			info, _ := os.Stat(realHostAgy)
+			info, _ := os.Stat(binPath)
 			var sz int64
 			if info != nil {
 				sz = info.Size()
@@ -2594,7 +2632,7 @@ func main() {
 				Tool:          "agy",
 				Version:       ver,
 				ABI:           goruntime.GOOS + "-" + goruntime.GOARCH,
-				BinaryPath:    destPath,
+				BinaryPath:    binPath,
 				ContainerPath: apruntime.ContainerToolBinaryPath("agy", ver),
 				SizeBytes:     sz,
 				ModifiedAt:    time.Now().UTC().Format(time.RFC3339),

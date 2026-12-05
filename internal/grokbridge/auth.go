@@ -227,6 +227,38 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 	}
 }
 
+// LatestNativeVersion resolves the latest stable Grok Build native CLI version.
+func LatestNativeVersion(ctx context.Context, client *http.Client) (string, error) {
+	_, ver, err := resolveGrokStableBase(ctx, client)
+	return ver, err
+}
+
+func resolveGrokStableBase(ctx context.Context, client *http.Client) (base, version string, err error) {
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	for _, b := range grokCLIBases {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, b+"/stable", nil)
+		if rerr != nil {
+			continue
+		}
+		resp, rerr := client.Do(req)
+		if rerr != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		v := strings.TrimSpace(strings.SplitN(strings.ReplaceAll(string(body), "\r", ""), "\n", 2)[0])
+		if grokVersionRe.MatchString(v) {
+			return b, v, nil
+		}
+	}
+	return "", "", errors.New("failed to resolve Grok Build stable version")
+}
+
 // InstallNativeCLI downloads a static Grok Build native CLI binary for targetGOOS/targetGOARCH
 // into <destRoot>/grok/<version>/grok (no shell/curl required).
 func InstallNativeCLI(ctx context.Context, client *http.Client, destRoot, targetGOOS, targetGOARCH string) (version, binPath string, err error) {
@@ -252,30 +284,9 @@ func InstallNativeCLI(ctx context.Context, client *http.Client, destRoot, target
 	}
 	platform := sys + "-" + arch
 
-	var base string
-	for _, b := range grokCLIBases {
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, b+"/stable", nil)
-		if rerr != nil {
-			continue
-		}
-		resp, rerr := client.Do(req)
-		if rerr != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			continue
-		}
-		v := strings.TrimSpace(strings.SplitN(strings.ReplaceAll(string(body), "\r", ""), "\n", 2)[0])
-		if grokVersionRe.MatchString(v) {
-			base = b
-			version = v
-			break
-		}
-	}
-	if base == "" || version == "" {
-		return "", "", errors.New("failed to resolve Grok Build stable version")
+	base, version, err := resolveGrokStableBase(ctx, client)
+	if err != nil {
+		return "", "", err
 	}
 
 	destDir := filepath.Join(destRoot, "grok", version)

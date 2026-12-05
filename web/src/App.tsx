@@ -317,6 +317,14 @@ interface RuntimeToolSummary {
   host_bin: string;
 }
 
+interface RuntimeUpdateInfo {
+  tool: string;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  error?: string;
+}
+
 interface RuntimesData {
   runtimes_dir: string;
   active_claude_bin: string;
@@ -555,6 +563,21 @@ export function App() {
   const [newHiveProvider, setNewHiveProvider] = useState("claude_code");
   const [newHiveEgress, setNewHiveEgress] = useState("");
   const [newHiveConcurrency, setNewHiveConcurrency] = useState("2");
+  const [newHiveModelMode, setNewHiveModelMode] = useState<"all" | "custom">("all");
+  const [newHiveModels, setNewHiveModels] = useState<string[]>([]);
+  const [newHiveCustomInput, setNewHiveCustomInput] = useState("");
+  const [newHiveCustomTouched, setNewHiveCustomTouched] = useState(false);
+  const [draftHiveId, setDraftHiveId] = useState<string | null>(null);
+  const [createAuthTab, setCreateAuthTab] = useState<"oauth" | "import">("oauth");
+  const [createAuthUrl, setCreateAuthUrl] = useState("");
+  const [createAuthUserCode, setCreateAuthUserCode] = useState("");
+  const [createAuthCode, setCreateAuthCode] = useState("");
+  const [createAuthCredJson, setCreateAuthCredJson] = useState("");
+  const [createAuthBusy, setCreateAuthBusy] = useState(false);
+  const [createAuthError, setCreateAuthError] = useState("");
+  const [copiedCreateAuthUrl, setCopiedCreateAuthUrl] = useState(false);
+  const [createAuthDone, setCreateAuthDone] = useState(false);
+  const [authDialogDone, setAuthDialogDone] = useState(false);
   const [concurrencyTarget, setConcurrencyTarget] = useState<HiveAccount | null>(null);
   const [concurrencyValue, setConcurrencyValue] = useState("2");
   const [modelsTarget, setModelsTarget] = useState<HiveAccount | null>(null);
@@ -573,6 +596,9 @@ export function App() {
   const [newKeyName, setNewKeyName] = useState("");
   const [mintedSecret, setMintedSecret] = useState("");
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [runtimeUpdates, setRuntimeUpdates] = useState<Record<string, RuntimeUpdateInfo>>({});
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [stagingTool, setStagingTool] = useState<string | null>(null);
 
   // Filter states
   const [guardFilter, setGuardFilter] = useState<"ALL" | "L1" | "L2">("ALL");
@@ -756,10 +782,252 @@ export function App() {
     setNewHiveProvider("claude_code");
     setNewHiveEgress("");
     setNewHiveConcurrency("2");
+    setNewHiveModelMode("all");
+    setNewHiveModels([]);
+    setNewHiveCustomInput("");
+    setNewHiveCustomTouched(false);
+    setDraftHiveId(null);
+    setCreateAuthTab("oauth");
+    setCreateAuthUrl("");
+    setCreateAuthUserCode("");
+    setCreateAuthCode("");
+    setCreateAuthCredJson("");
+    setCreateAuthBusy(false);
+    setCreateAuthError("");
+    setCopiedCreateAuthUrl(false);
+    setCreateAuthDone(false);
+  }
+
+  const draftHive = useMemo<HiveAccount | null>(() => {
+    if (!draftHiveId) return null;
+    return hives.find((h) => h.id === draftHiveId) ?? null;
+  }, [draftHiveId, hives]);
+
+  const authTargetHive = useMemo<HiveAccount | null>(() => {
+    if (!authTargetId) return null;
+    return hives.find((h) => h.id === authTargetId) ?? null;
+  }, [authTargetId, hives]);
+
+  // Reactively mark create-dialog auth complete as soon as SSE/polling observes READY.
+  useEffect(() => {
+    if (draftHiveId && draftHive?.status === "READY" && !createAuthDone) {
+      setCreateAuthDone(true);
+      setCreateAuthError("");
+      toast.success(
+        `实例 ${draftHiveId}${draftHive.email ? ` (${draftHive.email})` : ""} 授权成功！可在下方按需选择模型后点击保存。`,
+      );
+    }
+  }, [draftHiveId, draftHive?.status, draftHive?.email, createAuthDone]);
+
+  // Reactively mark standalone auth dialog complete as soon as SSE/polling observes READY.
+  useEffect(() => {
+    if (authTargetId && authUrl && authTargetHive?.status === "READY" && !authDialogDone) {
+      setAuthDialogDone(true);
+      setAuthError("");
+      toast.success(
+        `实例 ${authTargetId}${authTargetHive.email ? ` (${authTargetHive.email})` : ""} 授权成功。`,
+      );
+    }
+  }, [authTargetId, authUrl, authTargetHive?.status, authTargetHive?.email, authDialogDone]);
+
+  // Fallback 2s polling while waiting for background Codex/Grok device-auth in either dialog.
+  useEffect(() => {
+    const createWaiting =
+      hiveDialogOpen &&
+      Boolean(draftHiveId) &&
+      Boolean(createAuthUrl) &&
+      !createAuthDone &&
+      (newHiveProvider === "codex" || newHiveProvider === "grok");
+    const standaloneWaiting =
+      Boolean(authTargetId) &&
+      Boolean(authUrl) &&
+      !authDialogDone &&
+      (authTargetProviderOverride === "codex" ||
+        authTargetProviderOverride === "grok" ||
+        authTargetHive?.provider === "codex" ||
+        authTargetHive?.provider === "grok");
+    if (!createWaiting && !standaloneWaiting) return;
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [
+    hiveDialogOpen,
+    draftHiveId,
+    createAuthUrl,
+    createAuthDone,
+    newHiveProvider,
+    authTargetId,
+    authUrl,
+    authDialogDone,
+    authTargetProviderOverride,
+    authTargetHive?.provider,
+    refreshAll,
+  ]);
+
+  function resolveCreateAllowedModels(): { models: string[]; error?: string } {
+    if (newHiveModelMode !== "custom") {
+      return { models: [] };
+    }
+    const merged = [...newHiveModels];
+    if (newHiveCustomInput.trim()) {
+      const parsed = parseCustomModelTokens(newHiveCustomInput);
+      if (parsed.error) {
+        return { models: [], error: parsed.error };
+      }
+      for (const id of parsed.ids) {
+        if (!merged.includes(id)) merged.push(id);
+      }
+    }
+    if (merged.length === 0) {
+      return {
+        models: [],
+        error: "选择「仅接入指定模型」时请至少勾选一个模型，或切回「全部可用模型」。",
+      };
+    }
+    return { models: merged };
+  }
+
+  async function ensureDraftHiveCreated(): Promise<string | null> {
+    if (draftHiveId) return draftHiveId;
+    const rawConc = newHiveConcurrency.trim() || "2";
+    const parsedConc = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
+    if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
+      setCreateAuthError("单号并发上限需填写 0（不限）至 20 之间的整数。");
+      return null;
+    }
+    const boundNode = egressNodes.find((n) => n.id === newHiveEgress.trim());
+    const res = await fetch("/api/v1/hives", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label: newHiveLabel.trim(),
+        egress_node_id: newHiveEgress.trim(),
+        tz: boundNode?.timezone || "",
+        lang: boundNode?.lang || "",
+        provider: newHiveProvider,
+        max_active_concurrency: parsedConc,
+        allowed_models: [],
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      account?: { id?: string };
+      error?: string;
+    };
+    if (!res.ok || !data.account?.id) {
+      setCreateAuthError(data.error ?? "创建账号实例失败。");
+      return null;
+    }
+    setDraftHiveId(data.account.id);
+    await refreshAll();
+    return data.account.id;
+  }
+
+  async function handleStartCreateOAuth() {
+    if (createAuthBusy) return;
+    setCreateAuthBusy(true);
+    setCreateAuthError("");
+    try {
+      const id = await ensureDraftHiveCreated();
+      if (!id) return;
+      const isClaude = newHiveProvider === "claude_code";
+      const endpoint = isClaude
+        ? `/api/v1/hives/${encodeURIComponent(id)}/auth/start`
+        : `/api/v1/hives/${encodeURIComponent(id)}/device-auth`;
+      const res = await fetch(endpoint, { method: "POST" });
+      const data = (await res.json().catch(() => ({}))) as {
+        auth_url?: string;
+        verification_url?: string;
+        user_code?: string;
+        error?: string;
+      };
+      const url = data.auth_url ?? data.verification_url;
+      if (!res.ok || !url) {
+        setCreateAuthError(data.error ?? "获取授权链接失败。");
+      } else {
+        setCreateAuthUrl(url);
+        setCreateAuthUserCode(data.user_code ?? "");
+        setCopiedCreateAuthUrl(false);
+      }
+    } catch {
+      setCreateAuthError("网络请求失败，无法获取授权链接。");
+    } finally {
+      setCreateAuthBusy(false);
+    }
+  }
+
+  async function handleCompleteCreateOAuth() {
+    if (!draftHiveId || !createAuthCode.trim() || createAuthBusy) return;
+    setCreateAuthBusy(true);
+    setCreateAuthError("");
+    try {
+      const endpoint =
+        newHiveProvider === "claude_code"
+          ? `/api/v1/hives/${encodeURIComponent(draftHiveId)}/auth/complete`
+          : `/api/v1/hives/${encodeURIComponent(draftHiveId)}/device-auth-complete`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: createAuthCode.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setCreateAuthError(data.error ?? "提交授权码失败。");
+      } else {
+        setCreateAuthDone(true);
+        setCreateAuthCode("");
+        toast.success(`实例 ${draftHiveId} 授权成功，可选择接入模型后保存完成。`);
+        await refreshAll();
+      }
+    } catch {
+      setCreateAuthError("网络请求失败，无法提交授权码。");
+    } finally {
+      setCreateAuthBusy(false);
+    }
+  }
+
+  async function handleImportCreateCredentials() {
+    if (!createAuthCredJson.trim() || createAuthBusy) return;
+    setCreateAuthBusy(true);
+    setCreateAuthError("");
+    try {
+      const id = await ensureDraftHiveCreated();
+      if (!id) return;
+      const isClaude = newHiveProvider === "claude_code";
+      const res = await fetch(
+        isClaude
+          ? `/api/v1/hives/${encodeURIComponent(id)}/auth/import`
+          : `/api/v1/hives/${encodeURIComponent(id)}/credentials-import`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: isClaude
+            ? JSON.stringify({ credentials_json: createAuthCredJson.trim() })
+            : createAuthCredJson.trim(),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setCreateAuthError(data.error ?? "导入凭据失败。");
+      } else {
+        setCreateAuthDone(true);
+        toast.success(`实例 ${id} 凭据导入成功，可选择接入模型后保存完成。`);
+        await refreshAll();
+      }
+    } catch {
+      setCreateAuthError("网络请求失败，无法导入凭据。");
+    } finally {
+      setCreateAuthBusy(false);
+    }
   }
 
   async function handleCreateHive() {
     if (submitting) return;
+    const { models: finalModels, error: modelErr } = resolveCreateAllowedModels();
+    if (modelErr) {
+      toast.error(modelErr);
+      return;
+    }
     const rawConc = newHiveConcurrency.trim() || "2";
     const parsedConc = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
     if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
@@ -768,6 +1036,30 @@ export function App() {
     }
     setSubmitting(true);
     try {
+      if (draftHiveId) {
+        if (finalModels.length > 0) {
+          const mRes = await fetch(`/api/v1/hives/${encodeURIComponent(draftHiveId)}/models`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ allowed_models: finalModels }),
+          });
+          if (!mRes.ok) {
+            const err = (await mRes.json().catch(() => ({}))) as { error?: string };
+            toast.error(err.error ?? "保存模型范围失败。");
+            return;
+          }
+        }
+        toast.success(
+          createAuthDone || draftHive?.status === "READY"
+            ? `实例 ${draftHiveId} 已完成授权与配置。`
+            : `实例 ${draftHiveId} 已保存，后台将继续等待授权完成。`,
+        );
+        resetCreateHiveForm();
+        setHiveDialogOpen(false);
+        await refreshAll();
+        return;
+      }
+
       const boundNode = egressNodes.find((n) => n.id === newHiveEgress.trim());
       const res = await fetch("/api/v1/hives", {
         method: "POST",
@@ -779,7 +1071,7 @@ export function App() {
           lang: boundNode?.lang || "",
           provider: newHiveProvider,
           max_active_concurrency: parsedConc,
-          allowed_models: [],
+          allowed_models: finalModels,
         }),
       });
       if (res.ok) {
@@ -787,22 +1079,16 @@ export function App() {
           account?: { id?: string; provider?: string };
         };
         const createdId = created.account?.id ?? "";
-        const createdProvider = created.account?.provider ?? newHiveProvider;
         resetCreateHiveForm();
         setHiveDialogOpen(false);
-        toast.success(
-          `已创建账号实例 ${createdId}，请继续完成 ${providerLabel(createdProvider)} 账号登录授权。`,
-        );
+        toast.success(`已创建账号实例 ${createdId}，后续可在列表中点击授权登录。`);
         await refreshAll();
-        if (createdId) {
-          openAuthDialog(createdId, createdProvider);
-        }
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         toast.error(err.error ?? "创建账号实例失败。");
       }
     } catch {
-      toast.error("网络请求失败，无法创建账号实例。");
+      toast.error("网络请求失败，无法保存账号实例。");
     } finally {
       setSubmitting(false);
     }
@@ -971,6 +1257,7 @@ export function App() {
     setAuthCredJson("");
     setAuthError("");
     setCopiedAuthUrl(false);
+    setAuthDialogDone(false);
   }
 
   async function handleStartCLIOAuth() {
@@ -1330,11 +1617,48 @@ export function App() {
     }
   }
 
+  async function handleCheckRuntimeUpdates() {
+    if (checkingUpdates) return;
+    setCheckingUpdates(true);
+    try {
+      const res = await fetch("/api/v1/runtimes/check-updates");
+      const data = (await res.json().catch(() => ({}))) as {
+        tools?: RuntimeUpdateInfo[];
+        error?: string;
+      };
+      if (!res.ok) {
+        toast.error(data.error ?? "检查更新失败。");
+        return;
+      }
+      const next: Record<string, RuntimeUpdateInfo> = {};
+      let updateCount = 0;
+      let errCount = 0;
+      for (const item of data.tools ?? []) {
+        next[item.tool] = item;
+        if (item.has_update) updateCount++;
+        if (item.error) errCount++;
+      }
+      setRuntimeUpdates(next);
+      if (updateCount > 0) {
+        toast.success(`检查完成：发现 ${updateCount} 个 CLI 有可用更新。`);
+      } else if (errCount > 0) {
+        toast.warning(`检查完成，但有 ${errCount} 个工具查询最新版本失败。`);
+      } else {
+        toast.success("检查完成：已安装的 CLI 均为最新版本。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法检查更新。");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }
+
   async function handleStageRuntime(overrideTool?: string, overrideVersion?: string) {
     if (submitting) return;
     const tool = overrideTool ?? newRuntimeTool;
     const version = overrideVersion ?? (newRuntimeVersion.trim() || "latest");
     setSubmitting(true);
+    setStagingTool(tool);
     try {
       const res = await fetch("/api/v1/runtimes/stage", {
         method: "POST",
@@ -1352,17 +1676,30 @@ export function App() {
       };
       if (res.ok && data.staged) {
         setRuntimeDialogOpen(false);
+        setRuntimeUpdates((prev) => {
+          const cur = prev[tool];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [tool]: {
+              ...cur,
+              current_version: data.staged!.version,
+              has_update: Boolean(cur.latest_version && cur.latest_version !== data.staged!.version),
+            },
+          };
+        });
         toast.success(
-          `已就绪并设为默认：${data.staged.tool ?? tool} ${data.staged.version} (${data.staged.abi})，点击「生效并重启」即可切到运行中实例。`,
+          `已安装并设为默认：${data.staged.tool ?? tool} v${data.staged.version} (${data.staged.abi})`,
         );
         await refreshAll();
       } else {
-        toast.error(data.error ?? "拉取官方运行时失败。");
+        toast.error(data.error ?? "安装或拉取官方运行时失败。");
       }
     } catch {
       toast.error("网络请求失败，无法拉取官方运行时。");
     } finally {
       setSubmitting(false);
+      setStagingTool(null);
     }
   }
 
@@ -1712,97 +2049,312 @@ export function App() {
                       新建实例
                     </Button>
                   </DialogTrigger>
-                  <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
+                  <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
                     <DialogHeader>
                       <DialogTitle>新建账号实例</DialogTitle>
                       <DialogDescription>
-                        系统将自动生成独立随机主机名、MAC、UUID 与非 root 用户，初始状态为待授权。
+                        在一个页面完成平台选择、账号登录授权与模型范围配置。
                       </DialogDescription>
                     </DialogHeader>
-                    <div className="space-y-3.5 py-2">
-                      <div className="space-y-1.5">
-                        <label className="text-[13px] font-medium">接入平台</label>
-                        <Select value={newHiveProvider} onValueChange={setNewHiveProvider}>
-                          <SelectTrigger>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="claude_code">
-                              Claude Code（Anthropic Pro / Max 订阅）
-                            </SelectItem>
-                            <SelectItem value="codex">
-                              OpenAI Codex（ChatGPT Plus / Pro 订阅）
-                            </SelectItem>
-                            <SelectItem value="grok">
-                              Grok Build（SuperGrok / X Premium+ 订阅）
-                            </SelectItem>
-                            <SelectItem value="agy">
-                              Antigravity TUI（Google agy 交互订阅）
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
+                    <div className="space-y-4 py-1">
+                      {/* 1. 基本配置 */}
+                      <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/20 p-3.5">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <label className="text-[13px] font-medium">接入平台</label>
+                            <Select
+                              value={newHiveProvider}
+                              disabled={Boolean(draftHiveId)}
+                              onValueChange={(v) => {
+                                setNewHiveProvider(v);
+                                setNewHiveModelMode("all");
+                                setNewHiveModels([]);
+                                setNewHiveCustomInput("");
+                                setNewHiveCustomTouched(false);
+                                setCreateAuthError("");
+                              }}
+                            >
+                              <SelectTrigger>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="claude_code">
+                                  Claude Code（Anthropic Pro / Max 订阅）
+                                </SelectItem>
+                                <SelectItem value="codex">
+                                  OpenAI Codex（ChatGPT Plus / Pro 订阅）
+                                </SelectItem>
+                                <SelectItem value="grok">
+                                  Grok Build（SuperGrok / X Premium+ 订阅）
+                                </SelectItem>
+                                <SelectItem value="agy">
+                                  Antigravity TUI（Google agy 交互订阅）
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[13px] font-medium">备注名称（可选）</label>
+                            <Input
+                              value={newHiveLabel}
+                              disabled={Boolean(draftHiveId)}
+                              onChange={(e) => setNewHiveLabel(e.target.value)}
+                              placeholder="留空自动生成，邮箱授权后自动识别"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <label className="text-[13px] font-medium">单号并发上限</label>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={20}
+                              disabled={Boolean(draftHiveId)}
+                              value={newHiveConcurrency}
+                              onChange={(e) => setNewHiveConcurrency(e.target.value)}
+                              placeholder="默认 2（填 0 表示不限）"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[13px] font-medium">
+                              绑定出口节点{newHiveProvider === "claude_code" ? "" : "（可选，默认直连）"}
+                            </label>
+                            <Select
+                              value={newHiveEgress || "__none__"}
+                              disabled={Boolean(draftHiveId)}
+                              onValueChange={(v) => setNewHiveEgress(v === "__none__" ? "" : v)}
+                            >
+                              <SelectTrigger>
+                                <SelectValue placeholder="暂不绑定（直连 / 稍后配置）" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="__none__">
+                                  {newHiveProvider === "claude_code"
+                                    ? "暂不绑定（稍后配置）"
+                                    : "不绑定代理（本机直连）"}
+                                </SelectItem>
+                                {egressNodes.map((node) => {
+                                  const tainted = node.tainted_providers.includes(newHiveProvider);
+                                  const suffix = [
+                                    node.protocol,
+                                    node.country || node.last_ip || "未体检",
+                                    node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
+                                    tainted ? "已污染" : "",
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ");
+                                  return (
+                                    <SelectItem key={node.id} value={node.id} disabled={tainted}>
+                                      {node.id} ({suffix})
+                                    </SelectItem>
+                                  );
+                                })}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
                       </div>
 
-                      <div className="space-y-1.5">
-                        <label className="text-[13px] font-medium">备注名称（可选）</label>
-                        <Input
-                          value={newHiveLabel}
-                          onChange={(e) => setNewHiveLabel(e.target.value)}
-                          placeholder="留空自动生成，账号邮箱将在登录授权后自动识别"
+                      {/* 2. 账号授权（同页完成） */}
+                      <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold">账号登录授权</span>
+                          {createAuthDone || draftHive?.status === "READY" ? (
+                            <Badge variant="success">已授权就绪</Badge>
+                          ) : createAuthUrl ? (
+                            <Badge variant="warning">等待授权完成</Badge>
+                          ) : (
+                            <Badge variant="neutral">待授权</Badge>
+                          )}
+                        </div>
+
+                        {createAuthDone || draftHive?.status === "READY" ? (
+                          <div className="flex items-center justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[13px] text-emerald-900">
+                            <div className="flex items-center gap-2">
+                              <Check className="h-4 w-4 shrink-0 text-emerald-700" />
+                              <span>
+                                授权成功
+                                {draftHive?.email ? `（${draftHive.email}）` : ""}
+                                {draftHiveId ? ` · 实例 ${draftHiveId}` : ""}
+                              </span>
+                            </div>
+                            <span className="text-xs text-emerald-700">可在下方确认模型范围后保存</span>
+                          </div>
+                        ) : (
+                          <>
+                            <Tabs
+                              value={createAuthTab}
+                              onValueChange={(v) => {
+                                setCreateAuthTab(v as "oauth" | "import");
+                                setCreateAuthError("");
+                              }}
+                            >
+                              <TabsList className="w-full">
+                                <TabsTrigger value="oauth" className="flex-1">
+                                  官方 OAuth 登录
+                                </TabsTrigger>
+                                <TabsTrigger value="import" className="flex-1">
+                                  导入凭据 JSON
+                                </TabsTrigger>
+                              </TabsList>
+                            </Tabs>
+
+                            {createAuthError && (
+                              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-800">
+                                {createAuthError}
+                              </div>
+                            )}
+
+                            {createAuthTab === "oauth" ? (
+                              !createAuthUrl ? (
+                                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--border)] bg-[var(--muted)]/40 px-3 py-2.5 text-[13px] text-[var(--muted-foreground)]">
+                                  <span>
+                                    点击生成 {providerLabel(newHiveProvider)} 官方授权链接，完成登录后将自动更新状态。
+                                  </span>
+                                  <Button
+                                    variant="accent"
+                                    size="sm"
+                                    disabled={createAuthBusy}
+                                    onClick={() => void handleStartCreateOAuth()}
+                                  >
+                                    {createAuthBusy ? "正在生成..." : "获取官方授权链接"}
+                                  </Button>
+                                </div>
+                              ) : (
+                                <div className="min-w-0 space-y-2.5">
+                                  <div className="flex min-w-0 items-center gap-2 overflow-hidden rounded-md border border-[var(--border)] bg-[var(--muted)]/50 p-2.5">
+                                    <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-[var(--foreground)]">
+                                      {createAuthUrl}
+                                    </span>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      className="shrink-0"
+                                      onClick={() =>
+                                        void copyText(createAuthUrl, () => setCopiedCreateAuthUrl(true))
+                                      }
+                                    >
+                                      {copiedCreateAuthUrl ? (
+                                        <Check className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <Copy className="h-3.5 w-3.5" />
+                                      )}
+                                      {copiedCreateAuthUrl ? "已复制" : "复制"}
+                                    </Button>
+                                    {createAuthUrl.startsWith("https://") && (
+                                      <Button asChild variant="accent" size="sm" className="shrink-0">
+                                        <a href={createAuthUrl} target="_blank" rel="noopener noreferrer">
+                                          <ExternalLink className="h-3.5 w-3.5" />
+                                          打开登录
+                                        </a>
+                                      </Button>
+                                    )}
+                                  </div>
+                                  {createAuthUserCode && (
+                                    <div className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--muted)]/50 px-3 py-2 text-[13px]">
+                                      <span className="text-[var(--muted-foreground)]">
+                                        设备验证码（User Code）
+                                      </span>
+                                      <span className="font-mono text-[15px] font-semibold tracking-wider text-[var(--foreground)]">
+                                        {createAuthUserCode}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {newHiveProvider === "codex" || newHiveProvider === "grok" ? (
+                                    <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
+                                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                                      <span>
+                                        请在浏览器打开上方链接完成登录，系统正在自动轮询授权状态，成功后此处会立即更新。
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-2">
+                                      <Input
+                                        value={createAuthCode}
+                                        onChange={(e) => setCreateAuthCode(e.target.value)}
+                                        placeholder={
+                                          newHiveProvider === "agy"
+                                            ? "粘贴 Google 页面显示的授权码"
+                                            : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
+                                        }
+                                      />
+                                      <Button
+                                        variant="accent"
+                                        size="sm"
+                                        className="shrink-0"
+                                        disabled={createAuthBusy || !createAuthCode.trim()}
+                                        onClick={() => void handleCompleteCreateOAuth()}
+                                      >
+                                        {createAuthBusy ? "提交中..." : "提交授权码"}
+                                      </Button>
+                                    </div>
+                                  )}
+                                </div>
+                              )
+                            ) : (
+                              <div className="space-y-2">
+                                <textarea
+                                  rows={4}
+                                  value={createAuthCredJson}
+                                  onChange={(e) => setCreateAuthCredJson(e.target.value)}
+                                  placeholder={
+                                    newHiveProvider === "codex"
+                                      ? "粘贴 ~/.codex/auth.json 内容"
+                                      : newHiveProvider === "grok"
+                                        ? "粘贴 ~/.grok/auth.json 内容"
+                                        : newHiveProvider === "agy"
+                                          ? "粘贴 antigravity-oauth-token 凭据内容"
+                                          : '粘贴 ~/.claude/.credentials.json 内容'
+                                  }
+                                  className="w-full rounded-md border border-[var(--input)] bg-[var(--card)] p-2.5 font-mono text-xs text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                                />
+                                <div className="flex justify-end">
+                                  <Button
+                                    variant="accent"
+                                    size="sm"
+                                    disabled={createAuthBusy || !createAuthCredJson.trim()}
+                                    onClick={() => void handleImportCreateCredentials()}
+                                  >
+                                    {createAuthBusy ? "导入中..." : "导入并验证凭据"}
+                                  </Button>
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      {/* 3. 接入模型范围（同页可选） */}
+                      <div className="space-y-2">
+                        <label className="text-[13px] font-semibold">接入模型范围</label>
+                        <ModelScopePicker
+                          provider={newHiveProvider}
+                          mode={newHiveModelMode}
+                          onModeChange={(nextMode) => {
+                            setNewHiveModelMode(nextMode);
+                            if (
+                              nextMode === "custom" &&
+                              !newHiveCustomTouched &&
+                              newHiveModels.length === 0
+                            ) {
+                              setNewHiveModels(
+                                modelsForProvider(newHiveProvider).map((m) => m.id),
+                              );
+                            }
+                          }}
+                          chosen={newHiveModels}
+                          onChosenChange={(next) => {
+                            setNewHiveCustomTouched(true);
+                            setNewHiveModels(next);
+                          }}
+                          pendingInput={newHiveCustomInput}
+                          onPendingInputChange={setNewHiveCustomInput}
+                          catalog={modelsForProvider(newHiveProvider)}
+                          discoveredExtra={draftHive?.discovered_models}
                         />
                       </div>
-
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <div className="space-y-1.5">
-                          <label className="text-[13px] font-medium">单号并发上限</label>
-                          <Input
-                            type="number"
-                            min={0}
-                            max={20}
-                            value={newHiveConcurrency}
-                            onChange={(e) => setNewHiveConcurrency(e.target.value)}
-                            placeholder="默认 2（填 0 表示不限）"
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-[13px] font-medium">绑定出口节点（代理池）</label>
-                          <Select
-                            value={newHiveEgress || "__none__"}
-                            onValueChange={(v) => setNewHiveEgress(v === "__none__" ? "" : v)}
-                          >
-                            <SelectTrigger>
-                              <SelectValue placeholder="暂不绑定（稍后配置）" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="__none__">暂不绑定（稍后配置）</SelectItem>
-                              {egressNodes.map((node) => {
-                                const tainted = node.tainted_providers.includes(newHiveProvider);
-                                const suffix = [
-                                  node.protocol,
-                                  node.country || node.last_ip || "未体检",
-                                  node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
-                                  tainted ? "已污染" : "",
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ");
-                                return (
-                                  <SelectItem key={node.id} value={node.id} disabled={tainted}>
-                                    {node.id} ({suffix})
-                                  </SelectItem>
-                                );
-                              })}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      </div>
-                      {egressNodes.length === 0 && (
-                        <p className="text-xs text-[var(--muted-foreground)]">
-                          代理池暂无节点，可先创建实例再到「出口代理池」添加静态代理。
-                        </p>
-                      )}
-                      <p className="text-xs text-[var(--muted-foreground)]">
-                        新建实例默认接入该订阅支持的全部模型；完成登录授权后可在实例列表中按需限制模型范围。
-                      </p>
                     </div>
                     <DialogFooter>
                       <Button
@@ -1813,14 +2365,20 @@ export function App() {
                           resetCreateHiveForm();
                         }}
                       >
-                        取消
+                        {draftHiveId ? "关闭" : "取消"}
                       </Button>
                       <Button
                         variant="accent"
                         disabled={submitting}
                         onClick={() => void handleCreateHive()}
                       >
-                        {submitting ? "创建中..." : "确认创建"}
+                        {submitting
+                          ? "保存中..."
+                          : createAuthDone || draftHive?.status === "READY"
+                            ? "保存并完成"
+                            : draftHiveId
+                              ? "后台等待并保存"
+                              : "仅创建实例（稍后授权）"}
                       </Button>
                     </DialogFooter>
                   </DialogContent>
@@ -2861,30 +3419,50 @@ export function App() {
           {/* RUNTIMES */}
           {section === "runtimes" && (
             <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[13px] text-[var(--muted-foreground)]">
+                  支持在界面一键下载安装官方二进制并检测最新版本（Claude Code / Grok Build / Antigravity CLI）
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={checkingUpdates || submitting}
+                  onClick={() => void handleCheckRuntimeUpdates()}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
+                  {checkingUpdates ? "正在检查更新..." : "检查更新"}
+                </Button>
+              </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 {[
                   {
                     id: "claude",
                     title: "Claude Code (claude)",
-                    desc: "Anthropic 官方二进制",
-                    actionLabel: "拉取最新版",
+                    desc: "Anthropic 官方二进制（容器只读挂载）",
                   },
                   {
                     id: "grok",
                     title: "Grok Build (grok)",
-                    desc: "xAI 原生静态二进制",
-                    actionLabel: "一键拉取",
+                    desc: "xAI 原生静态二进制（宿主机运行）",
                   },
                   {
                     id: "agy",
                     title: "Antigravity CLI (agy)",
-                    desc: "Google agy 交互 CLI",
-                    actionLabel: "同步宿主机 agy",
+                    desc: "Google 官方二进制（宿主机运行，SHA-512 校验）",
                   },
                 ].map((meta) => {
                   const summary = (runtimes?.tools ?? []).find((t) => t.tool === meta.id);
                   const activeVer = summary?.active_version || "";
                   const hostBin = summary?.host_bin || "";
+                  const upd = runtimeUpdates[meta.id];
+                  const isBusy = submitting && stagingTool === meta.id;
+                  const buttonLabel = isBusy
+                    ? "安装中..."
+                    : upd?.has_update
+                      ? `更新至 v${upd.latest_version}`
+                      : activeVer
+                        ? "拉取最新版"
+                        : "一键安装";
                   return (
                     <div
                       key={meta.id}
@@ -2904,15 +3482,31 @@ export function App() {
                           {activeVer ? `v${activeVer}` : hostBin ? "宿主机已就绪" : "未配置"}
                         </Badge>
                       </div>
+                      {upd && (
+                        <div className="text-xs">
+                          {upd.error ? (
+                            <span className="text-[var(--destructive)]">检查失败：{upd.error}</span>
+                          ) : upd.has_update ? (
+                            <span className="font-medium text-amber-700">
+                              发现新版本：v{upd.latest_version}
+                            </span>
+                          ) : upd.latest_version ? (
+                            <span className="text-emerald-700">
+                              官方最新：v{upd.latest_version}
+                              {activeVer ? "（已是最新）" : ""}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
                       <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
                         <span>已落盘 {summary?.staged_count ?? 0} 个版本</span>
                         <Button
-                          variant="outline"
+                          variant={upd?.has_update || !activeVer ? "default" : "outline"}
                           size="sm"
                           disabled={submitting}
                           onClick={() => void handleStageRuntime(meta.id, "latest")}
                         >
-                          {submitting ? "处理中..." : meta.actionLabel}
+                          {buttonLabel}
                         </Button>
                       </div>
                     </div>
@@ -3323,10 +3917,21 @@ export function App() {
                       </span>
                     </div>
                   )}
-                  {authTargetProvider === "codex" || authTargetProvider === "grok" ? (
-                    <p className="text-[12px] text-[var(--muted-foreground)]">
-                      请在浏览器打开上方链接完成登录，后台正在自动轮询状态，成功后实例将自动就绪。
-                    </p>
+                  {authDialogDone ? (
+                    <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[13px] text-emerald-900">
+                      <Check className="h-4 w-4 shrink-0 text-emerald-700" />
+                      <span>
+                        授权成功，实例已自动就绪
+                        {authTargetHive?.email ? `（${authTargetHive.email}）` : ""}。
+                      </span>
+                    </div>
+                  ) : authTargetProvider === "codex" || authTargetProvider === "grok" ? (
+                    <div className="flex items-center gap-2 text-[12px] text-[var(--muted-foreground)]">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                      <span>
+                        请在浏览器打开上方链接完成登录，系统正在自动轮询状态，成功后此处会立即更新。
+                      </span>
+                    </div>
                   ) : (
                     <div className="space-y-1.5">
                       <label className="text-[13px] font-medium">
@@ -3346,10 +3951,14 @@ export function App() {
                 </div>
               )}
               <DialogFooter>
-                <Button variant="outline" onClick={closeAuthDialog}>
-                  {authTargetProvider === "codex" || authTargetProvider === "grok" ? "关闭" : "取消"}
+                <Button variant={authDialogDone ? "accent" : "outline"} onClick={closeAuthDialog}>
+                  {authDialogDone
+                    ? "完成"
+                    : authTargetProvider === "codex" || authTargetProvider === "grok"
+                      ? "关闭"
+                      : "取消"}
                 </Button>
-                {authUrl && authTargetProvider !== "codex" && authTargetProvider !== "grok" && (
+                {authUrl && !authDialogDone && authTargetProvider !== "codex" && authTargetProvider !== "grok" && (
                   <Button
                     variant="accent"
                     disabled={authBusy || !authCode.trim()}
