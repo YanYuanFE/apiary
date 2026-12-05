@@ -1,0 +1,3831 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Toaster, toast } from "sonner";
+import {
+  Activity,
+  Box,
+  Check,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  Lock,
+  LogIn,
+  LogOut,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
+import { Badge } from "./components/ui/badge";
+import { Button } from "./components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./components/ui/dialog";
+import { Input } from "./components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "./components/ui/select";
+import { Separator } from "./components/ui/separator";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "./components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
+
+type Section =
+  | "overview"
+  | "hives"
+  | "egress"
+  | "gateway"
+  | "guard"
+  | "runtimes"
+  | "system";
+
+interface OverviewData {
+  node_mode: string;
+  hives_total: number;
+  hives_ready: number;
+  hives_available: number;
+  hives_cooldown: number;
+  active_concurrent: number;
+  max_concurrency: number;
+  queued_requests?: number;
+  parked_slots: number;
+  max_parked_slots: number;
+  rpm: number;
+  tpm_total: number;
+  tpm_uncached: number;
+  guard_blocks_24h: number;
+  netd_connected: boolean;
+}
+
+function formatInt(n: number | undefined): string {
+  return (n ?? 0).toLocaleString("en-US");
+}
+
+function formatCountWan(n: number | undefined): string {
+  const val = n ?? 0;
+  if (val >= 100_000_000) {
+    return `${(val / 100_000_000).toFixed(2)}亿`;
+  }
+  if (val >= 10_000) {
+    return `${(val / 10_000).toFixed(1)}万`;
+  }
+  return val.toLocaleString("en-US");
+}
+
+interface HiveAccount {
+  id: string;
+  provider: string;
+  label: string;
+  email: string;
+  status: string;
+  egress_node_id: string;
+  allowed_models?: string[];
+  discovered_models?: string[];
+  quota_5h_used_pct: number;
+  quota_7d_used_pct: number;
+  max_active_concurrency: number;
+  max_parked_slots: number;
+  container_running?: boolean;
+  active_requests?: number;
+  parked_requests?: number;
+}
+
+interface ModelOption {
+  id: string;
+  name: string;
+  family?: string;
+  gated?: boolean;
+}
+
+interface ModelCatalogData {
+  providers: { id: string; name: string; supported: boolean }[];
+  models: Record<string, ModelOption[]>;
+}
+
+const FALLBACK_CLAUDE_MODELS: ModelOption[] = [
+  { id: "claude-fable-5-2", name: "Claude Fable 5.2", family: "fable" },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", family: "opus" },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", family: "sonnet" },
+  { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", family: "haiku" },
+  { id: "claude-fable-5-1", name: "Claude Fable 5.1", family: "fable" },
+  { id: "claude-opus-5", name: "Claude Opus 5", family: "opus" },
+  { id: "claude-sonnet-5", name: "Claude Sonnet 5", family: "sonnet" },
+  { id: "claude-fable-5", name: "Claude Fable 5", family: "fable" },
+  { id: "claude-opus-4-8", name: "Claude Opus 4.8", family: "opus" },
+  { id: "claude-opus-4-7", name: "Claude Opus 4.7", family: "opus" },
+  { id: "claude-opus-4-6", name: "Claude Opus 4.6", family: "opus" },
+  { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", family: "sonnet" },
+  { id: "claude-opus-4-5", name: "Claude Opus 4.5", family: "opus" },
+  { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", family: "sonnet" },
+  { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", family: "haiku" },
+];
+
+function providerLabel(provider: string): string {
+  switch (provider) {
+    case "claude_code":
+      return "Claude Code";
+    case "codex":
+      return "OpenAI Codex";
+    case "gemini":
+      return "Google Gemini";
+    default:
+      return provider;
+  }
+}
+
+function normalizeModelIdClient(raw: string): string {
+  let v = raw.trim().toLowerCase();
+  for (const prefix of ["anthropic/", "openai/", "google/"]) {
+    if (v.startsWith(prefix)) {
+      v = v.slice(prefix.length).trim();
+      break;
+    }
+  }
+  while (true) {
+    const openIdx = v.indexOf("[");
+    if (openIdx <= 0) break;
+    const closeRel = v.slice(openIdx).indexOf("]");
+    if (closeRel <= 0) break;
+    v = (v.slice(0, openIdx) + v.slice(openIdx + closeRel + 1)).trim();
+  }
+  const colonIdx = v.indexOf(":");
+  if (colonIdx > 0) {
+    v = v.slice(0, colonIdx).trim();
+  }
+  return v;
+}
+
+function parseCustomModelTokens(raw: string): { ids: string[]; error?: string } {
+  const parts = raw
+    .split(/[\s,，]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return { ids: [] };
+  }
+  const ids: string[] = [];
+  for (const p of parts) {
+    if (p === "*") {
+      return {
+        ids: [],
+        error: "若需接入全部模型，请直接选择「全部可用模型」，不要输入 *",
+      };
+    }
+    const clean = normalizeModelIdClient(p);
+    if (!clean || clean.length > 96 || /[\s/"'\\,]/.test(clean)) {
+      return { ids: [], error: `无效的模型标识：${p}` };
+    }
+    if (clean.includes("*")) {
+      const prefix = clean.endsWith("*") ? clean.slice(0, -1) : "";
+      if (prefix.length < 3 || prefix.includes("*")) {
+        return {
+          ids: [],
+          error: `通配规则仅支持前缀匹配（如 claude-sonnet-*）：${p}`,
+        };
+      }
+    }
+    if (!ids.includes(clean)) {
+      ids.push(clean);
+    }
+  }
+  return { ids };
+}
+
+function isProPresetModel(m: ModelOption): boolean {
+  if (m.gated) return false;
+  return (
+    m.family === "sonnet" ||
+    m.family === "haiku" ||
+    m.id.includes("sonnet") ||
+    m.id.includes("haiku")
+  );
+}
+
+function formatAuditStateDisplay(
+  action: string,
+  val: string
+): { short: string; full: string } {
+  if (action === "update_concurrency" && val === "0") {
+    return { short: "不限 (0)", full: "不限 (0)" };
+  }
+  if (action === "update_models") {
+    if (!val || val === "ALL") {
+      return { short: "全部可用模型", full: "全部可用模型" };
+    }
+    const items = val.split(",").filter(Boolean);
+    const full = items.join(", ");
+    if (items.length <= 2) {
+      return { short: full, full };
+    }
+    return {
+      short: `限定 ${items.length} 个 (${items.slice(0, 2).join(", ")} 等)`,
+      full,
+    };
+  }
+  const lbl = statusLabel(val);
+  return { short: lbl, full: lbl };
+}
+
+interface EgressNode {
+  id: string;
+  name: string;
+  shard_id: string;
+  protocol: string;
+  last_ip: string;
+  country: string;
+  timezone: string;
+  lang?: string;
+  latency_ms: number;
+  status: string;
+  bound_accounts: number;
+  tainted_providers: string[];
+}
+
+interface GatewayKey {
+  id: string;
+  name: string;
+  key_prefix: string;
+  rpm_limit: number;
+  concurrency_limit: number;
+  risk_score: number;
+  status: string;
+}
+
+interface GuardEvent {
+  request_id: string;
+  gateway_key_id: string;
+  model: string;
+  layer: string;
+  action: string;
+  shadow: boolean;
+  rule: string;
+  latency_ms: number;
+}
+
+interface GuardConfigData {
+  mode: "off" | "shadow" | "block";
+  api_url: string;
+  resolved_endpoint: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  circuit_open: boolean;
+  cache_entries: number;
+}
+
+interface StagedRuntime {
+  version: string;
+  abi: string;
+  sha256?: string;
+  binary_path: string;
+  container_path: string;
+  size_bytes: number;
+  modified_at: string;
+  active: boolean;
+}
+
+interface RuntimesData {
+  runtimes_dir: string;
+  active_claude_bin: string;
+  default_abi: string;
+  items: StagedRuntime[];
+}
+
+interface AuditEntry {
+  id: number;
+  actor: string;
+  target_type: string;
+  target_id: string;
+  action: string;
+  before_state: string;
+  after_state: string;
+  created_at: string;
+}
+
+interface SystemStatusData {
+  host: {
+    hostname: string;
+    os_name: string;
+    arch: string;
+    cpu_cores: number;
+    load_1m: number;
+    load_5m: number;
+    load_15m: number;
+    mem_total_bytes: number;
+    mem_avail_bytes: number;
+    mem_used_pct: number;
+    estimated_extra_pods: number;
+    disk_total_bytes: number;
+    disk_free_bytes: number;
+    disk_used_pct: number;
+    db_size_bytes: number;
+    uptime_seconds: number;
+  };
+  netd_healthy: boolean;
+  docker_ok: boolean;
+  docker_version: string;
+  running_containers: number;
+  mihomo_ok: boolean;
+  mihomo_version: string;
+  claude_ok: boolean;
+  claude_version: string;
+  staged_runtimes: number;
+  audit_logs: AuditEntry[];
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${(bytes / 1024).toFixed(0)} KB`;
+}
+
+function formatUptime(sec: number): string {
+  if (!sec || sec < 60) return `${Math.max(1, sec || 0)} 秒`;
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${mins} 分`;
+  return `${mins} 分钟`;
+}
+
+function auditActionLabel(targetType: string, action: string): string {
+  const key = `${targetType}:${action}`.toLowerCase();
+  switch (key) {
+    case "hive_account:create":
+      return "新建账号实例";
+    case "hive_account:transition":
+      return "实例状态变更";
+    case "hive_account:update_egress":
+      return "绑定 / 切换出口代理";
+    case "hive_account:update_concurrency":
+      return "调整单号并发上限";
+    case "hive_account:update_models":
+      return "调整接入模型范围";
+    case "hive_account:reset_identity":
+      return "一键换机重置指纹";
+    case "hive_account:delete":
+      return "删除账号实例";
+    case "egress_node:upsert":
+      return "录入 / 更新代理节点";
+    case "egress_node:delete":
+      return "删除代理节点";
+    case "egress_node:taint":
+      return "自动标记污染代理";
+    case "gateway_key:revoke":
+      return "吊销网关访问密钥";
+    case "system_setting:upsert":
+      return "更新安全护栏配置";
+    default:
+      return action;
+  }
+}
+
+const NAV_ITEMS: { id: Section; label: string; icon: typeof Activity }[] = [
+  { id: "overview", label: "总览", icon: Activity },
+  { id: "hives", label: "账号与实例", icon: Box },
+  { id: "egress", label: "出口代理池", icon: Globe },
+  { id: "gateway", label: "网关与密钥", icon: KeyRound },
+  { id: "guard", label: "安全护栏", icon: ShieldAlert },
+  { id: "runtimes", label: "CLI 运行时", icon: Cpu },
+  { id: "system", label: "宿主机状态", icon: Server },
+];
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case "READY":
+      return "就绪";
+    case "NEED_AUTH":
+      return "待授权";
+    case "PROBE_EGRESS":
+      return "待启用";
+    case "DRAINING":
+      return "已暂停调度";
+    case "SLEEPING":
+      return "已休眠";
+    case "PAUSED":
+      return "已暂停";
+    case "COOLDOWN":
+      return "冷却中";
+    case "RESTING":
+      return "休息中";
+    case "BANNED":
+      return "已封禁";
+    case "AUTH_EXPIRED":
+      return "授权过期";
+    case "EGRESS_ERR":
+      return "出口异常";
+    case "HEALTHY":
+      return "正常";
+    case "UNPROBED":
+      return "未检测";
+    case "DEGRADED":
+      return "不稳定";
+    case "OFFLINE":
+      return "离线";
+    case "ACTIVE":
+      return "启用中";
+    case "REVOKED":
+      return "已吊销";
+    case "BLOCK":
+      return "已拦截";
+    case "SOFT_ALERT":
+      return "告警";
+    case "DELETED":
+      return "已删除";
+    default:
+      return status;
+  }
+}
+
+function statusVariant(status: string): "success" | "warning" | "danger" | "neutral" {
+  switch (status) {
+    case "READY":
+    case "HEALTHY":
+    case "ACTIVE":
+      return "success";
+    case "NEED_AUTH":
+    case "PROBE_EGRESS":
+    case "DRAINING":
+    case "COOLDOWN":
+    case "RESTING":
+    case "DEGRADED":
+      return "warning";
+    case "BANNED":
+    case "EGRESS_ERR":
+    case "AUTH_EXPIRED":
+    case "OFFLINE":
+    case "REVOKED":
+    case "BLOCK":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}
+
+export function App() {
+  const [section, setSection] = useState<Section>("overview");
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [hives, setHives] = useState<HiveAccount[]>([]);
+  const [egressNodes, setEgressNodes] = useState<EgressNode[]>([]);
+  const [gatewayKeys, setGatewayKeys] = useState<GatewayKey[]>([]);
+  const [guardEvents, setGuardEvents] = useState<GuardEvent[]>([]);
+  const [guardConfig, setGuardConfig] = useState<GuardConfigData | null>(null);
+  const [runtimes, setRuntimes] = useState<RuntimesData | null>(null);
+  const [systemStatus, setSystemStatus] = useState<SystemStatusData | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [sessionState, setSessionState] = useState<"checking" | "locked" | "unlocked">("checking");
+  const [authRequired, setAuthRequired] = useState(true);
+  const [loginCode, setLoginCode] = useState("");
+  const [showLoginCode, setShowLoginCode] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState("");
+
+  // Dialog states
+  const [hiveDialogOpen, setHiveDialogOpen] = useState(false);
+  const [egressDialogOpen, setEgressDialogOpen] = useState(false);
+  const [keyDialogOpen, setKeyDialogOpen] = useState(false);
+  const [guardDialogOpen, setGuardDialogOpen] = useState(false);
+  const [guardFormMode, setGuardFormMode] = useState<"off" | "shadow" | "block">("off");
+  const [guardFormUrl, setGuardFormUrl] = useState("");
+  const [guardFormModel, setGuardFormModel] = useState("deepseek-chat");
+  const [guardFormKey, setGuardFormKey] = useState("");
+  const [guardTesting, setGuardTesting] = useState(false);
+  const [runtimeDialogOpen, setRuntimeDialogOpen] = useState(false);
+  const [newRuntimeVersion, setNewRuntimeVersion] = useState("latest");
+  const [newRuntimeAbi, setNewRuntimeAbi] = useState("linux-x64");
+  const [resetTarget, setResetTarget] = useState<HiveAccount | null>(null);
+  const [resetNewEgress, setResetNewEgress] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
+  const refreshSeqRef = useRef(0);
+  const [authTargetId, setAuthTargetId] = useState<string | null>(null);
+  const [authTab, setAuthTab] = useState<"oauth" | "import">("oauth");
+  const [authUrl, setAuthUrl] = useState("");
+  const [authCode, setAuthCode] = useState("");
+  const [authCredJson, setAuthCredJson] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+
+  // Form states
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogData | null>(null);
+  const [newHiveId, setNewHiveId] = useState("");
+  const [newHiveProvider, setNewHiveProvider] = useState("claude_code");
+  const [newHiveEmail, setNewHiveEmail] = useState("");
+  const [newHiveEgress, setNewHiveEgress] = useState("");
+  const [newHiveConcurrency, setNewHiveConcurrency] = useState("2");
+  const [newHiveModelMode, setNewHiveModelMode] = useState<"all" | "custom">("all");
+  const [newHiveModels, setNewHiveModels] = useState<string[]>([]);
+  const [newHiveCustomInput, setNewHiveCustomInput] = useState("");
+  const [newHiveCustomTouched, setNewHiveCustomTouched] = useState(false);
+  const [concurrencyTarget, setConcurrencyTarget] = useState<HiveAccount | null>(null);
+  const [concurrencyValue, setConcurrencyValue] = useState("2");
+  const [modelsTarget, setModelsTarget] = useState<HiveAccount | null>(null);
+  const [modelsEditMode, setModelsEditMode] = useState<"all" | "custom">("all");
+  const [modelsEditChosen, setModelsEditChosen] = useState<string[]>([]);
+  const [modelsEditCustomInput, setModelsEditCustomInput] = useState("");
+  const [modelsEditCustomTouched, setModelsEditCustomTouched] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<HiveAccount | null>(null);
+  const [deleteForce, setDeleteForce] = useState(false);
+  const [egressMode, setEgressMode] = useState<"yaml" | "uri">("yaml");
+  const [newEgressId, setNewEgressId] = useState("");
+  const [newEgressUri, setNewEgressUri] = useState("");
+  const [newEgressYaml, setNewEgressYaml] = useState("");
+  const [egressBindTarget, setEgressBindTarget] = useState<HiveAccount | null>(null);
+  const [egressBindValue, setEgressBindValue] = useState("");
+  const [newKeyName, setNewKeyName] = useState("");
+  const [mintedSecret, setMintedSecret] = useState("");
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
+  // Filter states
+  const [guardFilter, setGuardFilter] = useState<"ALL" | "L1" | "L2">("ALL");
+  const [guardSearch, setGuardSearch] = useState("");
+
+  const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
+    setRefreshing(true);
+    try {
+      const [ovRes, hvRes, egRes, gkRes, geRes, gcRes, rtRes, sysRes, mcRes] = await Promise.all([
+        fetch("/api/v1/overview"),
+        fetch("/api/v1/hives"),
+        fetch("/api/v1/egress/nodes"),
+        fetch("/api/v1/gateway-keys"),
+        fetch("/api/v1/guard/events"),
+        fetch("/api/v1/guard/config"),
+        fetch("/api/v1/runtimes"),
+        fetch("/api/v1/system"),
+        fetch("/api/v1/models/catalog"),
+      ]);
+      if (seq !== refreshSeqRef.current) return;
+      const allRes = [ovRes, hvRes, egRes, gkRes, geRes, gcRes, rtRes, sysRes];
+      if (allRes.some((r) => r.status === 401) || mcRes.status === 401) {
+        setSessionState("locked");
+        return;
+      }
+      const failed = allRes.find((r) => !r.ok);
+      if (failed) {
+        toast.error(`控制面接口返回 HTTP ${failed.status}，已保留上次加载的数据。`);
+      }
+      if (ovRes.ok) setOverview((await ovRes.json()) as OverviewData);
+      if (hvRes.ok) setHives(((await hvRes.json()) as { items?: HiveAccount[] }).items ?? []);
+      if (egRes.ok) setEgressNodes(((await egRes.json()) as { items?: EgressNode[] }).items ?? []);
+      if (gkRes.ok) setGatewayKeys(((await gkRes.json()) as { items?: GatewayKey[] }).items ?? []);
+      if (geRes.ok) setGuardEvents(((await geRes.json()) as { items?: GuardEvent[] }).items ?? []);
+      if (gcRes.ok) setGuardConfig((await gcRes.json()) as GuardConfigData);
+      if (rtRes.ok) setRuntimes((await rtRes.json()) as RuntimesData);
+      if (sysRes.ok) setSystemStatus((await sysRes.json()) as SystemStatusData);
+      if (mcRes.ok) setModelCatalog((await mcRes.json()) as ModelCatalogData);
+    } catch {
+      if (seq === refreshSeqRef.current) {
+        toast.error("无法连接控制面接口，请检查 apiary-server 运行状态。");
+      }
+    } finally {
+      if (seq === refreshSeqRef.current) {
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let canceled = false;
+    fetch("/api/v1/auth/session")
+      .then(async (r) => {
+        if (!r.ok) {
+          if (!canceled) setSessionState("locked");
+          return;
+        }
+        const d = (await r.json()) as { authenticated?: boolean; auth_required?: boolean };
+        if (canceled) return;
+        setAuthRequired(d.auth_required !== false);
+        setSessionState(d.authenticated ? "unlocked" : "locked");
+      })
+      .catch(() => {
+        if (!canceled) setSessionState("locked");
+      });
+    return () => {
+      canceled = true;
+    };
+  }, []);
+
+  const refreshOverviewFast = useCallback(async () => {
+    try {
+      const [ovRes, hvRes] = await Promise.all([fetch("/api/v1/overview"), fetch("/api/v1/hives")]);
+      if (ovRes.status === 401 || hvRes.status === 401) {
+        setSessionState("locked");
+        return;
+      }
+      if (ovRes.ok) setOverview((await ovRes.json()) as OverviewData);
+      if (hvRes.ok) setHives(((await hvRes.json()) as { items?: HiveAccount[] }).items ?? []);
+    } catch {
+      // ignore transient fast-poll error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (sessionState !== "unlocked") return;
+    void refreshAll();
+    let sseDebounce: number | undefined;
+    const es = new EventSource("/api/v1/events");
+    es.addEventListener("ready", () => setSseConnected(true));
+    es.addEventListener("refresh", () => {
+      if (sseDebounce !== undefined) window.clearTimeout(sseDebounce);
+      sseDebounce = window.setTimeout(() => {
+        sseDebounce = undefined;
+        void refreshAll();
+      }, 350);
+    });
+    es.onerror = () => setSseConnected(false);
+    const intervalMs = section === "overview" ? 5000 : 20000;
+    const poll = window.setInterval(() => {
+      if (section === "overview") {
+        void refreshOverviewFast();
+      } else {
+        void refreshAll();
+      }
+    }, intervalMs);
+    return () => {
+      es.close();
+      if (sseDebounce !== undefined) window.clearTimeout(sseDebounce);
+      window.clearInterval(poll);
+    };
+  }, [sessionState, section, refreshAll, refreshOverviewFast]);
+
+  async function handleAdminLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!loginCode.trim() || loginBusy) return;
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: loginCode.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { authenticated?: boolean; error?: string };
+      if (res.ok && data.authenticated) {
+        setLoginCode("");
+        setLoginError("");
+        setSessionState("unlocked");
+        toast.success("验证通过，欢迎进入 Apiary 控制台");
+      } else {
+        setLoginError(data.error ?? "授权码验证未通过");
+      }
+    } catch {
+      setLoginError("无法连接服务器，请检查网络或服务状态");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleAdminLogout() {
+    try {
+      await fetch("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // ignore network error on logout
+    }
+    setSseConnected(false);
+    setSessionState("locked");
+    toast.success("已退出控制台登录会话");
+  }
+
+  const filteredGuardEvents = useMemo(() => {
+    return guardEvents.filter((ev) => {
+      if (guardFilter !== "ALL" && ev.layer !== guardFilter) return false;
+      if (guardSearch.trim() !== "") {
+        const q = guardSearch.trim().toLowerCase();
+        return (
+          ev.request_id.toLowerCase().includes(q) ||
+          ev.rule.toLowerCase().includes(q) ||
+          ev.model.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [guardEvents, guardFilter, guardSearch]);
+
+  const availableClaudeModels = useMemo<ModelOption[]>(() => {
+    const list = modelCatalog?.models?.claude_code;
+    return list && list.length > 0 ? list : FALLBACK_CLAUDE_MODELS;
+  }, [modelCatalog]);
+
+  const liveDeleteTarget = useMemo<HiveAccount | null>(() => {
+    if (!deleteTarget) return null;
+    return hives.find((h) => h.id === deleteTarget.id) ?? deleteTarget;
+  }, [deleteTarget, hives]);
+
+  function resetCreateHiveForm() {
+    setNewHiveId("");
+    setNewHiveProvider("claude_code");
+    setNewHiveEmail("");
+    setNewHiveEgress("");
+    setNewHiveConcurrency("2");
+    setNewHiveModelMode("all");
+    setNewHiveModels([]);
+    setNewHiveCustomInput("");
+    setNewHiveCustomTouched(false);
+  }
+
+  async function handleCreateHive() {
+    if (!newHiveId.trim() || submitting) return;
+    const rawConc = newHiveConcurrency.trim() || "2";
+    const parsedConc = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
+    if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
+      toast.error("单号并发上限需填写 0（不限）至 20 之间的整数。");
+      return;
+    }
+    let finalModels: string[] = [];
+    if (newHiveModelMode === "custom") {
+      const merged = [...newHiveModels];
+      if (newHiveCustomInput.trim()) {
+        const parsed = parseCustomModelTokens(newHiveCustomInput);
+        if (parsed.error) {
+          toast.error(parsed.error);
+          return;
+        }
+        for (const id of parsed.ids) {
+          if (!merged.includes(id)) merged.push(id);
+        }
+      }
+      if (merged.length === 0) {
+        toast.error("选择「仅接入指定模型」时请至少勾选一个模型，或切回「全部可用模型」。");
+        return;
+      }
+      finalModels = merged;
+    }
+    setSubmitting(true);
+    try {
+      const boundNode = egressNodes.find((n) => n.id === newHiveEgress.trim());
+      const res = await fetch("/api/v1/hives", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: newHiveId.trim(),
+          label: newHiveId.trim(),
+          email: newHiveEmail.trim(),
+          egress_node_id: newHiveEgress.trim(),
+          tz: boundNode?.timezone || "",
+          lang: boundNode?.lang || "",
+          provider: newHiveProvider,
+          max_active_concurrency: parsedConc,
+          allowed_models: finalModels,
+        }),
+      });
+      if (res.ok) {
+        const createdId = newHiveId.trim();
+        resetCreateHiveForm();
+        setHiveDialogOpen(false);
+        toast.success(`已创建账号实例 ${createdId}，请继续完成 Claude 账号登录授权。`);
+        openAuthDialog(createdId);
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "创建账号实例失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法创建账号实例。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function openModelsDialog(acc: HiveAccount) {
+    const cur = acc.allowed_models ?? [];
+    setModelsTarget(acc);
+    setModelsEditMode(cur.length > 0 ? "custom" : "all");
+    setModelsEditChosen([...cur]);
+    setModelsEditCustomInput("");
+    setModelsEditCustomTouched(cur.length > 0);
+  }
+
+  async function handleSaveHiveModels() {
+    if (!modelsTarget || submitting) return;
+    let payload: string[] = [];
+    if (modelsEditMode === "custom") {
+      const merged = [...modelsEditChosen];
+      if (modelsEditCustomInput.trim()) {
+        const parsed = parseCustomModelTokens(modelsEditCustomInput);
+        if (parsed.error) {
+          toast.error(parsed.error);
+          return;
+        }
+        for (const id of parsed.ids) {
+          if (!merged.includes(id)) merged.push(id);
+        }
+      }
+      if (merged.length === 0) {
+        toast.error("选择「仅接入指定模型」时请至少勾选一个模型，或切回「全部可用模型」。");
+        return;
+      }
+      payload = merged;
+    }
+    const prev = modelsTarget.allowed_models ?? [];
+    if (
+      prev.length === payload.length &&
+      payload.every((id) => prev.includes(id))
+    ) {
+      setModelsTarget(null);
+      setModelsEditCustomInput("");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(modelsTarget.id)}/models`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allowed_models: payload }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "保存账号接入模型失败。");
+      } else {
+        toast.success(
+          payload.length === 0
+            ? `实例 ${modelsTarget.id} 已恢复为接入全部可用模型（实时生效）。`
+            : `实例 ${modelsTarget.id} 已限制仅服务 ${payload.length} 个模型（其余模型自动分流至其他账号）。`
+        );
+        setModelsTarget(null);
+        setModelsEditCustomInput("");
+        await refreshAll();
+      }
+    } catch {
+      toast.error("网络请求失败，无法保存账号接入模型。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleDeleteHive() {
+    if (!deleteTarget || submitting) return;
+    setSubmitting(true);
+    try {
+      const qs = deleteForce ? "?force=true" : "";
+      const res = await fetch(
+        `/api/v1/hives/${encodeURIComponent(deleteTarget.id)}${qs}`,
+        { method: "DELETE" }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        active_requests?: number;
+        parked_requests?: number;
+      };
+      if (!res.ok) {
+        if (res.status === 409) {
+          setDeleteTarget((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  active_requests: data.active_requests ?? Math.max(1, prev.active_requests ?? 0),
+                  parked_requests: data.parked_requests ?? prev.parked_requests ?? 0,
+                }
+              : null
+          );
+          toast.error(data.error ?? "实例仍有进行中的请求，如确认放弃可勾选强制删除。");
+          await refreshAll();
+        } else if (res.status === 404) {
+          setDeleteTarget(null);
+          setDeleteForce(false);
+          toast.info("该实例已被移除。");
+          await refreshAll();
+        } else {
+          toast.error(data.error ?? "删除账号实例失败。");
+        }
+        return;
+      }
+      const deletedId = deleteTarget.id;
+      setDeleteTarget(null);
+      setDeleteForce(false);
+      toast.success(`已彻底删除账号实例 ${deletedId} 并清理本地隔离容器与凭据目录。`);
+      await refreshAll();
+    } catch {
+      toast.error("网络请求失败，无法删除账号实例。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleUpdateHiveConcurrency(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!concurrencyTarget || submitting) return;
+    const rawConc = concurrencyValue.trim();
+    const parsed = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 20) {
+      toast.error("请输入 0（不限）至 20 之间的整数。");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(concurrencyTarget.id)}/concurrency`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ max_active_concurrency: parsed }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "更新单号并发上限失败。");
+      } else {
+        toast.success(
+          `实例 ${concurrencyTarget.id} 单号并发已更新为 ${parsed === 0 ? "不限" : parsed}（立即生效）。`
+        );
+        setConcurrencyTarget(null);
+        await refreshAll();
+      }
+    } catch {
+      toast.error("网络请求失败，无法更新单号并发上限。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function openAuthDialog(id: string) {
+    setAuthTargetId(id);
+    setAuthTab("oauth");
+    setAuthUrl("");
+    setAuthCode("");
+    setAuthCredJson("");
+    setAuthError("");
+    setCopiedAuthUrl(false);
+  }
+
+  async function handleStartCLIOAuth() {
+    if (!authTargetId || authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/start`, {
+        method: "POST",
+      });
+      const data = (await res.json().catch(() => ({}))) as { auth_url?: string; error?: string };
+      if (!res.ok || !data.auth_url) {
+        setAuthError(data.error ?? "获取授权链接失败。");
+      } else {
+        setAuthUrl(data.auth_url);
+        setCopiedAuthUrl(false);
+      }
+    } catch {
+      setAuthError("网络请求失败，无法获取授权链接。");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleCompleteCLIOAuth() {
+    if (!authTargetId || !authCode.trim() || authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: authCode.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setAuthError(data.error ?? "提交授权码失败。");
+      } else {
+        toast.success(`实例 ${authTargetId} 授权成功，已进入出口体检阶段。`);
+        setAuthTargetId(null);
+        await refreshAll();
+      }
+    } catch {
+      setAuthError("网络请求失败，无法提交授权码。");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleImportCredentials() {
+    if (!authTargetId || !authCredJson.trim() || authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ credentials_json: authCredJson.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setAuthError(data.error ?? "导入凭据失败。");
+      } else {
+        toast.success(`实例 ${authTargetId} 凭据已以 0600 权限落盘至独立数据卷，已进入出口体检阶段。`);
+        setAuthTargetId(null);
+        await refreshAll();
+      }
+    } catch {
+      setAuthError("网络请求失败，无法导入凭据。");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleRestartHivePod(id: string) {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(id)}/start`, {
+        method: "POST",
+      });
+      const data = (await res.json().catch(() => ({}))) as { container?: string; error?: string };
+      if (res.ok) {
+        toast.success(`实例 ${id} 已重新拉起隔离容器 ${data.container ?? ""}`);
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "重新拉起实例失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法重新拉起实例。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleProbeEgress(id: string) {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/v1/egress/nodes/${encodeURIComponent(id)}/probe`, {
+        method: "POST",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        probe?: { ip: string; country: string; latency_ms: number };
+        error?: string;
+      };
+      if (res.ok && data.probe) {
+        toast.success(
+          `节点 ${id} 体检通过：出口 IP ${data.probe.ip} (${data.probe.country || "未知"})，延迟 ${data.probe.latency_ms} ms。`
+        );
+        await refreshAll();
+      } else {
+        toast.error(`节点 ${id} 体检失败：${data.error ?? "代理不可达"}`);
+        await refreshAll();
+      }
+    } catch {
+      toast.error("网络请求失败，无法执行出口节点体检。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function closeAuthDialog() {
+    if (authTargetId && authUrl) {
+      void fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/cancel`, {
+        method: "POST",
+      }).catch(() => undefined);
+    }
+    setAuthTargetId(null);
+  }
+
+  async function handleTransitionHive(id: string, to: string) {
+    if (pendingActionId === id) return;
+    setPendingActionId(id);
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(id)}/transition`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to }),
+      });
+      if (res.ok) {
+        toast.success(`实例 ${id} 已切换至「${statusLabel(to)}」。`);
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "状态流转被状态机拒绝。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法切换实例状态。");
+    } finally {
+      setPendingActionId(null);
+    }
+  }
+
+  async function handleResetIdentity(id: string) {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const chosenNode = egressNodes.find((n) => n.id === resetNewEgress);
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(id)}/reset-identity`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          new_egress_node_id: resetNewEgress,
+          tz: chosenNode?.timezone || "",
+          lang: chosenNode?.lang || "",
+        }),
+      });
+      if (res.ok) {
+        setResetTarget(null);
+        setResetNewEgress("");
+        toast.success(`实例 ${id} 已完成一键换机并归档旧数据卷，请重新登录授权。`);
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "一键换机失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法执行一键换机。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleCreateEgress() {
+    if (!newEgressId.trim() || submitting) return;
+    if (egressMode === "yaml" && !newEgressYaml.trim()) return;
+    if (egressMode === "uri" && !newEgressUri.trim()) return;
+    setSubmitting(true);
+    try {
+      const payload =
+        egressMode === "yaml"
+          ? {
+              id: newEgressId.trim(),
+              name: newEgressId.trim(),
+              raw_yaml: newEgressYaml.replace(/^(?:\r?\n)+|\s+$/g, ""),
+            }
+          : {
+              id: newEgressId.trim(),
+              name: newEgressId.trim(),
+              proxy_uri: newEgressUri.trim(),
+            };
+      const res = await fetch("/api/v1/egress/nodes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        setNewEgressId("");
+        setNewEgressUri("");
+        setNewEgressYaml("");
+        setEgressDialogOpen(false);
+        toast.success("已加密保存出口节点。");
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "录入出口节点失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法录入出口节点。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleDeleteEgress(id: string) {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/v1/egress/nodes/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        toast.success(`已删除出口节点 ${id}。`);
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "删除出口节点失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法删除出口节点。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleUpdateHiveEgress() {
+    if (!egressBindTarget || submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch(
+        `/api/v1/hives/${encodeURIComponent(egressBindTarget.id)}/egress`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ egress_node_id: egressBindValue }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        restarted?: boolean;
+        error?: string;
+      };
+      if (res.ok) {
+        toast.success(
+          egressBindValue
+            ? `实例 ${egressBindTarget.id} 已绑定出口 ${egressBindValue}${data.restarted ? "（已热重启容器生效）" : ""}。`
+            : `实例 ${egressBindTarget.id} 已解除出口绑定。`
+        );
+        setEgressBindTarget(null);
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "更新绑定出口失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法更新绑定出口。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleCreateKey() {
+    if (!newKeyName.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      const id = "gk-" + Date.now().toString(36);
+      const res = await fetch("/api/v1/gateway-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name: newKeyName.trim(),
+          allowed_providers: ["claude_code"],
+          rpm_limit: 120,
+          concurrency_limit: 20,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { secret: string };
+        setMintedSecret(data.secret);
+        setCopiedSecret(false);
+        setNewKeyName("");
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "签发访问密钥失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法签发访问密钥。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleRevokeKey(id: string, name: string) {
+    if (pendingActionId === id) return;
+    setPendingActionId(id);
+    try {
+      const res = await fetch(`/api/v1/gateway-keys/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        toast.success(`访问密钥 ${name} 已吊销。`);
+        await refreshAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "吊销密钥失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法吊销密钥。");
+    } finally {
+      setPendingActionId(null);
+    }
+  }
+
+  async function handleStageRuntime() {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/runtimes/stage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          version: newRuntimeVersion.trim() || "latest",
+          abi: newRuntimeAbi,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        staged?: StagedRuntime;
+        error?: string;
+      };
+      if (res.ok && data.staged) {
+        setRuntimeDialogOpen(false);
+        toast.success(`已下载并校验官方 Claude Code ${data.staged.version} (${data.staged.abi})。`);
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "拉取官方运行时失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法拉取官方运行时。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function openGuardConfigDialog() {
+    setGuardFormMode(guardConfig?.mode ?? "off");
+    setGuardFormUrl(guardConfig?.api_url ?? "");
+    setGuardFormModel(guardConfig?.model || "deepseek-chat");
+    setGuardFormKey("");
+    setGuardDialogOpen(true);
+  }
+
+  async function handleTestGuardConfig() {
+    if (guardTesting) return;
+    setGuardTesting(true);
+    try {
+      const res = await fetch("/api/v1/guard/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: guardFormUrl.trim(),
+          model: guardFormModel.trim(),
+          api_key: guardFormKey.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        verdict?: string;
+        latency_ms?: number;
+        error?: string;
+      };
+      if (res.ok && data.ok) {
+        toast.success(`L2 语义模型连通正常（判定 ${data.verdict}，耗时 ${data.latency_ms ?? 0} ms）`);
+      } else {
+        toast.error(data.error ?? "L2 语义模型连通测试失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法测试 L2 语义模型。");
+    } finally {
+      setGuardTesting(false);
+    }
+  }
+
+  async function handleSaveGuardConfig() {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/guard/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: guardFormMode,
+          api_url: guardFormUrl.trim(),
+          model: guardFormModel.trim(),
+          api_key: guardFormKey.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as GuardConfigData & { error?: string };
+      if (res.ok) {
+        setGuardConfig(data);
+        setGuardFormKey("");
+        setGuardDialogOpen(false);
+        toast.success(
+          data.mode === "off"
+            ? "已关闭 L2 语义裁判（仅运行 L1 本地规则）。"
+            : `L2 语义裁判已热更新生效（${data.mode === "shadow" ? "影子观察模式" : "正式拦截模式"}）。`
+        );
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "保存安全护栏配置失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法保存安全护栏配置。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function copyText(text: string, onSuccess: () => void) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onSuccess();
+    } catch {
+      toast.error("无法写入剪贴板，请手动复制。");
+    }
+  }
+
+  async function copySecret() {
+    await copyText(mintedSecret, () => setCopiedSecret(true));
+  }
+
+  const currentNav = NAV_ITEMS.find((n) => n.id === section)!;
+
+  if (sessionState === "checking") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--background)] text-[var(--muted-foreground)]">
+        <Toaster position="top-right" richColors closeButton />
+        <div className="flex items-center gap-2.5 text-sm">
+          <img src="/favicon.svg" alt="Apiary" className="h-6 w-6 animate-pulse" />
+          <span>正在校验会话...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (sessionState === "locked") {
+    return (
+      <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[var(--background)] px-4 py-12 text-[var(--foreground)]">
+        <Toaster position="top-right" richColors closeButton />
+
+        {/* Subtle architectural drafting hairlines matching Cellular Containment */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 opacity-[0.35]"
+          style={{
+            backgroundImage:
+              "radial-gradient(circle at 50% 42%, rgba(180,83,9,0.08) 0%, transparent 52%), linear-gradient(to right, rgba(20,20,19,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(20,20,19,0.04) 1px, transparent 1px)",
+            backgroundSize: "100% 100%, 48px 48px, 48px 48px",
+          }}
+        />
+
+        <div className="relative z-10 w-full max-w-[400px]">
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-8 shadow-[0_12px_40px_-16px_rgba(20,20,19,0.12)]">
+            <div className="flex flex-col items-center text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--background)] p-2.5 shadow-2xs">
+                <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
+              </div>
+              <h1 className="mt-4 text-2xl font-bold tracking-[-0.03em] text-[var(--foreground)]">
+                Apiary
+              </h1>
+              <p className="mt-1 text-[13px] text-[var(--muted-foreground)]">
+                订阅隔离池与多协议桥接控制台
+              </p>
+            </div>
+
+            <form className="mt-7 space-y-4" onSubmit={(e) => void handleAdminLogin(e)}>
+              <div className="space-y-1.5">
+                <label htmlFor="apiary-access-code" className="flex items-center gap-1.5 text-[13px] font-medium">
+                  <Lock className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  访问授权码
+                </label>
+                <div className="relative">
+                  <Input
+                    id="apiary-access-code"
+                    type={showLoginCode ? "text" : "password"}
+                    autoFocus
+                    autoComplete="current-password"
+                    value={loginCode}
+                    onChange={(e) => {
+                      setLoginCode(e.target.value);
+                      if (loginError) setLoginError("");
+                    }}
+                    placeholder="输入授权码解锁控制台"
+                    className="h-10 pr-10 font-mono text-[13px]"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => setShowLoginCode((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+                    aria-label={showLoginCode ? "隐藏授权码" : "显示授权码"}
+                  >
+                    {showLoginCode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {loginError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-800">
+                  {loginError}
+                </div>
+              )}
+
+              <Button
+                type="submit"
+                variant="accent"
+                className="h-10 w-full text-sm font-medium"
+                disabled={loginBusy || !loginCode.trim()}
+              >
+                {loginBusy ? "正在验证..." : "解锁进入"}
+              </Button>
+            </form>
+
+            <div className="mt-6 border-t border-[var(--border)] pt-4 text-center text-xs leading-relaxed text-[var(--muted-foreground)]">
+              无需账号名，输入宿主机配置的授权码即可登录（会话保持 30 天，亦支持 <code className="rounded bg-[var(--muted)] px-1 py-0.5 font-mono">/?k=授权码</code> 一键免输跳转）
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--background)] text-[var(--foreground)] md:flex-row">
+      <Toaster position="top-right" richColors closeButton />
+      {/* Desktop Sidebar: sticky viewport height + independently scrollable nav */}
+      <aside className="hidden w-60 shrink-0 flex-col overflow-hidden border-r border-[var(--border)] bg-[var(--card)] md:sticky md:top-0 md:flex md:h-screen md:max-h-screen">
+        <div className="flex h-16 shrink-0 items-center gap-3 px-5">
+          <img src="/favicon.svg" alt="Apiary Logo" className="h-8 w-8 shrink-0" />
+          <div className="min-w-0">
+            <div className="text-base font-bold tracking-[-0.03em] text-[var(--foreground)]">
+              Apiary
+            </div>
+            <div className="text-[13px] text-[var(--muted-foreground)]">
+              订阅隔离控制台
+            </div>
+          </div>
+        </div>
+        <Separator />
+        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setSection(item.id)}
+                className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors duration-150 ${
+                  active
+                    ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-foreground)]"
+                    : "text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+        <Separator />
+        <div className="shrink-0 space-y-2.5 px-5 py-3.5 text-[13px] text-[var(--muted-foreground)]">
+          <div>
+            <div>事件通道：{sseConnected ? "已连接" : "重连中"}</div>
+            <div className="mt-0.5">
+              网络平面：{overview?.netd_connected ? "在线" : "离线"}
+            </div>
+          </div>
+          {authRequired && (
+            <button
+              type="button"
+              onClick={() => void handleAdminLogout()}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              退出登录
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Mobile Top Bar */}
+      <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-3 md:hidden">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <img src="/favicon.svg" alt="Apiary Logo" className="h-7 w-7 shrink-0" />
+            <span className="text-base font-bold tracking-[-0.03em]">Apiary</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" onClick={() => void refreshAll()}>
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </Button>
+            {authRequired && (
+              <Button variant="ghost" size="sm" onClick={() => void handleAdminLogout()} aria-label="退出登录">
+                <LogOut className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+        </div>
+        <div className="flex gap-1 overflow-x-auto pb-1">
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              onClick={() => setSection(item.id)}
+              className={`shrink-0 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 ${
+                section === item.id
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
+                  : "text-[var(--muted-foreground)] hover:bg-[var(--muted)]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Main Workspace */}
+      <main className="min-w-0 flex-1 px-6 py-6 md:px-8 md:py-8 lg:px-10">
+        <div className="w-full max-w-[1600px]">
+          {/* Page Header */}
+          <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
+            <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--foreground)]">
+              {currentNav.label}
+            </h1>
+            <div className="flex items-center gap-2.5">
+              {section === "hives" && (
+                <Dialog
+                  open={hiveDialogOpen}
+                  onOpenChange={(open) => {
+                    if (!open && submitting) return;
+                    setHiveDialogOpen(open);
+                    if (!open) resetCreateHiveForm();
+                  }}
+                >
+                  <DialogTrigger asChild>
+                    <Button variant="accent">
+                      <Plus className="h-4 w-4" />
+                      新建实例
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
+                    <DialogHeader>
+                      <DialogTitle>新建账号实例</DialogTitle>
+                      <DialogDescription>
+                        系统将自动生成独立随机主机名、MAC、UUID 与非 root 用户，初始状态为待授权。
+                      </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-3.5 py-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">接入平台</label>
+                        <Select value={newHiveProvider} onValueChange={setNewHiveProvider}>
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="claude_code">
+                              Claude Code（Anthropic Pro / Max 订阅）
+                            </SelectItem>
+                            <SelectItem value="codex" disabled>
+                              OpenAI Codex（ChatGPT Plus / Pro，即将支持）
+                            </SelectItem>
+                            <SelectItem value="gemini" disabled>
+                              Google Gemini CLI（即将支持）
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">实例标识</label>
+                          <Input
+                            value={newHiveId}
+                            onChange={(e) => setNewHiveId(e.target.value)}
+                            placeholder="例如 claude-pro-01"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">订阅邮箱（可选）</label>
+                          <Input
+                            value={newHiveEmail}
+                            onChange={(e) => setNewHiveEmail(e.target.value)}
+                            placeholder="留空可在 OAuth 后自动识别"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">单号并发上限</label>
+                          <Input
+                            type="number"
+                            min={0}
+                            max={20}
+                            value={newHiveConcurrency}
+                            onChange={(e) => setNewHiveConcurrency(e.target.value)}
+                            placeholder="默认 2（填 0 表示不限）"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">绑定出口节点（代理池）</label>
+                          <Select
+                            value={newHiveEgress || "__none__"}
+                            onValueChange={(v) => setNewHiveEgress(v === "__none__" ? "" : v)}
+                          >
+                            <SelectTrigger>
+                              <SelectValue placeholder="暂不绑定（稍后配置）" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="__none__">暂不绑定（稍后配置）</SelectItem>
+                              {egressNodes.map((node) => {
+                                const tainted = node.tainted_providers.includes(newHiveProvider);
+                                const suffix = [
+                                  node.protocol,
+                                  node.country || node.last_ip || "未体检",
+                                  node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
+                                  tainted ? "已污染" : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ");
+                                return (
+                                  <SelectItem key={node.id} value={node.id} disabled={tainted}>
+                                    {node.id} ({suffix})
+                                  </SelectItem>
+                                );
+                              })}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                      {egressNodes.length === 0 && (
+                        <p className="text-xs text-[var(--muted-foreground)]">
+                          代理池暂无节点，可先创建实例再到「出口代理池」添加静态代理。
+                        </p>
+                      )}
+
+                      <ModelScopePicker
+                        mode={newHiveModelMode}
+                        onModeChange={(m) => {
+                          setNewHiveModelMode(m);
+                          if (m === "custom" && newHiveModels.length === 0 && !newHiveCustomTouched) {
+                            setNewHiveCustomTouched(true);
+                            setNewHiveModels(
+                              availableClaudeModels.filter(isProPresetModel).map((x) => x.id)
+                            );
+                          }
+                        }}
+                        chosen={newHiveModels}
+                        onChosenChange={(next) => {
+                          setNewHiveCustomTouched(true);
+                          setNewHiveModels(next);
+                        }}
+                        pendingInput={newHiveCustomInput}
+                        onPendingInputChange={setNewHiveCustomInput}
+                        catalog={availableClaudeModels}
+                      />
+                    </div>
+                    <DialogFooter>
+                      <Button
+                        variant="outline"
+                        disabled={submitting}
+                        onClick={() => {
+                          setHiveDialogOpen(false);
+                          resetCreateHiveForm();
+                        }}
+                      >
+                        取消
+                      </Button>
+                      <Button
+                        variant="accent"
+                        disabled={
+                          submitting ||
+                          !newHiveId.trim() ||
+                          (newHiveModelMode === "custom" &&
+                            newHiveModels.length === 0 &&
+                            !newHiveCustomInput.trim())
+                        }
+                        onClick={() => void handleCreateHive()}
+                      >
+                        {submitting ? "创建中..." : "确认创建"}
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
+
+              {section === "egress" && (
+                <Dialog open={egressDialogOpen} onOpenChange={setEgressDialogOpen}>
+                  <DialogTrigger asChild>
+                    <Button variant="accent">
+                      <Plus className="h-4 w-4" />
+                      添加出口节点
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent className="max-w-lg">
+                    <DialogHeader>
+                      <DialogTitle>添加出口代理节点</DialogTitle>
+                      <DialogDescription>
+                        支持 Clash / Mihomo 节点 YAML（vless、vmess、hysteria2、tuic、anytls 等）或标准 SOCKS5 / HTTP URI，凭据将以 AES-256-GCM 加密保存在宿主机。
+                      </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-3 py-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">节点 ID</label>
+                        <Input
+                          value={newEgressId}
+                          onChange={(e) => setNewEgressId(e.target.value)}
+                          placeholder="例如 us-vless-01"
+                        />
+                      </div>
+                      <Tabs
+                        value={egressMode}
+                        onValueChange={(v) => setEgressMode(v as "yaml" | "uri")}
+                      >
+                        <TabsList className="w-full">
+                          <TabsTrigger value="yaml" className="flex-1">
+                            Clash / Mihomo 节点 YAML
+                          </TabsTrigger>
+                          <TabsTrigger value="uri" className="flex-1">
+                            标准 SOCKS5 / HTTP URI
+                          </TabsTrigger>
+                        </TabsList>
+                      </Tabs>
+                      {egressMode === "yaml" ? (
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">
+                            粘贴单条 Clash Verge / Mihomo 节点配置
+                          </label>
+                          <textarea
+                            rows={6}
+                            value={newEgressYaml}
+                            onChange={(e) => setNewEgressYaml(e.target.value)}
+                            placeholder={`- { name: US-01, type: vless, server: 1.2.3.4, port: 443, uuid: ..., tls: true, network: tcp }`}
+                            className="w-full rounded-md border border-[var(--input)] bg-[var(--card)] p-3 font-mono text-[13px] text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                          />
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">代理 URI</label>
+                          <Input
+                            value={newEgressUri}
+                            onChange={(e) => setNewEgressUri(e.target.value)}
+                            placeholder="socks5://user:pass@ip:port 或 http://user:pass@ip:port"
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <DialogFooter>
+                      <Button variant="outline" onClick={() => setEgressDialogOpen(false)}>
+                        取消
+                      </Button>
+                      <Button variant="accent" disabled={submitting} onClick={() => void handleCreateEgress()}>
+                        {submitting ? "保存中..." : "加密保存"}
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
+
+              {section === "gateway" && (
+                <Dialog
+                  open={keyDialogOpen}
+                  onOpenChange={(open) => {
+                    setKeyDialogOpen(open);
+                    if (!open) setMintedSecret("");
+                  }}
+                >
+                  <DialogTrigger asChild>
+                    <Button variant="accent">
+                      <Plus className="h-4 w-4" />
+                      签发访问密钥
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent
+                    onInteractOutside={(e) => {
+                      if (mintedSecret) e.preventDefault();
+                    }}
+                    onEscapeKeyDown={(e) => {
+                      if (mintedSecret) e.preventDefault();
+                    }}
+                  >
+                    <DialogHeader>
+                      <DialogTitle>签发 Gateway Key</DialogTitle>
+                      <DialogDescription>
+                        用于 SubRouterAI 或外部客户端接入数据面 /v1/messages。明文仅展示一次。
+                      </DialogDescription>
+                    </DialogHeader>
+                    {mintedSecret ? (
+                      <div className="space-y-3 py-2">
+                        <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 font-mono text-[13px] break-all text-emerald-900">
+                          {mintedSecret}
+                        </div>
+                        <Button variant="outline" className="w-full" onClick={() => void copySecret()}>
+                          {copiedSecret ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                          {copiedSecret ? "已复制到剪贴板" : "复制完整密钥"}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="space-y-3 py-2">
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">密钥名称</label>
+                          <Input
+                            value={newKeyName}
+                            onChange={(e) => setNewKeyName(e.target.value)}
+                            placeholder="例如 SubRouterAI-Prod"
+                          />
+                        </div>
+                      </div>
+                    )}
+                    <DialogFooter>
+                      <Button variant="outline" onClick={() => setKeyDialogOpen(false)}>
+                        关闭
+                      </Button>
+                      {!mintedSecret && (
+                        <Button variant="accent" disabled={submitting} onClick={() => void handleCreateKey()}>
+                          {submitting ? "生成中..." : "生成密钥"}
+                        </Button>
+                      )}
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
+
+              {section === "guard" && (
+                <Dialog open={guardDialogOpen} onOpenChange={setGuardDialogOpen}>
+                  <Button variant="accent" onClick={openGuardConfigDialog}>
+                    <ShieldAlert className="h-4 w-4" />
+                    配置 L2 语义裁判
+                  </Button>
+                  <DialogContent className="max-w-lg">
+                    <DialogHeader>
+                      <DialogTitle>配置 L2 语义裁判模型</DialogTitle>
+                      <DialogDescription>
+                        使用外部低成本小模型对请求意图进行二次分类（仅输出 ALLOW / BLOCK）。API Key 使用宿主机 AES-256-GCM 加密存储，保存后零重启实时生效。
+                      </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-3 py-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">L2 运行模式</label>
+                        <Select
+                          value={guardFormMode}
+                          onValueChange={(v) => setGuardFormMode(v as "off" | "shadow" | "block")}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="off">关闭（仅启用 L1 本地确定性规则）</SelectItem>
+                            <SelectItem value="shadow">影子模式（命中仅记日志观察，不拦截请求）</SelectItem>
+                            <SelectItem value="block">正式拦截（命中高危恶意意图直接返回 400）</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">接口地址（Base URL 或完整端点）</label>
+                        <Input
+                          value={guardFormUrl}
+                          onChange={(e) => setGuardFormUrl(e.target.value)}
+                          placeholder="例如 https://api.deepseek.com 或 https://.../v1"
+                        />
+                        <p className="text-xs text-[var(--muted-foreground)]">
+                          支持填 Base URL（自动补全 /v1/chat/completions），也支持显式 /chat/completions 或 /responses。
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">分类模型名称</label>
+                        <Input
+                          value={guardFormModel}
+                          onChange={(e) => setGuardFormModel(e.target.value)}
+                          placeholder="例如 deepseek-chat、gpt-4.1-nano、gemini-2.5-flash-lite"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">API Key</label>
+                        <Input
+                          type="password"
+                          value={guardFormKey}
+                          onChange={(e) => setGuardFormKey(e.target.value)}
+                          placeholder={
+                            guardConfig?.has_api_key
+                              ? `已加密保存 (${guardConfig.api_key_masked})，留空保持不变`
+                              : "输入外部模型服务商 API Key"
+                          }
+                        />
+                      </div>
+                    </div>
+                    <DialogFooter>
+                      <Button variant="outline" onClick={() => setGuardDialogOpen(false)}>
+                        取消
+                      </Button>
+                      <Button
+                        variant="outline"
+                        disabled={guardTesting || submitting}
+                        onClick={() => void handleTestGuardConfig()}
+                      >
+                        {guardTesting ? "测试中..." : "测试连通性"}
+                      </Button>
+                      <Button
+                        variant="accent"
+                        disabled={submitting || guardTesting}
+                        onClick={() => void handleSaveGuardConfig()}
+                      >
+                        {submitting ? "保存中..." : "加密保存"}
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
+
+              {section === "runtimes" && (
+                <Dialog open={runtimeDialogOpen} onOpenChange={setRuntimeDialogOpen}>
+                  <DialogTrigger asChild>
+                    <Button variant="accent">
+                      <Plus className="h-4 w-4" />
+                      拉取官方版本
+                    </Button>
+                  </DialogTrigger>
+                  <DialogContent>
+                    <DialogHeader>
+                      <DialogTitle>拉取官方 Claude Code 二进制</DialogTitle>
+                      <DialogDescription>
+                        从 Anthropic 官方发布通道下载并校验 SHA-256，原子落盘至只读挂载父目录。
+                      </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-3 py-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">版本号</label>
+                        <Input
+                          value={newRuntimeVersion}
+                          onChange={(e) => setNewRuntimeVersion(e.target.value)}
+                          placeholder="latest 或指定版本号如 2.1.333"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">目标容器 ABI</label>
+                        <Select value={newRuntimeAbi} onValueChange={setNewRuntimeAbi}>
+                          <SelectTrigger>
+                            <SelectValue placeholder="选择目标容器 ABI" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="linux-x64">linux-x64 (Debian 13 glibc)</SelectItem>
+                            <SelectItem value="linux-arm64">linux-arm64 (Debian 13 glibc)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <DialogFooter>
+                      <Button variant="outline" onClick={() => setRuntimeDialogOpen(false)}>
+                        取消
+                      </Button>
+                      <Button variant="accent" disabled={submitting} onClick={() => void handleStageRuntime()}>
+                        {submitting ? "下载并校验中..." : "开始拉取"}
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
+              )}
+
+              <Button
+                variant="outline"
+                className="hidden md:inline-flex"
+                onClick={() => void refreshAll()}
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+                刷新
+              </Button>
+            </div>
+          </header>
+
+          {/* OVERVIEW */}
+          {section === "overview" && (
+            <div className="space-y-8">
+              <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--muted)]/45 px-5 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                    <span className="text-sm font-semibold tracking-tight">账号总览（全平台）</span>
+                    <span className="text-xs text-[var(--muted-foreground)]">
+                      近 60 秒实时滑动窗口
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--muted-foreground)]">
+                    <span>
+                      近 24h 安全拦截：{" "}
+                      <strong className="tabular-nums font-semibold text-[var(--foreground)]">
+                        {formatInt(overview?.guard_blocks_24h)}
+                      </strong>
+                    </span>
+                    <span>·</span>
+                    <span>
+                      隔离网络：{" "}
+                      <strong
+                        className={
+                          overview?.netd_connected
+                            ? "font-semibold text-emerald-700"
+                            : "font-semibold text-red-700"
+                        }
+                      >
+                        {overview?.netd_connected ? "在线" : "离线"}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 divide-y divide-[var(--border)] sm:grid-cols-3 sm:divide-x xl:grid-cols-6 xl:divide-y-0">
+                  <StatBlock
+                    label="可用账号数"
+                    value={formatInt(overview?.hives_available)}
+                    sub={`共 ${formatInt(overview?.hives_total)} 个 · 就绪 ${formatInt(overview?.hives_ready)}`}
+                  />
+                  <StatBlock
+                    label="冷却账号数"
+                    value={formatInt(overview?.hives_cooldown)}
+                    sub="429 限流或窗口冷却中"
+                  />
+                  <StatBlock
+                    label="实时并发"
+                    value={`${formatInt(overview?.active_concurrent)} / ${formatInt(overview?.max_concurrency)}`}
+                    sub={`排队 ${formatInt(overview?.queued_requests)} · 挂起回调 ${formatInt(overview?.parked_slots)}`}
+                  />
+                  <StatBlock
+                    label="RPM"
+                    value={formatInt(overview?.rpm)}
+                    sub="每分钟请求速率"
+                  />
+                  <StatBlock
+                    label="TPM"
+                    value={formatCountWan(overview?.tpm_total)}
+                    sub="含缓存总 Token / 分钟"
+                  />
+                  <StatBlock
+                    label="TPM（不含缓存）"
+                    value={formatCountWan(overview?.tpm_uncached)}
+                    sub="纯输入 + 输出 Token / 分钟"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-xl font-semibold tracking-[-0.02em]">账号实例概览</h2>
+                    <button
+                      onClick={() => setSection("hives")}
+                      className="text-[13px] font-medium text-[var(--accent)] hover:underline"
+                    >
+                      管理全部
+                    </button>
+                  </div>
+                  <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>实例 ID</TableHead>
+                          <TableHead>状态</TableHead>
+                          <TableHead>5h / 7d 已用</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {hives.slice(0, 6).map((h) => (
+                          <TableRow key={h.id}>
+                            <TableCell className="font-mono text-[13px]">{h.id}</TableCell>
+                            <TableCell>
+                              <Badge variant={statusVariant(h.status)}>{statusLabel(h.status)}</Badge>
+                            </TableCell>
+                            <TableCell className="tabular-nums text-[var(--muted-foreground)]">
+                              {h.quota_5h_used_pct}% / {h.quota_7d_used_pct}%
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                        {hives.length === 0 && (
+                          <TableRow>
+                            <TableCell colSpan={3} className="py-8 text-center text-[var(--muted-foreground)]">
+                              尚未创建任何账号实例。
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </section>
+
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-xl font-semibold tracking-[-0.02em]">近期安全拦截</h2>
+                    <button
+                      onClick={() => setSection("guard")}
+                      className="text-[13px] font-medium text-[var(--accent)] hover:underline"
+                    >
+                      查看审计
+                    </button>
+                  </div>
+                  <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>层级</TableHead>
+                          <TableHead>规则</TableHead>
+                          <TableHead>动作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {guardEvents.slice(0, 6).map((ev, i) => (
+                          <TableRow key={`${ev.request_id}-${i}`}>
+                            <TableCell className="font-medium">{ev.layer}</TableCell>
+                            <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                              {ev.rule}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={statusVariant(ev.action)}>
+                                {statusLabel(ev.action)}
+                                {ev.shadow ? " (影子模式)" : ""}
+                              </Badge>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                        {guardEvents.length === 0 && (
+                          <TableRow>
+                            <TableCell colSpan={3} className="py-8 text-center text-[var(--muted-foreground)]">
+                              近 24 小时无安全拦截事件。
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* HIVES */}
+          {section === "hives" && (
+            <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>实例 / 平台</TableHead>
+                    <TableHead title="默认接入订阅支持的全部模型；点击可按账号限定仅服务的模型（其余自动分流）">
+                      接入模型
+                    </TableHead>
+                    <TableHead>账号邮箱</TableHead>
+                    <TableHead>绑定出口</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>5h / 7d 窗口用量</TableHead>
+                    <TableHead title="当前活跃请求数 / 单号并发上限（点击可实时调整；工具挂起与进程池由容器按内存自动管理）">
+                      单号并发
+                    </TableHead>
+                    <TableHead className="sticky right-0 bg-[var(--card)] text-right">
+                      操作
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {hives.map((h) => (
+                    <TableRow key={h.id}>
+                      <TableCell>
+                        <div className="font-mono text-[13px] font-medium">{h.id}</div>
+                        <div className="text-[11px] text-[var(--muted-foreground)]">
+                          {providerLabel(h.provider)}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        {(() => {
+                          const own = h.allowed_models ?? [];
+                          const extra = h.discovered_models ?? [];
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openModelsDialog(h)}
+                              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+                                own.length > 0
+                                  ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-foreground)] hover:border-[var(--accent)]"
+                                  : "border-[var(--border)] bg-[var(--muted)]/45 text-[var(--foreground)] hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+                              }`}
+                              title={
+                                own.length > 0
+                                  ? `仅接入：${own.join(", ")}（点击修改）`
+                                  : extra.length > 0
+                                    ? `全部可用模型（含本号自动识别专属模型：${extra.join(", ")}；点击可限定模型范围）`
+                                    : "默认接入订阅支持的全部模型（点击可按账号限定模型范围）"
+                              }
+                            >
+                              <span>
+                                {own.length > 0 ? `已限定 ${own.length} 个` : "全部模型"}
+                              </span>
+                              {own.length === 0 && extra.length > 0 && (
+                                <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-800">
+                                  +{extra.length} 专属
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })()}
+                      </TableCell>
+                      <TableCell
+                        className="max-w-[180px] truncate text-[var(--muted-foreground)]"
+                        title={h.email || "未绑定"}
+                      >
+                        {h.email || "未绑定"}
+                      </TableCell>
+                      <TableCell>
+                        <button
+                          onClick={() => {
+                            setEgressBindTarget(h);
+                            setEgressBindValue(h.egress_node_id || "");
+                          }}
+                          className="whitespace-nowrap text-left font-mono text-[13px] text-[var(--accent)] hover:underline"
+                          title="点击绑定或更换出口代理节点"
+                        >
+                          {h.egress_node_id || "未绑定（点击设置）"}
+                        </button>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2 whitespace-nowrap">
+                          <Badge variant={statusVariant(h.status)}>{statusLabel(h.status)}</Badge>
+                          {h.container_running ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-emerald-700">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
+                              运行中
+                            </span>
+                          ) : (
+                            h.status === "READY" && (
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-amber-700">
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                                容器离线
+                              </span>
+                            )
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        <div className="flex items-center gap-2">
+                          <span className="w-11 text-[13px]">{h.quota_5h_used_pct}%</span>
+                          <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--muted)]">
+                            <div
+                              className="h-full bg-[var(--accent)]"
+                              style={{ width: `${Math.min(100, h.quota_5h_used_pct)}%` }}
+                            />
+                          </div>
+                          <span className="text-[13px] text-[var(--muted-foreground)]">
+                            7d: {h.quota_7d_used_pct}%
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConcurrencyTarget(h);
+                            setConcurrencyValue(String(h.max_active_concurrency));
+                          }}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[13px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--muted)] hover:text-[var(--accent)]"
+                          title="点击调整单号并发上限（实时生效，无需重启容器）"
+                        >
+                          <span>
+                            {h.active_requests ?? 0} /{" "}
+                            {h.max_active_concurrency === 0 ? "不限" : h.max_active_concurrency}
+                          </span>
+                          {(h.parked_requests ?? 0) > 0 && (
+                            <span className="text-xs text-[var(--muted-foreground)]">
+                              · 挂起 {h.parked_requests}
+                            </span>
+                          )}
+                        </button>
+                      </TableCell>
+                      <TableCell className="sticky right-0 bg-[var(--card)] text-right shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
+                        <div className="inline-flex items-center gap-1.5">
+                          {(h.status === "NEED_AUTH" || h.status === "AUTH_EXPIRED") && (
+                            <Button
+                              variant="accent"
+                              size="sm"
+                              onClick={() => openAuthDialog(h.id)}
+                            >
+                              <LogIn className="h-3.5 w-3.5" />
+                              登录授权
+                            </Button>
+                          )}
+                          {h.status === "PROBE_EGRESS" && (
+                            <Button
+                              variant="accent"
+                              size="sm"
+                              disabled={submitting}
+                              onClick={() => void handleTransitionHive(h.id, "READY")}
+                            >
+                              启用
+                            </Button>
+                          )}
+                          {h.status === "READY" && (
+                            <>
+                              {!h.container_running && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={submitting}
+                                  onClick={() => void handleRestartHivePod(h.id)}
+                                >
+                                  重新拉起
+                                </Button>
+                              )}
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                title="暂停接入新请求，等待进行中的请求自然结束"
+                                onClick={() => void handleTransitionHive(h.id, "DRAINING")}
+                              >
+                                暂停调度
+                              </Button>
+                            </>
+                          )}
+                          {h.status === "DRAINING" && (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void handleTransitionHive(h.id, "READY")}
+                              >
+                                恢复
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void handleTransitionHive(h.id, "SLEEPING")}
+                              >
+                                休眠
+                              </Button>
+                            </>
+                          )}
+                          {(h.status === "SLEEPING" ||
+                            h.status === "PAUSED" ||
+                            h.status === "COOLDOWN" ||
+                            h.status === "RESTING") && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={pendingActionId === h.id}
+                              onClick={() => void handleTransitionHive(h.id, "READY")}
+                            >
+                              唤醒
+                            </Button>
+                          )}
+                          {h.status === "EGRESS_ERR" && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={pendingActionId === h.id}
+                              onClick={() => void handleTransitionHive(h.id, "PROBE_EGRESS")}
+                            >
+                              重试出口
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setResetTarget(h);
+                              setResetNewEgress("");
+                            }}
+                            title="轮换主机名、MAC、UUID 并归档旧身份"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            换机
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="text-[var(--muted-foreground)] hover:bg-red-50 hover:text-red-700"
+                            onClick={() => {
+                              setDeleteTarget(h);
+                              setDeleteForce(false);
+                            }}
+                            title="删除该账号实例并清理隔离容器与本地凭据"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            删除
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {hives.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={8} className="py-10 text-center text-[var(--muted-foreground)]">
+                        暂无账号实例，点击右上角「新建实例」开始托管。
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+
+          {/* EGRESS */}
+          {section === "egress" && (
+            <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>节点 ID</TableHead>
+                    <TableHead>协议</TableHead>
+                    <TableHead>出口 IP 与地区</TableHead>
+                    <TableHead>延迟</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>绑定账号数</TableHead>
+                    <TableHead>污染标记</TableHead>
+                    <TableHead className="sticky right-0 bg-[var(--card)] text-right">
+                      操作
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {egressNodes.map((n) => (
+                    <TableRow key={n.id}>
+                      <TableCell className="font-mono text-[13px] font-medium">{n.id}</TableCell>
+                      <TableCell>{n.protocol}</TableCell>
+                      <TableCell className="tabular-nums text-[var(--muted-foreground)]">
+                        {n.last_ip || "未检测"} {n.country ? `(${n.country})` : ""}
+                      </TableCell>
+                      <TableCell className="tabular-nums text-[var(--muted-foreground)]">
+                        {n.latency_ms > 0 ? `${n.latency_ms} ms` : "-"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={statusVariant(n.status)}>{statusLabel(n.status)}</Badge>
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        <span className={n.bound_accounts > 1 ? "font-semibold text-[var(--accent)]" : ""}>
+                          {n.bound_accounts}
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-[13px] text-[var(--destructive)]">
+                        {n.tainted_providers.length > 0 ? n.tainted_providers.join(", ") : "无"}
+                      </TableCell>
+                      <TableCell className="sticky right-0 bg-[var(--card)] text-right shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={submitting}
+                            onClick={() => void handleProbeEgress(n.id)}
+                          >
+                            立即探测
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={submitting}
+                            onClick={() => void handleDeleteEgress(n.id)}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {egressNodes.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={8} className="py-10 text-center text-[var(--muted-foreground)]">
+                        暂无静态出口节点，点击右上角「添加出口节点」录入。
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+
+          {/* GATEWAY */}
+          {section === "gateway" && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13px] font-medium">
+                      Anthropic 协议 Base URL
+                    </span>
+                    <span className="font-mono text-xs text-[var(--muted-foreground)]">
+                      POST /v1/messages
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 truncate rounded-md border border-[var(--border)] bg-[var(--muted)]/55 px-3 py-1.5 font-mono text-[13px]">
+                      {window.location.origin}
+                    </code>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(window.location.origin);
+                        toast.success("已复制 Anthropic Base URL");
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制
+                    </Button>
+                  </div>
+                  <p className="text-xs text-[var(--muted-foreground)]">
+                    适用于 Claude SDK、Claude Code（ANTHROPIC_BASE_URL）及 SubRouter Anthropic 渠道，支持 x-api-key 或 Bearer 鉴权。
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13px] font-medium">
+                      OpenAI 兼容协议 Base URL
+                    </span>
+                    <span className="font-mono text-xs text-[var(--muted-foreground)]">
+                      /chat/completions · /responses
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 truncate rounded-md border border-[var(--border)] bg-[var(--muted)]/55 px-3 py-1.5 font-mono text-[13px]">
+                      {`${window.location.origin}/v1`}
+                    </code>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(`${window.location.origin}/v1`);
+                        toast.success("已复制 OpenAI 兼容 Base URL");
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      复制
+                    </Button>
+                  </div>
+                  <p className="text-xs text-[var(--muted-foreground)]">
+                    适用于 OpenAI SDK、Responses API 及 SubRouter OpenAI 渠道，使用 Authorization: Bearer 鉴权。
+                  </p>
+                </div>
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>名称</TableHead>
+                    <TableHead>密钥前缀</TableHead>
+                    <TableHead>RPM / 并发上限</TableHead>
+                    <TableHead>风险评分</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {gatewayKeys.map((k) => (
+                    <TableRow key={k.id}>
+                      <TableCell className="font-medium">{k.name}</TableCell>
+                      <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                        {k.key_prefix}...
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        {k.rpm_limit} / {k.concurrency_limit}
+                      </TableCell>
+                      <TableCell className="tabular-nums">{k.risk_score}</TableCell>
+                      <TableCell>
+                        <Badge variant={statusVariant(k.status)}>{statusLabel(k.status)}</Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {k.status === "ACTIVE" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={pendingActionId === k.id}
+                            onClick={() => void handleRevokeKey(k.id, k.name)}
+                          >
+                            吊销
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {gatewayKeys.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-10 text-center text-[var(--muted-foreground)]">
+                        尚未签发访问密钥。
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+              </div>
+            </div>
+          )}
+
+          {/* GUARD */}
+          {section === "guard" && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 sm:grid-cols-3">
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">L1 本地规则层</div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <Badge variant="success">常驻开启</Badge>
+                    <span className="text-[13px] text-[var(--muted-foreground)]">
+                      工具前缀与高危载荷拦截
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">L2 小模型语义裁判</div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    {guardConfig?.mode === "block" ? (
+                      <Badge variant="success">正式拦截</Badge>
+                    ) : guardConfig?.mode === "shadow" ? (
+                      <Badge variant="warning">影子观察</Badge>
+                    ) : (
+                      <Badge variant="neutral">未启用</Badge>
+                    )}
+                    {guardConfig?.circuit_open && (
+                      <Badge variant="danger">熔断降级中</Badge>
+                    )}
+                    <span className="tabular-nums text-[13px] text-[var(--muted-foreground)]">
+                      缓存 {guardConfig?.cache_entries ?? 0} 条
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">当前裁判模型与端点</div>
+                  <div className="mt-1 truncate font-mono text-[13px] font-medium">
+                    {guardConfig?.mode && guardConfig.mode !== "off"
+                      ? `${guardConfig.model} · ${guardConfig.resolved_endpoint || guardConfig.api_url}`
+                      : "未启用（点击右上角「配置 L2 语义裁判」开启）"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <Tabs
+                  value={guardFilter}
+                  onValueChange={(v) => setGuardFilter(v as "ALL" | "L1" | "L2")}
+                >
+                  <TabsList>
+                    <TabsTrigger value="ALL">全部事件</TabsTrigger>
+                    <TabsTrigger value="L1">L1 规则层</TabsTrigger>
+                    <TabsTrigger value="L2">L2 语义裁判</TabsTrigger>
+                  </TabsList>
+                </Tabs>
+                <Input
+                  value={guardSearch}
+                  onChange={(e) => setGuardSearch(e.target.value)}
+                  placeholder="按 Request ID、规则或模型检索"
+                  className="max-w-xs"
+                />
+              </div>
+              <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Request ID</TableHead>
+                      <TableHead>层级</TableHead>
+                      <TableHead>动作</TableHead>
+                      <TableHead>命中规则</TableHead>
+                      <TableHead>模型</TableHead>
+                      <TableHead>耗时</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredGuardEvents.map((ev, i) => (
+                      <TableRow key={`${ev.request_id}-${i}`}>
+                        <TableCell className="font-mono text-[13px]">
+                          {ev.request_id || "未提供"}
+                        </TableCell>
+                        <TableCell className="font-medium">{ev.layer}</TableCell>
+                        <TableCell>
+                          <Badge variant={statusVariant(ev.action)}>
+                            {statusLabel(ev.action)}
+                            {ev.shadow ? " (影子模式)" : ""}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {ev.rule}
+                        </TableCell>
+                        <TableCell>{ev.model}</TableCell>
+                        <TableCell className="tabular-nums">{ev.latency_ms} ms</TableCell>
+                      </TableRow>
+                    ))}
+                    {filteredGuardEvents.length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={6} className="py-10 text-center text-[var(--muted-foreground)]">
+                          没有匹配的安全审计记录。
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+
+          {/* RUNTIMES */}
+          {section === "runtimes" && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 sm:grid-cols-3">
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">只读挂载父目录</div>
+                  <div className="mt-1 truncate font-mono text-[13px] font-medium">
+                    {runtimes?.runtimes_dir || "未配置"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">宿主机当前生效二进制</div>
+                  <div className="mt-1 truncate font-mono text-[13px] font-medium">
+                    {runtimes?.active_claude_bin || "未配置 APIARY_CLAUDE_BIN"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[13px] text-[var(--muted-foreground)]">目标容器 ABI</div>
+                  <div className="mt-1 font-mono text-[13px] font-medium">
+                    {runtimes?.default_abi || "linux-x64"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>版本</TableHead>
+                      <TableHead>ABI</TableHead>
+                      <TableHead>容器只读路径</TableHead>
+                      <TableHead>文件大小</TableHead>
+                      <TableHead>落盘时间</TableHead>
+                      <TableHead>状态</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(runtimes?.items ?? []).map((rt) => (
+                      <TableRow key={rt.version}>
+                        <TableCell className="font-mono text-[13px] font-medium">
+                          claude {rt.version}
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {rt.abi}
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {rt.container_path}
+                        </TableCell>
+                        <TableCell className="tabular-nums text-[var(--muted-foreground)]">
+                          {(rt.size_bytes / (1024 * 1024)).toFixed(1)} MB
+                        </TableCell>
+                        <TableCell className="tabular-nums text-[13px] text-[var(--muted-foreground)]">
+                          {rt.modified_at.replace("T", " ").replace("Z", " UTC")}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={rt.active ? "success" : "neutral"}>
+                            {rt.active ? "生效中" : "已就绪"}
+                          </Badge>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                    {(runtimes?.items ?? []).length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={6} className="py-10 text-center text-[var(--muted-foreground)]">
+                          宿主机尚未落盘官方 CLI 版本，点击右上角「拉取官方版本」下载并校验。
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+
+          {/* SYSTEM */}
+          {section === "system" && (
+            <div className="space-y-6">
+              {/* 1. 硬件水位与余量卡片 */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5">
+                  <div className="text-[13px] text-[var(--muted-foreground)]">CPU 与平均负载</div>
+                  <div className="mt-1.5 text-2xl font-semibold tabular-nums tracking-tight">
+                    {systemStatus?.host.cpu_cores ?? "-"} 核
+                  </div>
+                  <div className="mt-2 text-xs tabular-nums text-[var(--muted-foreground)]">
+                    1 / 5 / 15 分钟负载：
+                    {systemStatus
+                      ? `${systemStatus.host.load_1m.toFixed(2)} / ${systemStatus.host.load_5m.toFixed(2)} / ${systemStatus.host.load_15m.toFixed(2)}`
+                      : "读取中"}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5">
+                  <div className="flex items-center justify-between text-[13px] text-[var(--muted-foreground)]">
+                    <span>可用内存与扩容余量</span>
+                    <span className="tabular-nums font-medium text-[var(--foreground)]">
+                      {systemStatus ? `${systemStatus.host.mem_used_pct.toFixed(0)}%` : "-"}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 text-2xl font-semibold tabular-nums tracking-tight">
+                    剩余 {formatBytes(systemStatus?.host.mem_avail_bytes ?? 0)}
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--muted)]">
+                    <div
+                      className="h-full bg-[var(--accent)]"
+                      style={{ width: `${Math.min(100, systemStatus?.host.mem_used_pct ?? 0)}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 text-xs text-[var(--muted-foreground)]">
+                    总计 {formatBytes(systemStatus?.host.mem_total_bytes ?? 0)} · 预估还可再开{" "}
+                    <span className="font-semibold text-[var(--foreground)]">
+                      ~{systemStatus?.host.estimated_extra_pods ?? 0} 个
+                    </span>{" "}
+                    活跃实例
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5">
+                  <div className="flex items-center justify-between text-[13px] text-[var(--muted-foreground)]">
+                    <span>数据盘空间</span>
+                    <span className="tabular-nums font-medium text-[var(--foreground)]">
+                      {systemStatus ? `${systemStatus.host.disk_used_pct.toFixed(0)}%` : "-"}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 text-2xl font-semibold tabular-nums tracking-tight">
+                    可用 {formatBytes(systemStatus?.host.disk_free_bytes ?? 0)}
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--muted)]">
+                    <div
+                      className="h-full bg-[var(--accent)]"
+                      style={{ width: `${Math.min(100, systemStatus?.host.disk_used_pct ?? 0)}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 text-xs text-[var(--muted-foreground)]">
+                    总计 {formatBytes(systemStatus?.host.disk_total_bytes ?? 0)} · 配置库体积{" "}
+                    {formatBytes(systemStatus?.host.db_size_bytes ?? 0)}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5">
+                  <div className="text-[13px] text-[var(--muted-foreground)]">服务器环境与运行时长</div>
+                  <div className="mt-1.5 truncate text-lg font-semibold tracking-tight">
+                    {systemStatus?.host.os_name || "Linux"}
+                  </div>
+                  <div className="mt-2 text-xs text-[var(--muted-foreground)]">
+                    架构 {systemStatus?.host.arch || "-"} · 已连续运行{" "}
+                    <span className="font-medium text-[var(--foreground)]">
+                      {formatUptime(systemStatus?.host.uptime_seconds ?? 0)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. 核心底层服务健康自检 */}
+              <div className="space-y-3">
+                <h2 className="text-base font-semibold tracking-[-0.01em]">底层依赖组件健康自检</h2>
+                <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>服务组件</TableHead>
+                        <TableHead>当前状态</TableHead>
+                        <TableHead>版本 / 运行信息</TableHead>
+                        <TableHead>职责说明</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      <TableRow>
+                        <TableCell className="font-medium">隔离网络守护服务 (apiary-netd)</TableCell>
+                        <TableCell>
+                          <Badge variant={systemStatus?.netd_healthy ? "success" : "danger"}>
+                            {systemStatus?.netd_healthy ? "运行正常" : "连接断开"}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          独立守护进程
+                        </TableCell>
+                        <TableCell className="whitespace-normal text-[13px] text-[var(--muted-foreground)]">
+                          接管所有实例虚拟网卡，强制流量 100% 经绑定的代理节点出去，绝不泄露本机机房 IP
+                        </TableCell>
+                      </TableRow>
+
+                      <TableRow>
+                        <TableCell className="font-medium">Docker 容器引擎</TableCell>
+                        <TableCell>
+                          <Badge variant={systemStatus?.docker_ok ? "success" : "danger"}>
+                            {systemStatus?.docker_ok ? "运行正常" : "不可用"}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {systemStatus?.docker_version || "未检测到"} · 运行中 {systemStatus?.running_containers ?? 0} 个实例容器
+                        </TableCell>
+                        <TableCell className="whitespace-normal text-[13px] text-[var(--muted-foreground)]">
+                          为每个订阅账号隔离独立目录、主机名、MAC 地址与系统时区
+                        </TableCell>
+                      </TableRow>
+
+                      <TableRow>
+                        <TableCell className="font-medium">Mihomo 代理协议内核</TableCell>
+                        <TableCell>
+                          <Badge variant={systemStatus?.mihomo_ok ? "success" : "warning"}>
+                            {systemStatus?.mihomo_ok ? "已就绪" : "未安装"}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {systemStatus?.mihomo_version || "仅支持直填 HTTP/SOCKS5"}
+                        </TableCell>
+                        <TableCell className="whitespace-normal text-[13px] text-[var(--muted-foreground)]">
+                          驱动 Clash Verge 导出的 VLESS、VMess、Hysteria2、TUIC、AnyTLS 等代理协议节点
+                        </TableCell>
+                      </TableRow>
+
+                      <TableRow>
+                        <TableCell className="font-medium">官方 Claude CLI 运行时</TableCell>
+                        <TableCell>
+                          <Badge variant={systemStatus?.claude_ok ? "success" : "warning"}>
+                            {systemStatus?.claude_ok ? "已就绪" : "待拉取"}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                          {systemStatus?.claude_version
+                            ? `claude ${systemStatus.claude_version}（共落盘 ${systemStatus.staged_runtimes} 个版本）`
+                            : "可在「CLI 运行时」页面一键拉取"}
+                        </TableCell>
+                        <TableCell className="whitespace-normal text-[13px] text-[var(--muted-foreground)]">
+                          只读共享挂载至所有实例容器内，升级客户端版本无需重新打包镜像
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+
+              {/* 3. 最近后台操作记录 */}
+              <div className="space-y-3">
+                <h2 className="text-base font-semibold tracking-[-0.01em]">最近后台变更记录</h2>
+                <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>时间</TableHead>
+                        <TableHead>操作内容</TableHead>
+                        <TableHead>操作对象</TableHead>
+                        <TableHead>变更结果</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {(systemStatus?.audit_logs ?? []).map((log) => (
+                        <TableRow key={log.id}>
+                          <TableCell className="tabular-nums text-[13px] text-[var(--muted-foreground)]">
+                            {log.created_at.replace("T", " ").replace("Z", " UTC")}
+                          </TableCell>
+                          <TableCell className="font-medium">
+                            {auditActionLabel(log.target_type, log.action)}
+                          </TableCell>
+                          <TableCell className="font-mono text-[13px]">{log.target_id}</TableCell>
+                          <TableCell className="max-w-[380px] text-[13px] text-[var(--muted-foreground)]">
+                            {(() => {
+                              const after = formatAuditStateDisplay(log.action, log.after_state);
+                              if (!log.before_state) {
+                                return (
+                                  <div className="truncate" title={after.full}>
+                                    {after.short}
+                                  </div>
+                                );
+                              }
+                              const before = formatAuditStateDisplay(log.action, log.before_state);
+                              return (
+                                <div
+                                  className="truncate"
+                                  title={`${before.full} → ${after.full}`}
+                                >
+                                  {before.short} → {after.short}
+                                </div>
+                              );
+                            })()}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {(systemStatus?.audit_logs ?? []).length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={4} className="py-8 text-center text-[var(--muted-foreground)]">
+                            暂无管理变更记录。
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Account Auth Dialog */}
+      <Dialog
+        open={authTargetId !== null}
+        onOpenChange={(open) => {
+          if (!open) closeAuthDialog();
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>登录授权：{authTargetId}</DialogTitle>
+            <DialogDescription>
+              通过官方 Claude Code OAuth 授权，或直接导入已有的 .credentials.json 凭据文件。
+            </DialogDescription>
+          </DialogHeader>
+
+          <Tabs
+            value={authTab}
+            onValueChange={(v) => {
+              setAuthTab(v as "oauth" | "import");
+              setAuthError("");
+            }}
+          >
+            <TabsList className="w-full">
+              <TabsTrigger value="oauth" className="flex-1">
+                官方 OAuth 登录
+              </TabsTrigger>
+              <TabsTrigger value="import" className="flex-1">
+                导入 .credentials.json
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          {authError && (
+            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-800">
+              {authError}
+            </div>
+          )}
+
+          {authTab === "oauth" ? (
+            <div className="space-y-3">
+              {!authUrl ? (
+                <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/50 p-4 text-[13px] text-[var(--muted-foreground)]">
+                  <p>
+                    点击下方按钮将在该实例独立目录中启动官方 claude auth login，并生成授权链接。
+                  </p>
+                  <Button
+                    variant="accent"
+                    disabled={authBusy}
+                    onClick={() => void handleStartCLIOAuth()}
+                  >
+                    {authBusy ? "正在生成授权链接..." : "获取官方授权链接"}
+                  </Button>
+                </div>
+              ) : (
+                <div className="min-w-0 space-y-3">
+                  <div className="flex min-w-0 items-center gap-2 overflow-hidden rounded-md border border-[var(--border)] bg-[var(--muted)]/50 p-3">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-[var(--foreground)]">
+                      {authUrl}
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      onClick={() => void copyText(authUrl, () => setCopiedAuthUrl(true))}
+                    >
+                      {copiedAuthUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedAuthUrl ? "已复制" : "复制"}
+                    </Button>
+                    {authUrl.startsWith("https://") && (
+                      <Button asChild variant="accent" size="sm" className="shrink-0">
+                        <a href={authUrl} target="_blank" rel="noopener noreferrer">
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          打开登录
+                        </a>
+                      </Button>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[13px] font-medium">
+                      粘贴授权码或回调链接
+                    </label>
+                    <Input
+                      value={authCode}
+                      onChange={(e) => setAuthCode(e.target.value)}
+                      placeholder="粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
+                    />
+                  </div>
+                </div>
+              )}
+              <DialogFooter>
+                <Button variant="outline" onClick={closeAuthDialog}>
+                  取消
+                </Button>
+                {authUrl && (
+                  <Button
+                    variant="accent"
+                    disabled={authBusy || !authCode.trim()}
+                    onClick={() => void handleCompleteCLIOAuth()}
+                  >
+                    {authBusy ? "提交中..." : "完成授权"}
+                  </Button>
+                )}
+              </DialogFooter>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="text-[13px] font-medium">
+                  粘贴 ~/.claude/.credentials.json 内容
+                </label>
+                <textarea
+                  rows={6}
+                  value={authCredJson}
+                  onChange={(e) => setAuthCredJson(e.target.value)}
+                  placeholder='{"claudeAiOauth":{"accessToken":"sk-ant-oat01-...","refreshToken":"sk-ant-ort01-..."}}'
+                  className="w-full rounded-md border border-[var(--input)] bg-[var(--card)] p-3 font-mono text-[13px] text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                />
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={closeAuthDialog}>
+                  取消
+                </Button>
+                <Button
+                  variant="accent"
+                  disabled={authBusy || !authCredJson.trim()}
+                  onClick={() => void handleImportCredentials()}
+                >
+                  {authBusy ? "写入中..." : "导入并保存凭据"}
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Bind / Change Egress Dialog */}
+      <Dialog
+        open={egressBindTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setEgressBindTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>绑定出口代理：{egressBindTarget?.id}</DialogTitle>
+            <DialogDescription>
+              为该账号实例选择独占出口节点。若容器正在运行，更换后将自动热重启容器生效。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <label className="text-[13px] font-medium">选择出口节点</label>
+            <Select
+              value={egressBindValue || "__none__"}
+              onValueChange={(v) => setEgressBindValue(v === "__none__" ? "" : v)}
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="暂不绑定" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">暂不绑定</SelectItem>
+                {egressNodes.map((node) => {
+                  const tainted =
+                    egressBindTarget !== null &&
+                    node.tainted_providers.includes(egressBindTarget.provider);
+                  const suffix = [
+                    node.protocol,
+                    node.country || node.last_ip || "未检测",
+                    node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
+                    tainted ? "已污染" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <SelectItem key={node.id} value={node.id} disabled={tainted}>
+                      {node.id} ({suffix})
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEgressBindTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="accent"
+              disabled={submitting}
+              onClick={() => void handleUpdateHiveEgress()}
+            >
+              {submitting ? "保存中..." : "确认绑定"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Reset Identity Confirmation Dialog */}
+      <Dialog
+        open={resetTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setResetTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认一键换机：{resetTarget?.id}</DialogTitle>
+            <DialogDescription>
+              换机将生成全新的随机主机名、MAC 地址、容器 UUID 与非 root 用户，归档旧身份与旧凭据目录，并将实例状态重置为待授权。
+            </DialogDescription>
+          </DialogHeader>
+          {resetTarget?.status !== "READY" && (
+            <div className="space-y-1.5 py-1">
+              <label className="text-[13px] font-medium">切换至新的干净出口节点（推荐）</label>
+              <Select
+                value={resetNewEgress || "__none__"}
+                onValueChange={(v) => setResetNewEgress(v === "__none__" ? "" : v)}
+              >
+                <SelectTrigger>
+                  <SelectValue
+                    placeholder={
+                      resetTarget?.status === "BANNED"
+                        ? "暂不绑定（封禁原出口将自动标脏）"
+                        : "保持原出口节点"
+                    }
+                  />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">
+                    {resetTarget?.status === "BANNED"
+                      ? "暂不绑定（封禁原出口将自动标脏）"
+                      : "保持原出口节点"}
+                  </SelectItem>
+                  {egressNodes.map((node) => {
+                    const tainted =
+                      resetTarget !== null &&
+                      (node.tainted_providers.includes(resetTarget.provider) ||
+                        (resetTarget.status === "BANNED" && node.id === resetTarget.egress_node_id));
+                    const suffix = [
+                      node.protocol,
+                      node.country || node.last_ip || "未检测",
+                      node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
+                      tainted ? "已污染" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <SelectItem key={node.id} value={node.id} disabled={tainted}>
+                        {node.id} ({suffix})
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {resetTarget?.status === "READY" && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+              该实例当前处于「就绪」状态，请先点击「暂停调度」停止接入新请求后再执行换机。
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setResetTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="accent"
+              disabled={submitting || !resetTarget || resetTarget.status === "READY"}
+              onClick={() => {
+                if (resetTarget) void handleResetIdentity(resetTarget.id);
+              }}
+            >
+              {submitting ? "执行中..." : "确认换机"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Per-Account Concurrency Dialog */}
+      <Dialog
+        open={concurrencyTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !submitting) setConcurrencyTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>单号并发上限：{concurrencyTarget?.id}</DialogTitle>
+            <DialogDescription>
+              控制该订阅账号同时处理的活跃生成请求数（立即热更新生效，无需重启隔离容器）。所有账号暂时满并发时，网关会自动有界排队并在任一账号释放空位时即时唤醒。
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleUpdateHiveConcurrency(e)} className="space-y-3 py-2">
+            <div className="space-y-1.5">
+              <label className="text-[13px] font-medium">并发上限（0 = 不限，1 ~ 20）</label>
+              <Input
+                type="number"
+                min={0}
+                max={20}
+                step={1}
+                value={concurrencyValue}
+                onChange={(e) => setConcurrencyValue(e.target.value)}
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { label: "1（保守）", val: "1" },
+                { label: "2（推荐默认）", val: "2" },
+                { label: "3", val: "3" },
+                { label: "4", val: "4" },
+                { label: "6", val: "6" },
+                { label: "不限 (0)", val: "0" },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  onClick={() => setConcurrencyValue(preset.val)}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    concurrencyValue.trim() === preset.val
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
+                      : "border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
+              注：工具回调挂起（最长保留 5 分钟，超期自动全历史重放续跑）与容器内 Claude 进程池上限会根据容器 cgroup 内存自动计算与回收，无需手动配置。
+            </p>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={submitting} onClick={() => setConcurrencyTarget(null)}>
+                取消
+              </Button>
+              <Button type="submit" variant="accent" disabled={submitting}>
+                {submitting ? "保存中..." : "保存生效"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Per-Account Allowed Models Dialog */}
+      <Dialog
+        open={modelsTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !submitting) {
+            setModelsTarget(null);
+            setModelsEditCustomInput("");
+          }
+        }}
+      >
+        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>接入模型范围：{modelsTarget?.id}</DialogTitle>
+            <DialogDescription>
+              参考 Magpie 分账号模型调度：默认接入订阅账号支持的全部模型；也可限定仅接入部分模型（如为 Pro 账号排除 Opus，将重度请求自动分流至 Max 账号），保存后零重启实时生效。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="py-2">
+            <ModelScopePicker
+              mode={modelsEditMode}
+              onModeChange={(m) => {
+                setModelsEditMode(m);
+                if (m === "custom" && modelsEditChosen.length === 0 && !modelsEditCustomTouched) {
+                  setModelsEditCustomTouched(true);
+                  setModelsEditChosen(
+                    availableClaudeModels.filter(isProPresetModel).map((x) => x.id)
+                  );
+                }
+              }}
+              chosen={modelsEditChosen}
+              onChosenChange={(next) => {
+                setModelsEditCustomTouched(true);
+                setModelsEditChosen(next);
+              }}
+              pendingInput={modelsEditCustomInput}
+              onPendingInputChange={setModelsEditCustomInput}
+              catalog={availableClaudeModels}
+              discoveredExtra={modelsTarget?.discovered_models}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={submitting}
+              onClick={() => {
+                setModelsTarget(null);
+                setModelsEditCustomInput("");
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="accent"
+              disabled={
+                submitting ||
+                (modelsEditMode === "custom" &&
+                  modelsEditChosen.length === 0 &&
+                  !modelsEditCustomInput.trim())
+              }
+              onClick={() => void handleSaveHiveModels()}
+            >
+              {submitting ? "保存中..." : "保存生效"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Account Confirmation Dialog */}
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !submitting) {
+            setDeleteTarget(null);
+            setDeleteForce(false);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认删除账号实例：{liveDeleteTarget?.id}</DialogTitle>
+            <DialogDescription>
+              此操作将停止并移除该实例的隔离容器、虚拟网卡门控以及宿主机本地保存的 OAuth 登录凭据目录（不会注销或影响您的 Anthropic 官方账号本身，历史用量汇总与审计日志将予保留）。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/45 px-3.5 py-2.5 text-[13px]">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--muted-foreground)]">实例标识</span>
+                <span className="font-mono font-medium">{liveDeleteTarget?.id}</span>
+              </div>
+              <div className="mt-1 flex items-center justify-between">
+                <span className="text-[var(--muted-foreground)]">绑定邮箱</span>
+                <span className="max-w-[240px] truncate">{liveDeleteTarget?.email || "未记录"}</span>
+              </div>
+              <div className="mt-1 flex items-center justify-between">
+                <span className="text-[var(--muted-foreground)]">当前状态</span>
+                <span>{liveDeleteTarget ? statusLabel(liveDeleteTarget.status) : "-"}</span>
+              </div>
+            </div>
+
+            {((liveDeleteTarget?.active_requests ?? 0) > 0 ||
+              (liveDeleteTarget?.parked_requests ?? 0) > 0) && (
+              <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-[13px] text-amber-950">
+                <p>
+                  该实例当前仍有{" "}
+                  <strong>{liveDeleteTarget?.active_requests ?? 0}</strong> 个活跃请求、
+                  <strong>{liveDeleteTarget?.parked_requests ?? 0}</strong> 个挂起工具回调。建议先暂停调度等待排空。
+                </p>
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
+                  <input
+                    type="checkbox"
+                    checked={deleteForce}
+                    onChange={(e) => setDeleteForce(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-amber-400 accent-red-600"
+                  />
+                  强制中断进行中的请求并立即删除
+                </label>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={submitting}
+              onClick={() => {
+                setDeleteTarget(null);
+                setDeleteForce(false);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="accent"
+              className="bg-red-600 text-white hover:bg-red-700"
+              disabled={
+                submitting ||
+                (((liveDeleteTarget?.active_requests ?? 0) > 0 ||
+                  (liveDeleteTarget?.parked_requests ?? 0) > 0) &&
+                  !deleteForce)
+              }
+              onClick={() => void handleDeleteHive()}
+            >
+              {submitting ? "删除中..." : "确认删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function ModelScopePicker({
+  mode,
+  onModeChange,
+  chosen,
+  onChosenChange,
+  pendingInput,
+  onPendingInputChange,
+  catalog,
+  discoveredExtra,
+}: {
+  mode: "all" | "custom";
+  onModeChange: (mode: "all" | "custom") => void;
+  chosen: string[];
+  onChosenChange: (models: string[]) => void;
+  pendingInput: string;
+  onPendingInputChange: (val: string) => void;
+  catalog: ModelOption[];
+  discoveredExtra?: string[];
+}) {
+  const ownDiscoveredSet = useMemo(
+    () => new Set(discoveredExtra ?? []),
+    [discoveredExtra]
+  );
+
+  const mergedOptions = useMemo<ModelOption[]>(() => {
+    const map = new Map<string, ModelOption>();
+    for (const m of catalog) {
+      map.set(m.id, m);
+    }
+    for (const id of discoveredExtra ?? []) {
+      if (!map.has(id)) {
+        map.set(id, { id, name: id, gated: true });
+      }
+    }
+    for (const id of chosen) {
+      if (!map.has(id)) {
+        map.set(id, { id, name: id });
+      }
+    }
+    return Array.from(map.values());
+  }, [catalog, discoveredExtra, chosen]);
+
+  function toggleModel(id: string) {
+    if (chosen.includes(id)) {
+      onChosenChange(chosen.filter((x) => x !== id));
+    } else {
+      onChosenChange([...chosen, id]);
+    }
+  }
+
+  function addCustomModel() {
+    if (!pendingInput.trim()) return;
+    const parsed = parseCustomModelTokens(pendingInput);
+    if (parsed.error) {
+      toast.error(parsed.error);
+      return;
+    }
+    const next = [...chosen];
+    for (const id of parsed.ids) {
+      if (!next.includes(id)) {
+        next.push(id);
+      }
+    }
+    onChosenChange(next);
+    onPendingInputChange("");
+  }
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex items-center justify-between">
+        <label className="text-[13px] font-medium">接入模型范围</label>
+        {mode === "custom" && (
+          <span className="text-xs text-[var(--muted-foreground)]">
+            {chosen.length === 0 && !pendingInput.trim()
+              ? "请至少选择 1 个模型"
+              : `已选 ${chosen.length} 个模型`}
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <button
+          type="button"
+          aria-pressed={mode === "all"}
+          onClick={() => onModeChange("all")}
+          className={`rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+            mode === "all"
+              ? "border-[var(--accent)] bg-[var(--accent-soft)]/60"
+              : "border-[var(--border)] bg-[var(--card)] hover:bg-[var(--muted)]/40"
+          }`}
+        >
+          <div className="text-[13px] font-medium text-[var(--foreground)]">
+            全部可用模型（推荐）
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
+            跟随订阅自身权限并自动读取 .claude.json 专属模型
+          </div>
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={mode === "custom"}
+          onClick={() => onModeChange("custom")}
+          className={`rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+            mode === "custom"
+              ? "border-[var(--accent)] bg-[var(--accent-soft)]/60"
+              : "border-[var(--border)] bg-[var(--card)] hover:bg-[var(--muted)]/40"
+          }`}
+        >
+          <div className="text-[13px] font-medium text-[var(--foreground)]">
+            仅接入指定模型
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
+            未勾选模型将自动路由至池内其他账号
+          </div>
+        </button>
+      </div>
+
+      {mode === "custom" && (
+        <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 p-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-[var(--muted-foreground)]">快捷预设：</span>
+            <button
+              type="button"
+              onClick={() =>
+                onChosenChange(mergedOptions.filter(isProPresetModel).map((m) => m.id))
+              }
+              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+            >
+              仅 Sonnet + Haiku（Pro 号推荐）
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChosenChange(
+                  mergedOptions
+                    .filter(
+                      (m) =>
+                        m.family === "opus" ||
+                        m.family === "fable" ||
+                        m.id.includes("opus") ||
+                        m.id.includes("fable") ||
+                        ownDiscoveredSet.has(m.id)
+                    )
+                    .map((m) => m.id)
+                )
+              }
+              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+            >
+              仅 Opus / Fable（Max 重载号）
+            </button>
+            <button
+              type="button"
+              onClick={() => onChosenChange(mergedOptions.map((m) => m.id))}
+              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+            >
+              全选
+            </button>
+            <button
+              type="button"
+              onClick={() => onChosenChange([])}
+              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+            >
+              清空
+            </button>
+          </div>
+
+          <div className="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto pr-1">
+            {mergedOptions.map((m) => {
+              const active = chosen.includes(m.id);
+              const isOwnGated = ownDiscoveredSet.has(m.id);
+              const hasReadableName = Boolean(m.name && m.name !== m.id);
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => toggleModel(m.id)}
+                  title={hasReadableName ? `${m.name} (${m.id})` : m.id}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+                    active
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
+                      : "border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                  }`}
+                >
+                  {active && <Check className="h-3 w-3 shrink-0" />}
+                  <span className="font-mono">{m.id}</span>
+                  {isOwnGated ? (
+                    <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-800">
+                      专属
+                    </span>
+                  ) : (
+                    m.gated && (
+                      <span className="rounded bg-[var(--muted)] px-1 text-[10px] text-[var(--muted-foreground)]">
+                        灰度
+                      </span>
+                    )
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 pt-0.5">
+            <Input
+              value={pendingInput}
+              onChange={(e) => onPendingInputChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addCustomModel();
+                }
+              }}
+              placeholder="补充自定义或灰度模型 ID（可逗号分隔，直接保存也会自动合入）"
+              className="h-8 text-xs font-mono"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={addCustomModel}
+            >
+              添加
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StatBlock({
+  label,
+  value,
+  sub,
+}: {
+  label: string;
+  value: string;
+  sub: string;
+}) {
+  return (
+    <div className="p-5">
+      <div className="text-[13px] font-medium text-[var(--muted-foreground)]">
+        {label}
+      </div>
+      <div className="mt-2 text-[28px] font-semibold leading-none tracking-[-0.03em] tabular-nums text-[var(--foreground)]">
+        {value}
+      </div>
+      <div className="mt-2 text-[13px] text-[var(--muted-foreground)]">{sub}</div>
+    </div>
+  );
+}

@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+:root {
+  --background: #faf9f6;
+  --foreground: #141413;
+  --card: #ffffff;
+  --card-foreground: #141413;
+  --muted: #f2f0ea;
+  --muted-foreground: #5c5952;
+  --border: #e5e2d9;
+  --input: #dcd8cd;
+  --primary: #141413;
+  --primary-foreground: #faf9f6;
+  --accent: #b45309;
+  --accent-soft: #fef3c7;
+  --accent-foreground: #78350f;
+  --destructive: #b91c1c;
+  --destructive-foreground: #ffffff;
+  --ring: #b45309;
+  --radius: 0.5rem;
+}
+
+@layer base {
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not([aria-disabled="true"]),
+  select:not(:disabled),
+  summary,
+  a[href] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

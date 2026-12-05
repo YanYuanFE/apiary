@@ -1,0 +1,16 @@
+FROM debian:13-slim
+
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      iproute2 \
+      git \
+      ripgrep \
+      tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/machine-id /var/lib/dbus/machine-id
+
+COPY apiary-init /usr/local/bin/apiary-init
+COPY apiary-worker /usr/local/bin/apiary-worker
+COPY apiary-mcp-helper /usr/local/bin/apiary-mcp-helper
+
+ENTRYPOINT ["/usr/local/bin/apiary-init"]

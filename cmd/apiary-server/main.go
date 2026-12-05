@@ -1,0 +1,2227 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	apiary "github.com/apiary-dev/apiary"
+	"github.com/apiary-dev/apiary/internal/authpool"
+	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/crypto"
+	"github.com/apiary-dev/apiary/internal/egress"
+	"github.com/apiary-dev/apiary/internal/gateway"
+	"github.com/apiary-dev/apiary/internal/guard"
+	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/identity"
+	"github.com/apiary-dev/apiary/internal/netstack"
+	"github.com/apiary-dev/apiary/internal/provider"
+	apruntime "github.com/apiary-dev/apiary/internal/runtime"
+	"github.com/apiary-dev/apiary/internal/scheduler"
+	"github.com/apiary-dev/apiary/internal/store"
+)
+
+var (
+	validResourceIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	validGroupIDRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$`)
+)
+
+func isValidResourceID(id string) bool {
+	return validResourceIDRe.MatchString(id)
+}
+
+func isValidGroupID(groupID string) bool {
+	return groupID == "" || validGroupIDRe.MatchString(groupID)
+}
+
+func main() {
+	listenAddr := envOr("APIARY_LISTEN_ADDR", "127.0.0.1:8080")
+	dataDir := envOr("APIARY_DATA_DIR", "./data")
+	netdSock := envOr("APIARY_NETD_SOCK", filepath.Join(dataDir, "netd.sock"))
+	masterKey := strings.TrimSpace(os.Getenv("APIARY_MASTER_KEY"))
+	if masterKey == "" {
+		log.Fatal("APIARY_MASTER_KEY is required (set a random 32+ byte secret)")
+	}
+	dbPath := filepath.Join(dataDir, "apiary.db")
+
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		log.Fatalf("open store %s: %v", dbPath, err)
+	}
+	defer func() { _ = st.Close() }()
+
+	box, err := crypto.NewBox(masterKey)
+	if err != nil {
+		log.Fatalf("init crypto box: %v", err)
+	}
+	netdClient := netstack.NewClient(netdSock)
+	claudeBin := strings.TrimSpace(os.Getenv("APIARY_CLAUDE_BIN"))
+	cliLoginMgr := authpool.NewCLILoginManager(claudeBin)
+	runtimesDir := resolveRuntimesDir(dataDir, claudeBin)
+	runtimeMgr := apruntime.NewManager(runtimesDir, "")
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
+	egressMgr := egress.NewManager(st, box, filepath.Join(dataDir, "mihomo"), os.Getenv("APIARY_MIHOMO_BIN"), func(shardID, reason string) {
+		// Fail-Closed: when a Mihomo shard goes down, close all gates bound to nodes in that shard.
+		nodes, err := st.ListEgressNodes(context.Background())
+		if err != nil {
+			return
+		}
+		shardNodes := make(map[string]bool)
+		for _, n := range nodes {
+			if n.ShardID == shardID {
+				shardNodes[n.ID] = true
+			}
+		}
+		accs, err := st.ListHiveAccounts(context.Background(), "")
+		if err != nil {
+			return
+		}
+		for _, a := range accs {
+			if shardNodes[a.EgressNodeID] {
+				_ = netdClient.CloseGate(context.Background(), a.ID, reason)
+			}
+		}
+	})
+	defer egressMgr.StopAll()
+	if err := egressMgr.SyncShards(bgCtx); err != nil {
+		log.Printf("initial egress shard sync warning: %v", err)
+	}
+	egressMgr.StartProbeLoop(bgCtx, 5*time.Minute)
+
+	orch := hive.NewOrchestrator(hive.DockerConfig{
+		Executable:   envOr("APIARY_DOCKER_BIN", "docker"),
+		Socket:       strings.TrimSpace(os.Getenv("APIARY_DOCKER_SOCKET")),
+		ClientConfig: filepath.Join(dataDir, "docker-empty-cfg"),
+		HiveImage:    envOr("APIARY_HIVE_IMAGE", "apiary-hive:local"),
+		RuntimesDir:  runtimesDir,
+		DataDir:      dataDir,
+	})
+
+	// Per-account operation mutex shared across pod start/stop, netd recovery, egress switch, and credential updates
+	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
+	var accountOpLocks sync.Map
+	lockAccountOp := func(accountID string) func() {
+		v, _ := accountOpLocks.LoadOrStore(accountID, &sync.Mutex{})
+		mu := v.(*sync.Mutex)
+		mu.Lock()
+		return mu.Unlock
+	}
+
+	ensureHiveNetworkLocked := func(ctx context.Context, acc *store.HiveAccount) (*identity.Identity, *netstack.HiveNetworkStatus, error) {
+		if acc.EgressNodeID == "" {
+			return nil, nil, errors.New("请先为该实例绑定出口代理节点")
+		}
+		id, err := st.GetLatestHiveIdentity(ctx, acc.ID)
+		if err != nil {
+			return nil, nil, errors.New("读取实例身份失败: " + err.Error())
+		}
+		if egNode, nerr := st.GetEgressNode(ctx, acc.EgressNodeID); nerr == nil && egNode != nil {
+			if strings.TrimSpace(egNode.Timezone) != "" {
+				id.Timezone = strings.TrimSpace(egNode.Timezone)
+			}
+			if strings.TrimSpace(egNode.Lang) != "" {
+				id.Lang = strings.TrimSpace(egNode.Lang)
+			}
+		}
+		proxyURL, err := egressMgr.ResolveProxyURL(ctx, acc.EgressNodeID)
+		if err != nil {
+			return nil, nil, errors.New("解析出口代理失败: " + err.Error())
+		}
+		netStatus, err := netdClient.CreateHive(ctx, netstack.HiveNetworkConfig{
+			AccountID:  acc.ID,
+			GuestMAC:   id.GuestMAC,
+			GatewayMAC: id.GatewayMAC,
+			ProxyURL:   proxyURL,
+		})
+		if err != nil {
+			return nil, nil, errors.New("创建帧级隔离网络失败: " + err.Error())
+		}
+		if err := netdClient.OpenGate(ctx, acc.ID); err != nil {
+			return nil, nil, errors.New("开启网络隔离门控失败: " + err.Error())
+		}
+		return id, netStatus, nil
+	}
+
+	ensureHivePodRunningLocked := func(ctx context.Context, accountID string) (string, string, string, error) {
+		if cliLoginMgr.HasActiveSession(accountID) {
+			return "", "", "", errors.New("实例正在授权，请先完成或取消登录")
+		}
+		acc, err := st.GetHiveAccount(ctx, accountID)
+		if err != nil {
+			return "", "", "", err
+		}
+		id, netStatus, err := ensureHiveNetworkLocked(ctx, acc)
+		if err != nil {
+			return "", "", "", err
+		}
+		volDir := acc.VolumePath
+		if volDir == "" {
+			volDir = filepath.Join(dataDir, "volumes", accountID)
+		}
+		workerSock := claudebridge.WorkerSocketPath(dataDir, accountID)
+		_ = os.MkdirAll(volDir, 0o770)
+		_ = os.MkdirAll(filepath.Dir(workerSock), 0o770)
+		containerClaudeBin := ""
+		if acc.RuntimeVersion != "" {
+			containerClaudeBin = apruntime.ContainerBinaryPath(acc.RuntimeVersion)
+		} else if staged, err := runtimeMgr.ListStaged(claudeBin); err == nil && len(staged) > 0 {
+			containerClaudeBin = staged[0].ContainerPath
+			for _, s := range staged {
+				if s.Active {
+					containerClaudeBin = s.ContainerPath
+					break
+				}
+			}
+		}
+		memLimitM, pidsLimit := hive.PodLimitsForConcurrency(acc.MaxActiveConcurrency)
+		if err := orch.StartPod(ctx, hive.PodSpec{
+			AccountID:    accountID,
+			Provider:     acc.Provider,
+			Identity:     id,
+			FrameSock:    netStatus.FrameSock,
+			WorkerSock:   workerSock,
+			VolumeDir:    volDir,
+			ClaudeBin:    containerClaudeBin,
+			MaxActive:    -1, // host Gateway enforces live hot-reloadable per-account concurrency; container enforces cgroup process room
+			MaxParked:    max(acc.MaxParkedSlots, 16),
+			MemoryLimitM: memLimitM,
+			PidsLimit:    pidsLimit,
+		}); err != nil {
+			_ = netdClient.CloseGate(ctx, accountID, "pod start failed")
+			return "", "", "", err
+		}
+		return hive.ContainerName(accountID), netStatus.FrameSock, workerSock, nil
+	}
+
+	ensureHivePodRunning := func(ctx context.Context, accountID string) (string, string, string, error) {
+		unlock := lockAccountOp(accountID)
+		defer unlock()
+		return ensureHivePodRunningLocked(ctx, accountID)
+	}
+
+	// The caller holds the account lock for the probe and any teardown.
+	startProbeWorker := func(ctx context.Context, accountID string) (string, bool, error) {
+		running, err := orch.IsPodRunning(ctx, accountID)
+		if err != nil {
+			return "", false, err
+		}
+		if running {
+			return claudebridge.WorkerSocketPath(dataDir, accountID), false, nil
+		}
+		_, _, socket, err := ensureHivePodRunningLocked(ctx, accountID)
+		return socket, err == nil, err
+	}
+	stopTemporaryWorker := func(ctx context.Context, accountID string) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		acc, err := st.GetHiveAccount(cleanupCtx, accountID)
+		if err != nil || acc.Status == hive.StatusReady {
+			return
+		}
+		if err := orch.StopPod(cleanupCtx, accountID); err != nil {
+			log.Printf("stop temporary hive %s: %v", accountID, err)
+		}
+		_ = netdClient.CloseGate(cleanupCtx, accountID, "temporary probe complete")
+	}
+
+	loadTracker := gateway.NewPodLoadTracker()
+	trafficMeter := gateway.NewTrafficMeter()
+	eventBus := newSSEHub()
+
+	// Reconcile both Docker containers AND apiary-netd virtual networks/gates (so an apiary-netd restart
+	// automatically rebuilds frame sockets & reopens gates for already-running Hive containers!).
+	reconcileHives := func(parentCtx context.Context) {
+		ctx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
+		defer cancel()
+		accs, err := st.ListHiveAccounts(ctx, "")
+		if err != nil {
+			return
+		}
+		running := orch.RunningAccountIDs(ctx)
+		netMap, netErr := netdClient.ListHives(ctx)
+		if netErr != nil {
+			return
+		}
+		restoredAny := false
+		for _, a := range accs {
+			if a.Email == "" && a.Provider == provider.ProviderClaudeCode {
+				vol := a.VolumePath
+				if vol == "" {
+					vol = filepath.Join(dataDir, "volumes", a.ID)
+				}
+				if vm := provider.DiscoverClaudeVolume(vol); vm.Email != "" {
+					_ = st.UpdateHiveEmailIfEmpty(ctx, a.ID, vm.Email)
+				}
+			}
+			if a.Status == hive.StatusPaused && running[a.ID] {
+				unlock := lockAccountOp(a.ID)
+				cur, err := st.GetHiveAccount(ctx, a.ID)
+				act, prk := loadTracker.Counts(a.ID)
+				if err == nil && cur.Status == hive.StatusPaused && act == 0 && prk == 0 {
+					stopTemporaryWorker(ctx, a.ID)
+				}
+				unlock()
+			}
+			if a.Status != hive.StatusReady || a.EgressNodeID == "" {
+				continue
+			}
+			if !running[a.ID] {
+				unlock := lockAccountOp(a.ID)
+				current, err := st.GetHiveAccount(ctx, a.ID)
+				if err == nil && current.Status == hive.StatusReady {
+					if _, started, err := startProbeWorker(ctx, a.ID); err != nil {
+						log.Printf("auto-reconcile hive %s failed: %v", a.ID, err)
+					} else if started {
+						log.Printf("auto-reconcile started container %s", hive.ContainerName(a.ID))
+						restoredAny = true
+					}
+				}
+				unlock()
+				continue
+			}
+			ns, exists := netMap[a.ID]
+			if !exists || !ns.GateOpen {
+				unlock := lockAccountOp(a.ID)
+				curAcc, gerr := st.GetHiveAccount(ctx, a.ID)
+				if gerr == nil && curAcc.Status == hive.StatusReady && curAcc.EgressNodeID != "" {
+					if _, _, nerr := ensureHiveNetworkLocked(ctx, curAcc); nerr != nil {
+						log.Printf("auto-reconcile netd network for running hive %s failed: %v", a.ID, nerr)
+					} else {
+						log.Printf("auto-reconcile restored netd virtual network & gate for running hive %s", a.ID)
+						restoredAny = true
+					}
+				}
+				unlock()
+			}
+		}
+		if restoredAny {
+			loadTracker.Signal()
+			eventBus.Broadcast("refresh")
+		}
+	}
+
+	go reconcileHives(bgCtx)
+
+	// Periodic cooldown recovery, netd/container reconciliation, and log pruning loop.
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		var ticks int
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				ticks++
+				reconcileHives(bgCtx)
+				if n, err := st.RecoverExpiredCooldowns(bgCtx); err == nil && n > 0 {
+					loadTracker.Signal()
+					eventBus.Broadcast("refresh")
+				}
+				if ticks%120 == 0 {
+					_, _ = st.PruneOldLogs(bgCtx, 30*24*time.Hour)
+				}
+			}
+		}
+	}()
+
+	initialGuardCfg := guard.Config{
+		SemanticAPIURL:     os.Getenv("APIARY_SEMANTIC_API_URL"),
+		SemanticAPIKey:     os.Getenv("APIARY_SEMANTIC_API_KEY"),
+		SemanticModel:      envOr("APIARY_SEMANTIC_MODEL", "deepseek-chat"),
+		SemanticShadowMode: strings.EqualFold(os.Getenv("APIARY_SEMANTIC_SHADOW"), "true"),
+	}
+	if encCfg, ok, err := st.GetSetting(bgCtx, "guard.semantic"); err == nil && ok && encCfg != "" {
+		if rawJSON, derr := box.Open(encCfg); derr == nil {
+			var saved persistedGuardConfig
+			if json.Unmarshal(rawJSON, &saved) == nil {
+				initialGuardCfg.SemanticMode = saved.Mode
+				initialGuardCfg.SemanticAPIURL = saved.APIURL
+				initialGuardCfg.SemanticAPIKey = saved.APIKey
+				if saved.Model != "" {
+					initialGuardCfg.SemanticModel = saved.Model
+				}
+			}
+		}
+	}
+	g := guard.New(initialGuardCfg)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "ok",
+			"service": "apiary-server",
+			"time":    time.Now().UTC().Format(time.RFC3339),
+		})
+	})
+
+	safeAccountSubdir := func(rootDir, accountID, candidate string) (string, bool) {
+		if !isValidResourceID(accountID) {
+			return "", false
+		}
+		absRoot, err := filepath.Abs(rootDir)
+		if err != nil {
+			return "", false
+		}
+		target := candidate
+		if strings.TrimSpace(target) == "" {
+			target = filepath.Join(absRoot, accountID)
+		}
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
+			return "", false
+		}
+		if filepath.Dir(absTarget) != absRoot || filepath.Base(absTarget) != accountID {
+			return "", false
+		}
+		if fi, lerr := os.Lstat(absTarget); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+		return absTarget, true
+	}
+
+	resolveVolumeDir := func(a store.HiveAccount) string {
+		canonical := filepath.Join(dataDir, "volumes", a.ID)
+		if a.VolumePath != "" {
+			if safe, ok := safeAccountSubdir(filepath.Join(dataDir, "volumes"), a.ID, a.VolumePath); ok {
+				return safe
+			}
+		}
+		return canonical
+	}
+
+	isServableStatus := func(st hive.Status) bool {
+		switch st {
+		case hive.StatusReady, hive.StatusCooldown, hive.StatusResting, hive.StatusDraining:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// buildModelCatalog lists models for one group: groupID "" means ungrouped hives only, unless
+	// allGroups is set (admin catalog). Gated-model knowledge is scoped to the same group.
+	buildModelCatalog := func(ctx context.Context, prov provider.ProviderName, groupID string, allGroups, servedOnly bool) ([]provider.ModelOption, error) {
+		base := provider.BuiltinModels(prov)
+		allAccs, err := st.ListHiveAccounts(ctx, prov)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]int, len(base)+8)
+		out := make([]provider.ModelOption, 0, len(base)+8)
+		for _, m := range base {
+			seen[m.ID] = len(out)
+			out = append(out, m)
+		}
+		type acctEntitlement struct {
+			allowed []string
+			extra   []string
+			denied  []string
+		}
+		var activeEnts []acctEntitlement
+		var knownGated []string
+		seenGated := make(map[string]bool)
+		wantGroup := strings.TrimSpace(groupID)
+		for _, a := range allAccs {
+			if !allGroups && a.GroupID != wantGroup {
+				continue
+			}
+			var extraIDs, denied []string
+			if a.Provider == provider.ProviderClaudeCode {
+				vm := provider.DiscoverClaudeVolume(resolveVolumeDir(a))
+				denied = vm.DeniedModels
+				for _, xm := range vm.ExtraModels {
+					extraIDs = append(extraIDs, xm.ID)
+					if !seenGated[xm.ID] {
+						seenGated[xm.ID] = true
+						knownGated = append(knownGated, xm.ID)
+					}
+					if _, ok := seen[xm.ID]; !ok {
+						seen[xm.ID] = len(out)
+						out = append(out, xm)
+					}
+				}
+			}
+			for _, id := range a.AllowedModels {
+				if !provider.IsLiteralModelID(id) {
+					continue
+				}
+				if _, ok := seen[id]; !ok {
+					seen[id] = len(out)
+					out = append(out, provider.ModelOption{
+						ID:     id,
+						Name:   id,
+						Family: provider.ModelFamily(id),
+					})
+				}
+			}
+			if isServableStatus(a.Status) && a.EgressNodeID != "" {
+				activeEnts = append(activeEnts, acctEntitlement{
+					allowed: a.AllowedModels,
+					extra:   extraIDs,
+					denied:  denied,
+				})
+			}
+		}
+		if !servedOnly {
+			return out, nil
+		}
+		if len(activeEnts) == 0 {
+			return []provider.ModelOption{}, nil
+		}
+		filtered := make([]provider.ModelOption, 0, len(out))
+		for _, m := range out {
+			for _, ent := range activeEnts {
+				serves := false
+				if prov == provider.ProviderClaudeCode {
+					serves = provider.AccountServesClaudeModel(ent.allowed, ent.extra, ent.denied, knownGated, m.ID)
+				} else {
+					serves = provider.AccountServesModel(ent.allowed, ent.denied, m.ID)
+				}
+				if serves {
+					filtered = append(filtered, m)
+					break
+				}
+			}
+		}
+		return filtered, nil
+	}
+
+	workerFwd, purgeForwardClient := gateway.NewManagedUnixWorkerForwarder(dataDir)
+
+	// Data Plane (/v1/messages, /v1/chat/completions, /v1/responses, /v1/models)
+	gw := &gateway.Gateway{
+		Store:          st,
+		Guard:          g,
+		Strategy:       scheduler.StrategySmart,
+		LoadTracker:    loadTracker,
+		Traffic:        trafficMeter,
+		Forward:        workerFwd,
+		OnPurgeAccount: purgeForwardClient,
+		ModelsFunc: func(ctx context.Context) ([]provider.ModelOption, error) {
+			return buildModelCatalog(ctx, provider.ProviderClaudeCode, "", false, true)
+		},
+		ModelsForGroupFunc: func(ctx context.Context, groupID string) ([]provider.ModelOption, error) {
+			return buildModelCatalog(ctx, provider.ProviderClaudeCode, groupID, false, true)
+		},
+		SeatsFunc: func(ctx context.Context) ([]scheduler.Seat, error) {
+			accs, err := st.ListHiveAccounts(ctx, "")
+			if err != nil {
+				return nil, err
+			}
+			netMap, netReachable := netdClient.ListHivesCached(ctx)
+			volSnaps := make([]provider.ClaudeVolumeModels, len(accs))
+			// Gated-model knowledge is scoped per group so one contributor group's catalog never
+			// changes routing in another group.
+			knownGatedByGroup := make(map[string][]string)
+			seenGated := make(map[string]map[string]bool)
+			for i, a := range accs {
+				if a.Provider == provider.ProviderClaudeCode {
+					vm := provider.DiscoverClaudeVolume(resolveVolumeDir(a))
+					volSnaps[i] = vm
+					for _, xm := range vm.ExtraModels {
+						if seenGated[a.GroupID] == nil {
+							seenGated[a.GroupID] = make(map[string]bool)
+						}
+						if !seenGated[a.GroupID][xm.ID] {
+							seenGated[a.GroupID][xm.ID] = true
+							knownGatedByGroup[a.GroupID] = append(knownGatedByGroup[a.GroupID], xm.ID)
+						}
+					}
+				}
+			}
+			seats := make([]scheduler.Seat, 0, len(accs))
+			for i, a := range accs {
+				act, prk := loadTracker.Counts(a.ID)
+				var r5h, r7d, cdUntil time.Time
+				if a.Reset5hAt != "" {
+					r5h, _ = time.Parse(time.RFC3339, a.Reset5hAt)
+				}
+				if a.Reset7dAt != "" {
+					r7d, _ = time.Parse(time.RFC3339, a.Reset7dAt)
+				}
+				if a.CooldownUntil != "" {
+					cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
+				}
+				var famMap map[string]time.Time
+				if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
+					var rawFam map[string]string
+					if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil && len(rawFam) > 0 {
+						famMap = make(map[string]time.Time, len(rawFam))
+						for fam, ts := range rawFam {
+							if t, err := time.Parse(time.RFC3339, ts); err == nil {
+								famMap[fam] = t
+							}
+						}
+					}
+				}
+				var extraIDs, deniedModels []string
+				if a.Provider == provider.ProviderClaudeCode {
+					vm := volSnaps[i]
+					deniedModels = vm.DeniedModels
+					if len(vm.ExtraModels) > 0 {
+						extraIDs = make([]string, 0, len(vm.ExtraModels))
+						for _, xm := range vm.ExtraModels {
+							extraIDs = append(extraIDs, xm.ID)
+						}
+					}
+				}
+				netGateDown := !netReachable || !netMap[a.ID].GateOpen
+				seats = append(seats, scheduler.Seat{
+					AccountID:         a.ID,
+					Provider:          a.Provider,
+					GroupID:           a.GroupID,
+					Status:            a.Status,
+					NoEgress:          a.EgressNodeID == "" || netGateDown,
+					ActiveConcurrency: act,
+					MaxActive:         a.MaxActiveConcurrency,
+					ParkedSlots:       prk,
+					MaxParked:         a.MaxParkedSlots,
+					Quota5hUsedPct:    a.Quota5hUsedPct,
+					Quota7dUsedPct:    a.Quota7dUsedPct,
+					Reset5hAt:         r5h,
+					Reset7dAt:         r7d,
+					CooldownUntil:     cdUntil,
+					FamilyCooldowns:   famMap,
+					AllowedModels:     a.AllowedModels,
+					ExtraModels:       extraIDs,
+					DeniedModels:      deniedModels,
+					KnownGatedModels:  knownGatedByGroup[a.GroupID],
+				})
+			}
+			return seats, nil
+		},
+		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+			switch statusCode {
+			case http.StatusTooManyRequests:
+				_ = st.RecordFamilyCooldown(ctx, accountID, provider.ModelFamily(model), 5*time.Minute)
+				eventBus.Broadcast("refresh")
+			case http.StatusUnauthorized:
+				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
+				eventBus.Broadcast("refresh")
+			case http.StatusForbidden:
+				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusBanned, "gateway", `{"reason":"upstream_403"}`)
+				_ = orch.StopPod(ctx, accountID)
+				_ = netdClient.CloseGate(ctx, accountID, "upstream 403 forbidden")
+				eventBus.Broadcast("refresh")
+			}
+		},
+	}
+	gw.Register(mux)
+
+	// Admin API
+	mux.HandleFunc("/api/v1/overview", func(w http.ResponseWriter, r *http.Request) {
+		stats, err := st.Overview(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		accs, err := st.ListHiveAccounts(r.Context(), "")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		now := time.Now()
+		hivesTotal := len(accs)
+		var hivesReady, hivesAvailable, hivesCooldown, maxConcurrency, maxParked int
+		for _, a := range accs {
+			if a.Status == hive.StatusReady {
+				hivesReady++
+			}
+			var cdUntil time.Time
+			if a.CooldownUntil != "" {
+				cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
+			}
+			inFamCooldown := false
+			if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
+				var rawFam map[string]string
+				if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil {
+					for _, ts := range rawFam {
+						if t, terr := time.Parse(time.RFC3339, ts); terr == nil && t.After(now) {
+							inFamCooldown = true
+							break
+						}
+					}
+				}
+			}
+			inGlobalCooldown := a.Status == hive.StatusCooldown || cdUntil.After(now)
+			if inGlobalCooldown || inFamCooldown {
+				hivesCooldown++
+			}
+			quotaExhausted := a.Quota5hUsedPct >= 100 || a.Quota7dUsedPct >= 100
+			if a.Status == hive.StatusReady && a.EgressNodeID != "" && !inGlobalCooldown && !inFamCooldown && !quotaExhausted {
+				hivesAvailable++
+				act, _ := loadTracker.Counts(a.ID)
+				if a.MaxActiveConcurrency > 0 {
+					maxConcurrency += a.MaxActiveConcurrency
+				} else {
+					maxConcurrency += max(20, act)
+				}
+				maxParked += max(a.MaxParkedSlots, 16)
+			}
+		}
+		totalActive, totalParked := loadTracker.Totals()
+		snap := trafficMeter.Snapshot(now)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"node_mode":         "single-host-high-density",
+			"hives_total":       hivesTotal,
+			"hives_ready":       hivesReady,
+			"hives_available":   hivesAvailable,
+			"hives_cooldown":    hivesCooldown,
+			"active_concurrent": totalActive,
+			"max_concurrency":   maxConcurrency,
+			"queued_requests":   loadTracker.QueuedCount(),
+			"parked_slots":      totalParked,
+			"max_parked_slots":  maxParked,
+			"rpm":               snap.RPM,
+			"tpm_total":         snap.TPMTotal,
+			"tpm_uncached":      snap.TPMUncached,
+			"guard_blocks_24h":  stats.GuardBlocks24h,
+			"netd_connected":    netdClient.Healthy(r.Context()),
+		})
+	})
+
+	mux.HandleFunc("/api/v1/models/catalog", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		claudeModels, _ := buildModelCatalog(r.Context(), provider.ProviderClaudeCode, "", true, false)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"providers": []map[string]any{
+				{"id": string(provider.ProviderClaudeCode), "name": "Claude Code（Anthropic Pro / Max 订阅）", "supported": true},
+				{"id": string(provider.ProviderCodex), "name": "OpenAI Codex（ChatGPT Plus / Pro，即将支持）", "supported": false},
+				{"id": string(provider.ProviderGemini), "name": "Google Gemini CLI（即将支持）", "supported": false},
+			},
+			"models": map[string]any{
+				string(provider.ProviderClaudeCode): claudeModels,
+				string(provider.ProviderCodex):      provider.BuiltinModels(provider.ProviderCodex),
+				string(provider.ProviderGemini):     provider.BuiltinModels(provider.ProviderGemini),
+			},
+		})
+	})
+
+	mux.HandleFunc("/api/v1/hives", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			prov := provider.ProviderName(strings.TrimSpace(r.URL.Query().Get("provider")))
+			groupID := strings.TrimSpace(r.URL.Query().Get("group_id"))
+			items, err := st.ListHiveAccountsByGroup(r.Context(), prov, groupID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			runningMap := orch.RunningAccountIDs(r.Context())
+			type hiveListItem struct {
+				store.HiveAccount
+				ContainerRunning bool     `json:"container_running"`
+				ActiveRequests   int      `json:"active_requests"`
+				ParkedRequests   int      `json:"parked_requests"`
+				DiscoveredModels []string `json:"discovered_models"`
+			}
+			respItems := make([]hiveListItem, 0, len(items))
+			for _, it := range items {
+				act, prk := loadTracker.Counts(it.ID)
+				discovered := []string{}
+				if it.Provider == provider.ProviderClaudeCode {
+					vm := provider.DiscoverClaudeVolume(resolveVolumeDir(it))
+					if it.Email == "" && vm.Email != "" {
+						it.Email = vm.Email
+					}
+					if len(vm.ExtraModels) > 0 {
+						discovered = make([]string, 0, len(vm.ExtraModels))
+						for _, xm := range vm.ExtraModels {
+							discovered = append(discovered, xm.ID)
+						}
+					}
+				}
+				respItems = append(respItems, hiveListItem{
+					HiveAccount:      it,
+					ContainerRunning: runningMap[it.ID],
+					ActiveRequests:   act,
+					ParkedRequests:   prk,
+					DiscoveredModels: discovered,
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": respItems})
+		case http.MethodPost:
+			var req struct {
+				ID                   string                `json:"id"`
+				Provider             provider.ProviderName `json:"provider"`
+				GroupID              string                `json:"group_id"`
+				Label                string                `json:"label"`
+				Email                string                `json:"email"`
+				EgressNodeID         string                `json:"egress_node_id"`
+				Timezone             string                `json:"tz"`
+				Lang                 string                `json:"lang"`
+				MaxActiveConcurrency *int                  `json:"max_active_concurrency"`
+				AllowedModels        []string              `json:"allowed_models"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if !isValidResourceID(req.ID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hive id: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"})
+				return
+			}
+			req.GroupID = strings.TrimSpace(req.GroupID)
+			if !isValidGroupID(req.GroupID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid group_id"})
+				return
+			}
+			if req.MaxActiveConcurrency != nil && (*req.MaxActiveConcurrency < 0 || *req.MaxActiveConcurrency > 20) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "max_active_concurrency 需在 0（不限）至 20 之间"})
+				return
+			}
+			if req.EgressNodeID != "" && !isValidResourceID(req.EgressNodeID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress_node_id"})
+				return
+			}
+			if req.Provider == "" {
+				req.Provider = provider.ProviderClaudeCode
+			}
+			if req.Provider != provider.ProviderClaudeCode {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前容器运行时仅已开通 claude_code，codex 与 gemini 即将支持"})
+				return
+			}
+			normalizedModels, err := provider.NormalizeModelList(req.AllowedModels)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if req.EgressNodeID != "" && (strings.TrimSpace(req.Timezone) == "" || strings.TrimSpace(req.Lang) == "") {
+				if egNode, nerr := st.GetEgressNode(r.Context(), req.EgressNodeID); nerr == nil && egNode != nil {
+					if strings.TrimSpace(req.Timezone) == "" {
+						req.Timezone = egNode.Timezone
+					}
+					if strings.TrimSpace(req.Lang) == "" {
+						req.Lang = egNode.Lang
+					}
+				}
+			}
+			id, err := identity.Generate(1, req.Timezone, req.Lang)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			acc := store.HiveAccount{
+				ID:            req.ID,
+				Provider:      req.Provider,
+				GroupID:       req.GroupID,
+				Label:         req.Label,
+				Email:         req.Email,
+				Status:        hive.StatusNeedAuth,
+				EgressNodeID:  req.EgressNodeID,
+				AllowedModels: normalizedModels,
+			}
+			if req.MaxActiveConcurrency != nil {
+				if *req.MaxActiveConcurrency == 0 {
+					acc.MaxActiveConcurrency = store.UnlimitedConcurrencySentinel
+				} else {
+					acc.MaxActiveConcurrency = *req.MaxActiveConcurrency
+				}
+			}
+			if err := st.CreateHiveAccount(r.Context(), acc, id, "admin"); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if acc.MaxActiveConcurrency == store.UnlimitedConcurrencySentinel {
+				acc.MaxActiveConcurrency = 0
+			} else if acc.MaxActiveConcurrency <= 0 {
+				acc.MaxActiveConcurrency = 2
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{"account": acc, "identity": id})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/v1/hives/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/hives/")
+		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		if len(parts) == 0 || !isValidResourceID(parts[0]) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hive account id"})
+			return
+		}
+		accountID := parts[0]
+		if len(parts) == 1 && r.Method == http.MethodGet {
+			acc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			runningMap := orch.RunningAccountIDs(r.Context())
+			act, prk := loadTracker.Counts(accountID)
+			volDir := resolveVolumeDir(*acc)
+			discovered := []string{}
+			if acc.Provider == provider.ProviderClaudeCode {
+				vm := provider.DiscoverClaudeVolume(volDir)
+				if acc.Email == "" && vm.Email != "" {
+					acc.Email = vm.Email
+				}
+				for _, xm := range vm.ExtraModels {
+					discovered = append(discovered, xm.ID)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"account":           acc,
+				"container_running": runningMap[accountID],
+				"active_requests":   act,
+				"parked_requests":   prk,
+				"discovered_models": discovered,
+				"auth_mode":         authpool.VolumeAuthMode(volDir),
+			})
+			return
+		}
+		if len(parts) == 1 && r.Method == http.MethodDelete {
+			force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+			cliLoginMgr.Cancel(accountID)
+
+			unlock := lockAccountOp(accountID)
+			defer unlock()
+			// Cancel again under lockAccountOp in case /auth/start finished spawning claude while we waited for the lock!
+			cliLoginMgr.Cancel(accountID)
+
+			if _, err := st.GetHiveAccount(r.Context(), accountID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+
+			unfence, act, prk, fencedOK := loadTracker.TryFenceAccount(accountID, force)
+			if !fencedOK {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":           "该实例仍有进行中的请求或等待工具回调的会话，请等待排空或勾选强制删除",
+					"active_requests": act,
+					"parked_requests": prk,
+				})
+				return
+			}
+			defer unfence()
+
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 25*time.Second)
+			defer cleanCancel()
+
+			_ = netdClient.CloseGate(cleanCtx, accountID, "deleting hive account")
+			if err := orch.RemovePod(cleanCtx, accountID); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "移除隔离容器失败: " + err.Error()})
+				return
+			}
+			_ = netdClient.DestroyHive(cleanCtx, accountID)
+
+			deletedAcc, err := st.DeleteHiveAccount(cleanCtx, accountID, "admin")
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+
+			volumesRoot := filepath.Join(dataDir, "volumes")
+			if canonicalVol, ok := safeAccountSubdir(volumesRoot, accountID, ""); ok {
+				_ = os.RemoveAll(canonicalVol)
+				provider.PurgeVolumeMemo(canonicalVol)
+			}
+			if deletedAcc.VolumePath != "" {
+				if customVol, ok := safeAccountSubdir(volumesRoot, accountID, deletedAcc.VolumePath); ok {
+					_ = os.RemoveAll(customVol)
+					provider.PurgeVolumeMemo(customVol)
+				}
+			}
+			if cleanWorkerDir, ok := safeAccountSubdir(filepath.Join(dataDir, "workers"), accountID, ""); ok {
+				_ = os.RemoveAll(cleanWorkerDir)
+			}
+			gw.PurgeAccount(accountID)
+			eventBus.Broadcast("refresh")
+			writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "deleted": true})
+			return
+		}
+		if len(parts) == 3 && parts[1] == "auth" && r.Method == http.MethodPost {
+			if parts[2] == "cancel" {
+				cliLoginMgr.Cancel(accountID)
+				writeJSON(w, http.StatusOK, map[string]any{"account_id": accountID, "canceled": true})
+				return
+			}
+			unlock := lockAccountOp(accountID)
+			defer unlock()
+
+			acc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if acc.Status == hive.StatusReady {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "实例正在就绪运行中，请先点击「暂停调度」后再重新授权或导入凭据"})
+				return
+			}
+			if parts[2] != "complete" && cliLoginMgr.HasActiveSession(accountID) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "实例正在授权，请先完成或取消登录"})
+				return
+			}
+			unfence, _, _, fenced := loadTracker.TryFenceAccount(accountID, false)
+			if !fenced {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "实例仍有未完成的请求或等待工具回调的会话，请等待排空完成后再操作凭据"})
+				return
+			}
+			defer unfence()
+			// Ensure any running container has exited and released the ~/.claude volume BEFORE touching credentials!
+			running, err := orch.IsPodRunning(r.Context(), accountID)
+			if err == nil && running {
+				err = orch.StopPod(r.Context(), accountID)
+				_ = netdClient.CloseGate(r.Context(), accountID, "stopping pod for exclusive credential update")
+			}
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "无法确认容器已停止: " + err.Error()})
+				return
+			}
+			volDir := acc.VolumePath
+			if volDir == "" {
+				volDir = filepath.Join(dataDir, "volumes", accountID)
+			}
+			switch parts[2] {
+			case "start":
+				var startReq struct {
+					Mode string `json:"mode"`
+				}
+				if r.Body != nil && r.ContentLength != 0 {
+					_ = json.NewDecoder(r.Body).Decode(&startReq)
+				}
+				if acc.EgressNodeID == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "为防止暴露宿主机真实 IP，登录授权前请先为该实例绑定出口代理节点"})
+					return
+				}
+				proxyURL, err := egressMgr.ResolveProxyURL(r.Context(), acc.EgressNodeID)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析绑定出口代理失败: " + err.Error()})
+					return
+				}
+				var authTZ, authLang string
+				if egNode, nerr := st.GetEgressNode(r.Context(), acc.EgressNodeID); nerr == nil && egNode != nil {
+					authTZ = egNode.Timezone
+					authLang = egNode.Lang
+				}
+				if authTZ == "" || authLang == "" {
+					if curID, ierr := st.GetLatestHiveIdentity(r.Context(), accountID); ierr == nil && curID != nil {
+						if authTZ == "" {
+							authTZ = curID.Timezone
+						}
+						if authLang == "" {
+							authLang = curID.Lang
+						}
+					}
+				}
+				sess, err := cliLoginMgr.StartWithMode(r.Context(), accountID, volDir, proxyURL, authTZ, authLang, startReq.Mode)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"account_id": accountID,
+					"mode":       sess.Mode,
+					"auth_url":   sess.AuthURL,
+				})
+				return
+			case "complete":
+				var req struct {
+					Code string `json:"code"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if err := cliLoginMgr.Complete(r.Context(), accountID, req.Code); err != nil {
+					status := http.StatusBadRequest
+					if errors.Is(err, authpool.ErrLoginSessionEnded) {
+						status = http.StatusGone
+					}
+					writeJSON(w, status, map[string]any{"error": err.Error()})
+					return
+				}
+				if authpool.VolumeAuthMode(volDir) == authpool.AuthModeSetupToken {
+					_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, 0, "", "")
+					_ = st.SetHiveEmail(r.Context(), accountID, authpool.SetupTokenLabel(authpool.ReadVolumeSetupToken(volDir)))
+				}
+				provider.PurgeVolumeMemo(volDir)
+				if vm := provider.DiscoverClaudeVolume(volDir); vm.Email != "" {
+					_ = st.SetHiveEmail(r.Context(), accountID, vm.Email)
+				}
+				nextStatus := acc.Status
+				if acc.Status == hive.StatusNeedAuth || acc.Status == hive.StatusAuthExpired || acc.Status == hive.StatusProvisioning {
+					if err := st.TransitionHiveStatus(r.Context(), accountID, hive.StatusProbeEgress, "admin", `{"via":"claude_auth_login"}`); err != nil {
+						writeJSON(w, http.StatusConflict, map[string]any{"error": "credentials saved but status transition failed: " + err.Error()})
+						return
+					}
+					nextStatus = hive.StatusProbeEgress
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":        accountID,
+					"status":    nextStatus,
+					"auth_mode": authpool.VolumeAuthMode(volDir),
+				})
+				return
+			case "import":
+				var req struct {
+					CredentialsJSON string `json:"credentials_json"`
+					SetupToken      string `json:"setup_token"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if strings.TrimSpace(req.SetupToken) != "" {
+					tokLabel, ierr := authpool.ImportSetupToken(volDir, req.SetupToken)
+					if ierr != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": ierr.Error()})
+						return
+					}
+					_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, 0, "", "")
+					_ = st.SetHiveEmail(r.Context(), accountID, tokLabel)
+				} else {
+					if err := authpool.ImportCredentials(volDir, []byte(req.CredentialsJSON)); err != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+						return
+					}
+					provider.PurgeVolumeMemo(volDir)
+					vm := provider.DiscoverClaudeVolume(volDir)
+					_ = st.SetHiveEmail(r.Context(), accountID, vm.Email)
+				}
+				provider.PurgeVolumeMemo(volDir)
+				nextStatus := acc.Status
+				if acc.Status == hive.StatusNeedAuth || acc.Status == hive.StatusAuthExpired || acc.Status == hive.StatusProvisioning {
+					if err := st.TransitionHiveStatus(r.Context(), accountID, hive.StatusProbeEgress, "admin", `{"via":"credentials_import"}`); err != nil {
+						writeJSON(w, http.StatusConflict, map[string]any{"error": "credentials saved but status transition failed: " + err.Error()})
+						return
+					}
+					nextStatus = hive.StatusProbeEgress
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":        accountID,
+					"status":    nextStatus,
+					"auth_mode": authpool.VolumeAuthMode(volDir),
+				})
+				return
+			}
+		}
+		if len(parts) == 2 && parts[1] == "usage" && (r.Method == http.MethodGet || r.Method == http.MethodPost) {
+			unlock := lockAccountOp(accountID)
+			defer unlock()
+			acc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			volDir := resolveVolumeDir(*acc)
+			if authpool.VolumeAuthMode(volDir) == authpool.AuthModeSetupToken {
+				writeJSON(w, http.StatusOK, claudebridge.UsageReport{
+					UsageScope: "inference_only",
+					Windows:    []claudebridge.UsageWindow{},
+				})
+				return
+			}
+			workerSock, started, err := startProbeWorker(r.Context(), accountID)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接用量查询容器失败: " + err.Error()})
+				return
+			}
+			if started {
+				defer stopTemporaryWorker(r.Context(), accountID)
+			}
+			wClient, werr := waitForWorkerUnixClient(r.Context(), workerSock, 50*time.Second)
+			if werr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接隔离容器 worker 失败: " + werr.Error()})
+				return
+			}
+			uReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://worker/_internal/usage", nil)
+			uResp, uerr := wClient.Do(uReq)
+			if uerr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "查询容器内 /usage 失败: " + uerr.Error()})
+				return
+			}
+			defer uResp.Body.Close()
+			uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
+			if uResp.StatusCode != http.StatusOK {
+				var errPayload struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				_ = json.Unmarshal(uBody, &errPayload)
+				msg := strings.TrimSpace(errPayload.Error.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(string(uBody))
+				}
+				writeJSON(w, uResp.StatusCode, map[string]any{"error": msg})
+				return
+			}
+			var rep claudebridge.UsageReport
+			if err := json.Unmarshal(uBody, &rep); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "解析 /usage 结果失败: " + err.Error()})
+				return
+			}
+			if rep.UsageScope == "full" {
+				_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, rep.Quota5hUsedPct, rep.Quota7dUsedPct, rep.Reset5hAt, rep.Reset7dAt)
+				eventBus.Broadcast("refresh")
+			}
+			writeJSON(w, http.StatusOK, rep)
+			return
+		}
+		if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
+			unlock := lockAccountOp(accountID)
+			defer unlock()
+			acc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if acc.EgressNodeID == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先为实例绑定出口代理节点后再执行连通测试"})
+				return
+			}
+			var testReq struct {
+				Model string `json:"model"`
+			}
+			if r.Body != nil && r.ContentLength != 0 {
+				_ = json.NewDecoder(r.Body).Decode(&testReq)
+			}
+			testModel := strings.TrimSpace(testReq.Model)
+			if testModel == "" {
+				testModel = "claude-haiku-4-5-20251001"
+			}
+			workerSock, startedWorker, err := startProbeWorker(r.Context(), accountID)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接测活容器失败: " + err.Error()})
+				return
+			}
+			if startedWorker {
+				defer stopTemporaryWorker(r.Context(), accountID)
+			}
+			wClient, werr := waitForWorkerUnixClient(r.Context(), workerSock, 60*time.Second)
+			if werr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接隔离容器 worker 失败: " + werr.Error()})
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"model":      testModel,
+				"max_tokens": 8,
+				"stream":     false,
+				"messages": []map[string]any{
+					{"role": "user", "content": "Reply OK"},
+				},
+			})
+			started := time.Now()
+			tReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://worker/v1/messages", bytes.NewReader(payload))
+			tReq.Header.Set("Content-Type", "application/json")
+			tReq.Header.Set("X-Apiary-Run-Mode", string(claudebridge.ModePrintFallback))
+			tResp, terr := wClient.Do(tReq)
+			latencyMs := time.Since(started).Milliseconds()
+			if terr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "容器内模型调用超时或中断: " + terr.Error(), "latency_ms": latencyMs})
+				return
+			}
+			defer tResp.Body.Close()
+			tBody, _ := io.ReadAll(io.LimitReader(tResp.Body, 1<<20))
+			if tResp.StatusCode < 200 || tResp.StatusCode >= 300 {
+				var errPayload struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				_ = json.Unmarshal(tBody, &errPayload)
+				msg := strings.TrimSpace(errPayload.Error.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(string(tBody))
+				}
+				if tResp.StatusCode == http.StatusUnauthorized {
+					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "admin", `{"via":"test_401"}`)
+				} else if tResp.StatusCode == http.StatusForbidden {
+					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusBanned, "admin", `{"via":"test_403"}`)
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, tResp.StatusCode, map[string]any{"error": msg, "latency_ms": latencyMs})
+				return
+			}
+			volDir := resolveVolumeDir(*acc)
+			provider.PurgeVolumeMemo(volDir)
+			vm := provider.DiscoverClaudeVolume(volDir)
+			email := acc.Email
+			if vm.Email != "" {
+				email = vm.Email
+				_ = st.SetHiveEmail(r.Context(), accountID, email)
+			}
+			if curAcc, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil {
+				acc = curAcc
+			}
+			nextStatus := acc.Status
+			if acc.Status == hive.StatusProbeEgress || acc.Status == hive.StatusSleeping || acc.Status == hive.StatusCooldown {
+				if terr := st.TransitionHiveStatus(r.Context(), accountID, hive.StatusReady, "admin", `{"via":"test_ok"}`); terr == nil {
+					nextStatus = hive.StatusReady
+					loadTracker.Signal()
+				}
+			}
+			var extraIDs []string
+			for _, xm := range vm.ExtraModels {
+				extraIDs = append(extraIDs, xm.ID)
+			}
+			models, _ := buildModelCatalog(r.Context(), provider.ProviderClaudeCode, acc.GroupID, false, false)
+			modelIDs := make([]string, 0, len(models))
+			for _, m := range models {
+				if provider.AccountServesClaudeModel(acc.AllowedModels, extraIDs, vm.DeniedModels, extraIDs, m.ID) {
+					modelIDs = append(modelIDs, m.ID)
+				}
+			}
+			eventBus.Broadcast("refresh")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         true,
+				"id":         accountID,
+				"status":     nextStatus,
+				"latency_ms": latencyMs,
+				"email":      email,
+				"auth_mode":  authpool.VolumeAuthMode(volDir),
+				"models":     modelIDs,
+			})
+			return
+		}
+		if len(parts) == 2 && r.Method == http.MethodPost {
+			switch parts[1] {
+			case "transition":
+				var req struct {
+					To    hive.Status `json:"to"`
+					Force bool        `json:"force"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				acc, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+						return
+					}
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				// Validate state-machine legality BEFORE starting/stopping any container!
+				if err := hive.ValidateTransition(acc.Status, req.To); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if req.To == hive.StatusSleeping && !req.Force {
+					act, prk := loadTracker.Counts(accountID)
+					if act > 0 || prk > 0 {
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error": "该实例仍有进行中或等待工具回调的请求，请稍候完成后再休眠",
+						})
+						return
+					}
+				}
+				if req.To == hive.StatusReady {
+					if acc.Provider == provider.ProviderClaudeCode && authpool.VolumeAuthMode(resolveVolumeDir(*acc)) == "" {
+						writeJSON(w, http.StatusConflict, map[string]any{"error": "实例必须完成授权后才能启用"})
+						return
+					}
+					if _, started, err := startProbeWorker(r.Context(), accountID); err != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "无法启动隔离容器: " + err.Error()})
+						return
+					} else if started {
+						defer stopTemporaryWorker(r.Context(), accountID)
+					}
+				}
+				if err := st.TransitionHiveStatus(r.Context(), accountID, req.To, "admin", "{}"); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if req.To == hive.StatusSleeping || req.To == hive.StatusBanned {
+					_ = orch.StopPod(r.Context(), accountID)
+					_ = netdClient.CloseGate(r.Context(), accountID, "transitioned to "+string(req.To))
+				} else if req.To == hive.StatusPaused {
+					if act, prk := loadTracker.Counts(accountID); act == 0 && prk == 0 {
+						_ = orch.StopPod(r.Context(), accountID)
+						_ = netdClient.CloseGate(r.Context(), accountID, "paused hive account")
+					}
+				}
+				if req.To == hive.StatusReady {
+					loadTracker.Signal()
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "status": req.To})
+				return
+			case "concurrency":
+				var req struct {
+					MaxActiveConcurrency int `json:"max_active_concurrency"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if req.MaxActiveConcurrency < 0 || req.MaxActiveConcurrency > 20 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "单号并发上限需在 0（不限）至 20 之间"})
+					return
+				}
+				if err := st.UpdateHiveConcurrency(r.Context(), accountID, req.MaxActiveConcurrency, "admin"); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+						return
+					}
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				// Zero-downtime cgroup hot-resize via `docker update` (never kills or restarts the live container!).
+				if orch.RunningAccountIDs(r.Context())[accountID] {
+					memM, pids := hive.PodLimitsForConcurrency(req.MaxActiveConcurrency)
+					_ = orch.UpdatePodResources(r.Context(), accountID, memM, pids)
+				}
+				loadTracker.Signal()
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":                     accountID,
+					"max_active_concurrency": req.MaxActiveConcurrency,
+				})
+				return
+			case "models":
+				var req struct {
+					AllowedModels []string `json:"allowed_models"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				normalized, err := st.UpdateHiveAllowedModels(r.Context(), accountID, req.AllowedModels, "admin")
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+						return
+					}
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				loadTracker.Signal()
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":             accountID,
+					"allowed_models": normalized,
+				})
+				return
+			case "start":
+				name, frameSock, workerSock, err := ensureHivePodRunning(r.Context(), accountID)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+						return
+					}
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":          accountID,
+					"container":   name,
+					"frame_sock":  frameSock,
+					"worker_sock": workerSock,
+				})
+				return
+			case "stop":
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				_ = orch.StopPod(r.Context(), accountID)
+				_ = netdClient.CloseGate(r.Context(), accountID, "stopped by admin")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "stopped": true})
+				return
+			case "egress":
+				var req struct {
+					EgressNodeID string `json:"egress_node_id"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if req.EgressNodeID != "" && !isValidResourceID(req.EgressNodeID) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress_node_id"})
+					return
+				}
+				if err := st.UpdateHiveEgress(r.Context(), accountID, req.EgressNodeID, "admin"); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				restarted := false
+				if req.EgressNodeID == "" {
+					// Unbinding egress immediately stops container and closes network gate so unbound traffic never flows!
+					_ = orch.StopPod(r.Context(), accountID)
+					_ = netdClient.CloseGate(r.Context(), accountID, "egress node unbound")
+				} else if orch.RunningAccountIDs(r.Context())[accountID] {
+					if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
+						restarted = true
+					}
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "egress_node_id": req.EgressNodeID, "restarted": restarted})
+				return
+			case "reset-identity":
+				cliLoginMgr.Cancel(accountID)
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				cliLoginMgr.Cancel(accountID)
+				unfence, _, _, fencedOK := loadTracker.TryFenceAccount(accountID, false)
+				if !fencedOK {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "实例仍有进行中的请求或挂起回调，请等待排空后再换机"})
+					return
+				}
+				defer unfence()
+				var req struct {
+					NewEgressNodeID string `json:"new_egress_node_id"`
+					Timezone        string `json:"tz"`
+					Lang            string `json:"lang"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.NewEgressNodeID != "" && !isValidResourceID(req.NewEgressNodeID) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid new_egress_node_id"})
+					return
+				}
+				accBefore, _ := st.GetHiveAccount(r.Context(), accountID)
+				newID, err := st.ResetHiveIdentity(r.Context(), accountID, req.NewEgressNodeID, req.Timezone, req.Lang, "admin")
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				_ = orch.RemovePod(r.Context(), accountID)
+				_ = netdClient.DestroyHive(r.Context(), accountID)
+				// Archive old volume (credentials + local state) only after containment verification, then recreate a clean empty volume!
+				volumesRoot := filepath.Join(dataDir, "volumes")
+				volCandidate := ""
+				if accBefore != nil {
+					volCandidate = accBefore.VolumePath
+				}
+				volDir, ok := safeAccountSubdir(volumesRoot, accountID, volCandidate)
+				if !ok {
+					volDir, _ = safeAccountSubdir(volumesRoot, accountID, "")
+				}
+				if volDir != "" {
+					if _, stErr := os.Stat(volDir); stErr == nil {
+						archDir := filepath.Join(dataDir, "volumes-archive")
+						_ = os.MkdirAll(archDir, 0o700)
+						archName := fmt.Sprintf("%s-%s-%06d", accountID, time.Now().UTC().Format("20060102T150405Z"), time.Now().UnixNano()%1_000_000)
+						_ = os.Rename(volDir, filepath.Join(archDir, archName))
+					}
+					_ = os.MkdirAll(volDir, 0o770)
+					provider.PurgeVolumeMemo(volDir)
+				}
+				gw.PurgeAccount(accountID)
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "identity": newID})
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	mux.HandleFunc("/api/v1/egress/nodes", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			items, err := st.ListEgressNodes(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if items == nil {
+				items = []store.EgressNode{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		case http.MethodPost:
+			var req struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				ProxyURI string `json:"proxy_uri"`
+				RawYAML  string `json:"raw_yaml"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			if !isValidResourceID(req.ID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress node id: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"})
+				return
+			}
+			var (
+				spec egress.ProxySpec
+				err  error
+			)
+			if strings.TrimSpace(req.RawYAML) != "" {
+				spec, err = egress.ParseClashProxyYAML(req.ID, req.Name, req.RawYAML)
+			} else {
+				spec, err = egress.ParseProxyURI(req.ID, req.Name, req.ProxyURI)
+			}
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			specBytes, _ := json.Marshal(spec)
+			enc, err := box.Seal(specBytes)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			node := store.EgressNode{
+				ID:              spec.ID,
+				Name:            spec.Name,
+				ShardID:         egress.AssignShard(spec.ID, 4),
+				Protocol:        spec.Protocol,
+				EncryptedConfig: enc,
+				Status:          "UNPROBED",
+			}
+			if err := st.UpsertEgressNode(r.Context(), node, "admin"); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if err := egressMgr.SyncShards(r.Context()); err != nil {
+				log.Printf("egress shard sync warning after upsert %s: %v", node.ID, err)
+			}
+			writeJSON(w, http.StatusCreated, node)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/v1/egress/nodes/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/egress/nodes/")
+		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		if len(parts) == 1 && parts[0] != "" && r.Method == http.MethodDelete {
+			nodeID := parts[0]
+			if !isValidResourceID(nodeID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress node id"})
+				return
+			}
+			if err := st.DeleteEgressNode(r.Context(), nodeID, "admin"); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "egress node not found"})
+					return
+				}
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+				return
+			}
+			_ = egressMgr.SyncShards(r.Context())
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": nodeID})
+			return
+		}
+		if len(parts) == 2 && parts[1] == "probe" && r.Method == http.MethodPost {
+			nodeID := parts[0]
+			if !isValidResourceID(nodeID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress node id"})
+				return
+			}
+			res, err := egressMgr.ProbeNodeByID(r.Context(), nodeID)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"id": nodeID, "probe": res})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	mux.HandleFunc("/api/v1/gateway-keys", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			items, err := st.ListGatewayKeys(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if items == nil {
+				items = []store.GatewayKey{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		case http.MethodPost:
+			var req struct {
+				ID               string   `json:"id"`
+				Name             string   `json:"name"`
+				BoundGroupID     string   `json:"bound_group_id"`
+				AllowedProviders []string `json:"allowed_providers"`
+				RPMLimit         int      `json:"rpm_limit"`
+				ConcurrencyLimit int      `json:"concurrency_limit"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			req.BoundGroupID = strings.TrimSpace(req.BoundGroupID)
+			if !isValidGroupID(req.BoundGroupID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid bound_group_id"})
+				return
+			}
+			rec, secret, err := st.CreateGatewayKeyWithGroup(r.Context(), req.ID, req.Name, req.AllowedProviders, req.RPMLimit, req.ConcurrencyLimit, req.BoundGroupID)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			eventBus.Broadcast("refresh")
+			writeJSON(w, http.StatusCreated, map[string]any{"key": rec, "secret": secret})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/v1/gateway-keys/", func(w http.ResponseWriter, r *http.Request) {
+		keyID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/gateway-keys/"), "/")
+		if !isValidResourceID(keyID) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid gateway key id"})
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if err := st.RevokeGatewayKey(r.Context(), keyID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "gateway key not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			eventBus.Broadcast("refresh")
+			writeJSON(w, http.StatusOK, map[string]any{"id": keyID, "status": "REVOKED"})
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/v1/guard/events", func(w http.ResponseWriter, r *http.Request) {
+		items, err := st.ListGuardEvents(r.Context(), 100)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if items == nil {
+			items = []store.GuardEvent{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+
+	mux.HandleFunc("/api/v1/guard/config", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			cfg := g.GetConfig()
+			rt := g.RuntimeState()
+			resolved, _ := guard.ResolveSemanticEndpoint(cfg.SemanticAPIURL)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"mode":              cfg.SemanticMode,
+				"api_url":           cfg.SemanticAPIURL,
+				"resolved_endpoint": resolved,
+				"model":             cfg.SemanticModel,
+				"has_api_key":       cfg.SemanticAPIKey != "",
+				"api_key_masked":    maskAPIKey(cfg.SemanticAPIKey),
+				"circuit_open":      rt.CircuitOpen,
+				"cache_entries":     rt.CacheEntries,
+			})
+		case http.MethodPut, http.MethodPost:
+			var req struct {
+				Mode        string `json:"mode"`
+				APIURL      string `json:"api_url"`
+				Model       string `json:"model"`
+				APIKey      string `json:"api_key"`
+				ClearAPIKey bool   `json:"clear_api_key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			mode := strings.ToLower(strings.TrimSpace(req.Mode))
+			if mode != "off" && mode != "shadow" && mode != "block" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "mode must be off, shadow, or block"})
+				return
+			}
+			cur := g.GetConfig()
+			apiURL := strings.TrimSpace(req.APIURL)
+			model := strings.TrimSpace(req.Model)
+			apiKey := strings.TrimSpace(req.APIKey)
+			if req.ClearAPIKey {
+				apiKey = ""
+			} else if apiKey == "" {
+				apiKey = cur.SemanticAPIKey
+			}
+			if apiURL != "" {
+				if err := validateSemanticAPIURL(apiURL); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+			}
+			if mode != "off" {
+				if apiURL == "" || model == "" || apiKey == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "启用 L2 语义裁判时，接口地址、模型名称与 API Key 均不能为空"})
+					return
+				}
+			}
+
+			rawSave, _ := json.Marshal(persistedGuardConfig{
+				Mode:   mode,
+				APIURL: apiURL,
+				APIKey: apiKey,
+				Model:  model,
+			})
+			encSave, err := box.Seal(rawSave)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if err := st.UpsertSetting(r.Context(), "guard.semantic", encSave, "admin"); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+
+			g.UpdateConfig(guard.Config{
+				SemanticMode:   mode,
+				SemanticAPIURL: apiURL,
+				SemanticAPIKey: apiKey,
+				SemanticModel:  model,
+			})
+			eventBus.Broadcast("refresh")
+
+			updated := g.GetConfig()
+			rt := g.RuntimeState()
+			resolved, _ := guard.ResolveSemanticEndpoint(updated.SemanticAPIURL)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"mode":              updated.SemanticMode,
+				"api_url":           updated.SemanticAPIURL,
+				"resolved_endpoint": resolved,
+				"model":             updated.SemanticModel,
+				"has_api_key":       updated.SemanticAPIKey != "",
+				"api_key_masked":    maskAPIKey(updated.SemanticAPIKey),
+				"circuit_open":      rt.CircuitOpen,
+				"cache_entries":     rt.CacheEntries,
+			})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/v1/guard/test", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			APIURL string `json:"api_url"`
+			Model  string `json:"model"`
+			APIKey string `json:"api_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cur := g.GetConfig()
+		apiURL := strings.TrimSpace(req.APIURL)
+		if apiURL == "" {
+			apiURL = cur.SemanticAPIURL
+		}
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
+			model = cur.SemanticModel
+		}
+		apiKey := strings.TrimSpace(req.APIKey)
+		if apiKey == "" {
+			apiKey = cur.SemanticAPIKey
+		}
+		if apiURL == "" || model == "" || apiKey == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先填写完整的接口地址、模型名称与 API Key"})
+			return
+		}
+		if err := validateSemanticAPIURL(apiURL); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		verdict, latency, resolvedURL, err := guard.ProbeEndpoint(r.Context(), guard.Config{
+			SemanticMode:   "shadow",
+			SemanticAPIURL: apiURL,
+			SemanticAPIKey: apiKey,
+			SemanticModel:  model,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":             err.Error(),
+				"latency_ms":        latency,
+				"resolved_endpoint": resolvedURL,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"verdict":           verdict,
+			"latency_ms":        latency,
+			"resolved_endpoint": resolvedURL,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/system", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		hm := collectHostMetrics(dataDir, dbPath)
+		dockerVer, mihomoVer := probeBinaryVersions(r.Context(), envOr("APIARY_DOCKER_BIN", "docker"), os.Getenv("APIARY_MIHOMO_BIN"))
+		runningMap := orch.RunningAccountIDs(r.Context())
+		stagedList, _ := runtimeMgr.ListStaged(claudeBin)
+		activeRuntime := ""
+		for _, rt := range stagedList {
+			if rt.Active {
+				activeRuntime = rt.Version
+				break
+			}
+		}
+		if activeRuntime == "" && len(stagedList) > 0 {
+			activeRuntime = stagedList[0].Version
+		}
+		audits, _ := st.ListAuditLogs(r.Context(), 15)
+		if audits == nil {
+			audits = []store.AuditEntry{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"host":               hm,
+			"netd_healthy":       netdClient.Healthy(r.Context()),
+			"docker_ok":          dockerVer != "",
+			"docker_version":     dockerVer,
+			"running_containers": len(runningMap),
+			"mihomo_ok":          mihomoVer != "",
+			"mihomo_version":     mihomoVer,
+			"claude_ok":          len(stagedList) > 0 || claudeBin != "",
+			"claude_version":     activeRuntime,
+			"staged_runtimes":    len(stagedList),
+			"audit_logs":         audits,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/runtimes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		items, err := runtimeMgr.ListStaged(claudeBin)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if items == nil {
+			items = []apruntime.StagedBinary{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"runtimes_dir":      runtimeMgr.RootDir(),
+			"active_claude_bin": claudeBin,
+			"default_abi":       apruntime.DefaultContainerABI,
+			"items":             items,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/runtimes/stage", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Version string `json:"version"`
+			ABI     string `json:"abi"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		ver := strings.TrimSpace(req.Version)
+		if ver == "" || strings.EqualFold(ver, "latest") {
+			latest, err := runtimeMgr.LatestVersion(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "查询官方最新版本失败: " + err.Error()})
+				return
+			}
+			ver = latest
+		}
+		staged, err := runtimeMgr.StageVersion(r.Context(), ver, strings.TrimSpace(req.ABI))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"staged": staged})
+	})
+
+	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		subCh := eventBus.Subscribe()
+		defer eventBus.Unsubscribe(subCh)
+
+		_, _ = w.Write([]byte("event: ready\ndata: {\"status\":\"connected\"}\n\n"))
+		flusher.Flush()
+
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case ev := <-subCh:
+				_, _ = w.Write([]byte("event: " + ev + "\ndata: {\"ts\":\"" + time.Now().UTC().Format(time.RFC3339) + "\"}\n\n"))
+				flusher.Flush()
+			case <-ticker.C:
+				_, _ = w.Write([]byte(": keepalive\n\n"))
+				flusher.Flush()
+			}
+		}
+	})
+
+	// Embedded SPA dashboard fallback.
+	if webFS, err := apiary.WebAssets(); err == nil {
+		fileServer := http.FileServer(http.FS(webFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			p := strings.TrimPrefix(r.URL.Path, "/")
+			if p == "" {
+				p = "index.html"
+			}
+			if _, err := fs.Stat(webFS, p); err == nil {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			r.URL.Path = "/"
+			fileServer.ServeHTTP(w, r)
+		})
+	}
+
+	accessCode := envOr("APIARY_ACCESS_CODE", strings.TrimSpace(os.Getenv("APIARY_ADMIN_PASS")))
+	devNoAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("APIARY_DEV_INSECURE_NO_AUTH")), "true")
+	if accessCode == "" && !devNoAuth {
+		log.Fatal("APIARY_ACCESS_CODE (or APIARY_ADMIN_PASS) is required (or set APIARY_DEV_INSECURE_NO_AUTH=true for local dev only)")
+	}
+	if devNoAuth && accessCode == "" {
+		log.Printf("WARNING: APIARY_DEV_INSECURE_NO_AUTH=true; control plane access code auth is disabled")
+	}
+
+	adminAuth := newAdminAuthController(masterKey, accessCode)
+	adminAuth.Register(mux)
+
+	// Unconditional CSRF middleware + single-access-code session guard.
+	handler := adminAuth.Wrap(csrfGuard(mux))
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		bgCancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	log.Printf("apiary-server listening on %s (db=%s, netd=%s)", listenAddr, dbPath, netdSock)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("apiary-server failed: %v", err)
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func resolveRuntimesDir(dataDir, claudeBin string) string {
+	if v := strings.TrimSpace(os.Getenv("APIARY_RUNTIMES_DIR")); v != "" {
+		return v
+	}
+	if claudeBin != "" {
+		verDir := filepath.Dir(filepath.Clean(claudeBin))
+		provDir := filepath.Dir(verDir)
+		if filepath.Base(provDir) == "claude" {
+			return filepath.Dir(provDir)
+		}
+	}
+	return filepath.Join(dataDir, "runtimes")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func waitForWorkerUnixClient(ctx context.Context, workerSock string, reqTimeout time.Duration) (*http.Client, error) {
+	client := &http.Client{
+		Timeout: reqTimeout,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "unix", workerSock)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		hctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, _ := http.NewRequestWithContext(hctx, http.MethodGet, "http://worker/healthz", nil)
+		resp, err := client.Do(req)
+		cancel()
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return client, nil
+			}
+			lastErr = fmt.Errorf("worker healthz HTTP %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("worker socket not ready")
+	}
+	return nil, lastErr
+}
+
+type sseHub struct {
+	mu   sync.Mutex
+	subs map[chan string]struct{}
+}
+
+func newSSEHub() *sseHub {
+	return &sseHub{subs: make(map[chan string]struct{})}
+}
+
+func (h *sseHub) Subscribe() chan string {
+	ch := make(chan string, 8)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *sseHub) Unsubscribe(ch chan string) {
+	h.mu.Lock()
+	delete(h.subs, ch)
+	h.mu.Unlock()
+}
+
+func (h *sseHub) Broadcast(event string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs {
+		select {
+		case ch <- event:
+		default:
+		}
+	}
+}
+
+func csrfGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-site request blocked"})
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				ou, err := url.Parse(origin)
+				if err != nil || !strings.EqualFold(ou.Host, r.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "origin mismatch"})
+					return
+				}
+			}
+			if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) && r.ContentLength != 0 {
+				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+				if !strings.HasPrefix(ct, "application/json") {
+					writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "content-type must be application/json"})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type persistedGuardConfig struct {
+	Mode   string `json:"mode"`
+	APIURL string `json:"api_url"`
+	APIKey string `json:"api_key"`
+	Model  string `json:"model"`
+}
+
+func maskAPIKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "****"
+	}
+	return s[:4] + "••••" + s[len(s)-4:]
+}
+
+func validateSemanticAPIURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return errors.New("接口地址必须是合法的 http:// 或 https:// URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return errors.New("禁止将语义裁判接口指向本机或内网域名")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return errors.New("禁止将语义裁判接口指向回环、内网或云元数据地址")
+		}
+	}
+	return nil
+}

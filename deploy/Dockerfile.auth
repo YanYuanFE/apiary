@@ -1,0 +1,12 @@
+FROM debian:13-slim
+
+ENV DBUS_SESSION_BUS_ADDRESS=""
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      chromium \
+      xvfb \
+      x11vnc \
+      websockify \
+      novnc \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/machine-id /var/lib/dbus/machine-id

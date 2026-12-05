@@ -1,0 +1,412 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/identity"
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+func TestStoreLifecycleAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "apiary.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Re-opening must be idempotent.
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-open idempotency: %v", err)
+	}
+	_ = st2.Close()
+
+	// Verify WAL mode is active.
+	var mode string
+	if err := st.readDB.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+
+	// Create hive account + identity.
+	id, err := identity.Generate(1, "America/Los_Angeles", "en_US.UTF-8")
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	acc := HiveAccount{
+		ID:       "hive-01",
+		Provider: provider.ProviderClaudeCode,
+		Label:    "claude-pro-01",
+		Email:    "acc01@example.com",
+		Status:   hive.StatusProvisioning,
+	}
+	if err := st.CreateHiveAccount(ctx, acc, id, "admin"); err != nil {
+		t.Fatalf("CreateHiveAccount: %v", err)
+	}
+
+	// Invalid transition PROVISIONING -> READY should fail.
+	if err := st.TransitionHiveStatus(ctx, "hive-01", hive.StatusReady, "admin", ""); err == nil {
+		t.Fatal("expected invalid transition PROVISIONING -> READY to fail")
+	}
+
+	// Valid transitions: PROVISIONING -> PROBE_EGRESS -> READY.
+	if err := st.TransitionHiveStatus(ctx, "hive-01", hive.StatusProbeEgress, "system", ""); err != nil {
+		t.Fatalf("transition to PROBE_EGRESS: %v", err)
+	}
+	if err := st.TransitionHiveStatus(ctx, "hive-01", hive.StatusReady, "system", ""); err != nil {
+		t.Fatalf("transition to READY: %v", err)
+	}
+
+	list, err := st.ListHiveAccounts(ctx, provider.ProviderClaudeCode)
+	if err != nil || len(list) != 1 || list[0].Status != hive.StatusReady {
+		t.Fatalf("ListHiveAccounts = %+v, err=%v", list, err)
+	}
+
+	// Concurrent guard event writes + overview reads must not hit SQLITE_BUSY.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := st.RecordGuardEvent(ctx, GuardEvent{
+				RequestID: "req-concurrent",
+				Model:     "claude-sonnet-4-5",
+				Layer:     "L1",
+				Action:    "BLOCK",
+				Rule:      "hard:msfconsole",
+			}); err != nil {
+				t.Errorf("RecordGuardEvent(%d): %v", i, err)
+			}
+			if _, err := st.Overview(ctx); err != nil {
+				t.Errorf("Overview(%d): %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	stats, err := st.Overview(ctx)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if stats.HivesTotal != 1 || stats.HivesReady != 1 || stats.GuardBlocks24h != 12 {
+		t.Fatalf("unexpected overview stats: %+v", stats)
+	}
+
+	// Prune with 30d retention keeps fresh rows.
+	deleted, err := st.PruneOldLogs(ctx, 30*24*time.Hour)
+	if err != nil || deleted != 0 {
+		t.Fatalf("PruneOldLogs(30d) deleted=%d err=%v", deleted, err)
+	}
+}
+
+func TestEgressNodeStoreAndTaint(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "egress.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	node := EgressNode{
+		ID:              "eg-us-01",
+		Name:            "US Residential 01",
+		ShardID:         "shard-0",
+		Protocol:        "socks5",
+		EncryptedConfig: "ciphertext-blob",
+	}
+	if err := st.UpsertEgressNode(ctx, node, "admin"); err != nil {
+		t.Fatalf("UpsertEgressNode: %v", err)
+	}
+	if err := st.UpdateEgressProbe(ctx, "eg-us-01", "198.51.100.7", "US", "America/New_York", "en_US.UTF-8", "HEALTHY", 42); err != nil {
+		t.Fatalf("UpdateEgressProbe: %v", err)
+	}
+	if err := st.MarkEgressTainted(ctx, "eg-us-01", provider.ProviderClaudeCode, "system"); err != nil {
+		t.Fatalf("MarkEgressTainted: %v", err)
+	}
+
+	got, err := st.GetEgressNode(ctx, "eg-us-01")
+	if err != nil {
+		t.Fatalf("GetEgressNode: %v", err)
+	}
+	if got.LastIP != "198.51.100.7" || got.Status != "HEALTHY" || len(got.TaintedProviders) != 1 || got.TaintedProviders[0] != "claude_code" {
+		t.Fatalf("unexpected egress node: %+v", got)
+	}
+}
+
+func TestResetHiveIdentityGuardsReadyAndTaintsAtomically(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "reset.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-old", Name: "Old", ShardID: "shard-0", Protocol: "socks5", EncryptedConfig: "ct1",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-new", Name: "New", ShardID: "shard-1", Protocol: "socks5", EncryptedConfig: "ct2",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID: "hive-r1", Provider: provider.ProviderClaudeCode, Status: hive.StatusReady, EgressNodeID: "eg-old",
+	}, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Must refuse resetting a live READY hive.
+	if _, err := st.ResetHiveIdentity(ctx, "hive-r1", "eg-new", "UTC", "en_US.UTF-8", "admin"); err == nil {
+		t.Fatal("expected ResetHiveIdentity to reject READY hive")
+	}
+
+	// Drain first, then reset must succeed and taint eg-old atomically.
+	if err := st.TransitionHiveStatus(ctx, "hive-r1", hive.StatusDraining, "admin", ""); err != nil {
+		t.Fatal(err)
+	}
+	newID, err := st.ResetHiveIdentity(ctx, "hive-r1", "eg-new", "UTC", "en_US.UTF-8", "admin")
+	if err != nil {
+		t.Fatalf("ResetHiveIdentity after drain: %v", err)
+	}
+	if newID.Generation != 2 {
+		t.Fatalf("expected generation 2, got %d", newID.Generation)
+	}
+	oldNode, err := st.GetEgressNode(ctx, "eg-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oldNode.TaintedProviders) != 1 || oldNode.TaintedProviders[0] != "claude_code" {
+		t.Fatalf("expected eg-old to be tainted for claude_code, got %+v", oldNode.TaintedProviders)
+	}
+
+	// Rejects binding an already-tainted node on reset.
+	if _, err := st.ResetHiveIdentity(ctx, "hive-r1", "eg-old", "UTC", "en_US.UTF-8", "admin"); err == nil {
+		t.Fatal("expected ResetHiveIdentity to reject tainted egress node")
+	}
+}
+
+func TestPinnedEgressLocalPortAndBannedUnbindAndKeyRevoke(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "pinned.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Insert "eg-z" first, then "eg-a" (alphabetically earlier), then delete "eg-a":
+	// "eg-z"'s LocalPort must NEVER shift!
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-z", Name: "Z", ShardID: "shard-0", Protocol: "vless", EncryptedConfig: "ctz",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	z1, err := st.GetEgressNode(ctx, "eg-z")
+	if err != nil || z1.LocalPort < 18100 {
+		t.Fatalf("expected allocated LocalPort >= 18100, got %+v err=%v", z1, err)
+	}
+
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-a", Name: "A", ShardID: "shard-0", Protocol: "vless", EncryptedConfig: "cta",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	a1, err := st.GetEgressNode(ctx, "eg-a")
+	if err != nil || a1.LocalPort == z1.LocalPort {
+		t.Fatalf("expected distinct LocalPort for eg-a, got a=%d z=%d", a1.LocalPort, z1.LocalPort)
+	}
+
+	if err := st.DeleteEgressNode(ctx, "eg-a", "admin"); err != nil {
+		t.Fatalf("DeleteEgressNode: %v", err)
+	}
+	z2, err := st.GetEgressNode(ctx, "eg-z")
+	if err != nil || z2.LocalPort != z1.LocalPort {
+		t.Fatalf("expected eg-z LocalPort to stay pinned at %d, got %d", z1.LocalPort, z2.LocalPort)
+	}
+
+	// BANNED hive reset with empty newEgressNodeID must taint old egress AND clear egress_node_id.
+	id, _ := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID: "hive-ban", Provider: provider.ProviderClaudeCode, Status: hive.StatusBanned, EgressNodeID: "eg-z",
+	}, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResetHiveIdentity(ctx, "hive-ban", "", "UTC", "en_US.UTF-8", "admin"); err != nil {
+		t.Fatalf("ResetHiveIdentity banned with empty egress: %v", err)
+	}
+	acc, err := st.GetHiveAccount(ctx, "hive-ban")
+	if err != nil || acc.EgressNodeID != "" {
+		t.Fatalf("expected banned account egress_node_id to be cleared when no replacement given, got %+v err=%v", acc, err)
+	}
+	z3, _ := st.GetEgressNode(ctx, "eg-z")
+	if len(z3.TaintedProviders) == 0 {
+		t.Fatalf("expected eg-z to be tainted after banned reset, got %+v", z3)
+	}
+
+	// GatewayKey create + revoke.
+	_, rawKey, err := st.CreateGatewayKey(ctx, "gk-rev", "temp-key", []string{"claude_code"}, 60, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeGatewayKey(ctx, "gk-rev"); err != nil {
+		t.Fatalf("RevokeGatewayKey: %v", err)
+	}
+	if _, err := st.LookupGatewayKey(ctx, rawKey); err == nil {
+		t.Fatal("expected revoked gateway key authentication to fail")
+	}
+
+	// System settings upsert + read.
+	if _, ok, err := st.GetSetting(ctx, "guard.semantic"); err != nil || ok {
+		t.Fatalf("expected unset setting to return ok=false, got ok=%v err=%v", ok, err)
+	}
+	if err := st.UpsertSetting(ctx, "guard.semantic", "encrypted-blob-v1", "admin"); err != nil {
+		t.Fatalf("UpsertSetting: %v", err)
+	}
+	if val, ok, err := st.GetSetting(ctx, "guard.semantic"); err != nil || !ok || val != "encrypted-blob-v1" {
+		t.Fatalf("GetSetting = (%q, %v, %v)", val, ok, err)
+	}
+
+	// Late egress binding + probe must propagate timezone & lang onto active hive identity.
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-tokyo", Name: "Tokyo", ShardID: "shard-1", Protocol: "vless", EncryptedConfig: "ct-jp",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	idTz, _ := identity.Generate(1, "", "")
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID: "hive-tz", Provider: provider.ProviderClaudeCode, Status: hive.StatusNeedAuth,
+	}, idTz, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateHiveEgress(ctx, "hive-tz", "eg-tokyo", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateEgressProbe(ctx, "eg-tokyo", "203.0.113.88", "JP", "Asia/Tokyo", "ja_JP.UTF-8", "HEALTHY", 35); err != nil {
+		t.Fatal(err)
+	}
+	gotID, err := st.GetLatestHiveIdentity(ctx, "hive-tz")
+	if err != nil || gotID.Timezone != "Asia/Tokyo" || gotID.Lang != "ja_JP.UTF-8" {
+		t.Fatalf("expected hive-tz identity locale to sync to Asia/Tokyo / ja_JP.UTF-8, got %+v err=%v", gotID, err)
+	}
+}
+
+func TestAllowedModelsAndDeleteHiveAccount(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "models-delete.db")
+
+	// Simulate pre-v3 hive_accounts table without allowed_models_json column to verify live upgrade.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+		CREATE TABLE hive_accounts (
+			id TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			egress_node_id TEXT NOT NULL DEFAULT '',
+			runtime_version TEXT NOT NULL DEFAULT '',
+			max_active_concurrency INTEGER NOT NULL DEFAULT 2,
+			max_parked_slots INTEGER NOT NULL DEFAULT 8,
+			quota_5h_used_pct REAL NOT NULL DEFAULT 0,
+			quota_7d_used_pct REAL NOT NULL DEFAULT 0,
+			reset_5h_at TEXT NOT NULL DEFAULT '',
+			reset_7d_at TEXT NOT NULL DEFAULT '',
+			family_limits_json TEXT NOT NULL DEFAULT '{}',
+			cooldown_until TEXT NOT NULL DEFAULT '',
+			warmup_enabled INTEGER NOT NULL DEFAULT 0,
+			last_warmed_at TEXT NOT NULL DEFAULT '',
+			volume_path TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migration from pre-v3: %v", err)
+	}
+	defer st.Close()
+
+	id, err := identity.Generate(1, "America/New_York", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID:            "pro-01",
+		Provider:      provider.ProviderClaudeCode,
+		Status:        hive.StatusNeedAuth,
+		AllowedModels: []string{"Claude-Sonnet-4-6", "claude-haiku-4-5", "claude-sonnet-4-6"},
+	}, id, "admin"); err != nil {
+		t.Fatalf("CreateHiveAccount: %v", err)
+	}
+
+	got, err := st.GetHiveAccount(ctx, "pro-01")
+	if err != nil {
+		t.Fatalf("GetHiveAccount: %v", err)
+	}
+	if len(got.AllowedModels) != 2 || got.AllowedModels[0] != "claude-sonnet-4-6" || got.AllowedModels[1] != "claude-haiku-4-5" {
+		t.Fatalf("unexpected initial AllowedModels: %+v", got.AllowedModels)
+	}
+
+	if err := st.UpdateHiveEmailIfEmpty(ctx, "pro-01", "discovered@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResetHiveIdentity(ctx, "pro-01", "", "America/New_York", "en_US.UTF-8", "admin"); err != nil {
+		t.Fatalf("ResetHiveIdentity: %v", err)
+	}
+	afterReset, err := st.GetHiveAccount(ctx, "pro-01")
+	if err != nil || afterReset.Email != "" {
+		t.Fatalf("expected ResetHiveIdentity to clear stale email, got %+v err=%v", afterReset, err)
+	}
+	if err := st.SetHiveEmail(ctx, "pro-01", "fresh@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateHiveAllowedModels(ctx, "pro-01", nil, "admin"); err != nil {
+		t.Fatalf("UpdateHiveAllowedModels(all): %v", err)
+	}
+	got2, err := st.GetHiveAccount(ctx, "pro-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Email != "fresh@example.com" || len(got2.AllowedModels) != 0 {
+		t.Fatalf("unexpected updated account: %+v", got2)
+	}
+
+	if err := st.RecordUsageRollup(ctx, "pro-01", "gk-1", "claude_code", "claude-sonnet-4-6", 100, 50, 0, 0, 200); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := st.DeleteHiveAccount(ctx, "pro-01", "admin")
+	if err != nil || deleted.ID != "pro-01" {
+		t.Fatalf("DeleteHiveAccount: %+v, err=%v", deleted, err)
+	}
+	if _, err := st.GetHiveAccount(ctx, "pro-01"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows after delete, got %v", err)
+	}
+	if _, err := st.GetLatestHiveIdentity(ctx, "pro-01"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected identity cascade delete, got %v", err)
+	}
+}

@@ -1,0 +1,265 @@
+package scheduler
+
+import (
+	"cmp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+// Strategy selects how eligible Hive seats are ranked.
+type Strategy string
+
+const (
+	StrategySmart     Strategy = "smart"
+	StrategyDrain     Strategy = "drain"
+	StrategyPace      Strategy = "pace"
+	StrategyLeastUsed Strategy = "least_used"
+	StrategyFastest   Strategy = "fastest"
+)
+
+// Seat represents a Hive Pod's live scheduling snapshot.
+type Seat struct {
+	AccountID         string
+	Provider          provider.ProviderName
+	GroupID           string // optional sub-pool / contributor group isolation key
+	Status            hive.Status
+	NoEgress          bool // true when account has no bound egress proxy node
+	ActiveConcurrency int
+	MaxActive         int
+	ParkedSlots       int
+	MaxParked         int
+	Quota5hUsedPct    float64
+	Quota7dUsedPct    float64
+	Reset5hAt         time.Time
+	Reset7dAt         time.Time
+	FamilyCooldowns   map[string]time.Time // model family -> cooldown until
+	AllowedModels     []string             // empty = serves all entitled models; non-empty = explicit allowlist
+	ExtraModels       []string             // gated/extra models offered by this account's .claude.json / catalog
+	DeniedModels      []string             // models explicitly marked entitled=false in .claude.json
+	KnownGatedModels  []string             // pool-wide gated models discovered across accounts
+	RestingUntil      time.Time
+	CooldownUntil     time.Time
+	TTFTMs            float64
+	Weight            int
+	ExtraUsageEnabled bool
+	LastUsedAt        time.Time
+}
+
+// RequestContext describes a single incoming API turn for routing.
+type RequestContext struct {
+	Provider        provider.ProviderName
+	RequiredGroupID string // when non-empty, strictly restricts eligibility (including wakeups) to matching Seat.GroupID
+	Model           string
+	StickyPodID     string
+	IsToolWakeup    bool // true when carrying tool_result for a parked MCP call
+	Now             time.Time
+}
+
+// IsFamilyBlocked reports whether the seat is currently cooled down for the target model family.
+func (s Seat) IsFamilyBlocked(family string, now time.Time) bool {
+	if s.CooldownUntil.After(now) {
+		return true
+	}
+	if family != "" && s.FamilyCooldowns != nil {
+		if until, ok := s.FamilyCooldowns[family]; ok && until.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// Eligible reports whether this seat can serve req at now.
+func (s Seat) Eligible(req RequestContext) bool {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if s.Provider != req.Provider || s.NoEgress {
+		return false
+	}
+	// Strict group isolation in both directions: bound keys only use their group's hives and
+	// unbound keys ("") only use ungrouped hives (never contributor-shared ones).
+	if s.GroupID != req.RequiredGroupID {
+		return false
+	}
+	// Hard offline states can never serve traffic.
+	switch s.Status {
+	case hive.StatusEgressErr, hive.StatusAuthExpired, hive.StatusBanned,
+		hive.StatusPaused, hive.StatusProvisioning, hive.StatusNeedAuth, hive.StatusSleeping:
+		return false
+	}
+	if s.MaxActive > 0 && s.ActiveConcurrency >= s.MaxActive {
+		return false
+	}
+
+	effectiveModel := strings.TrimSpace(req.Model)
+	if effectiveModel == "" && req.Provider == provider.ProviderClaudeCode {
+		effectiveModel = "claude-sonnet-4-5"
+	}
+	// Never route to an account whose subscription explicitly lacks entitlement for the target model.
+	for _, denied := range s.DeniedModels {
+		if provider.MatchModelRule(denied, effectiveModel) {
+			return false
+		}
+	}
+
+	// Tool-call wakeup: allow finishing a verified live parked turn on the original pod even
+	// if it entered soft cooldown or draining, unless hard-offline or explicitly unentitled.
+	if req.IsToolWakeup && req.StickyPodID != "" && s.AccountID == req.StickyPodID {
+		return true
+	}
+
+	if s.Status != hive.StatusReady {
+		return false
+	}
+	if req.Provider == provider.ProviderClaudeCode {
+		if !provider.AccountServesClaudeModel(s.AllowedModels, s.ExtraModels, s.DeniedModels, s.KnownGatedModels, effectiveModel) {
+			return false
+		}
+	} else if !provider.AccountServesModel(s.AllowedModels, s.DeniedModels, effectiveModel) {
+		return false
+	}
+	if s.RestingUntil.After(now) {
+		return false
+	}
+	family := provider.ModelFamily(effectiveModel)
+	if s.IsFamilyBlocked(family, now) {
+		return false
+	}
+	if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {
+		return false
+	}
+	return true
+}
+
+// quotaWindowExhausted treats a >=100% window as blocking only while its reset time is unknown (zero)
+// or still in the future; once the reset time passes the stale percentage no longer blocks.
+func quotaWindowExhausted(usedPct float64, resetAt, now time.Time) bool {
+	if usedPct < 100 {
+		return false
+	}
+	return resetAt.IsZero() || resetAt.After(now)
+}
+
+// Waitable reports whether this seat is healthy for req's model family and only temporarily
+// unavailable because ActiveConcurrency >= MaxActive (modeled after Magpie's lanes wait queue).
+func (s Seat) Waitable(req RequestContext) bool {
+	cp := s
+	cp.ActiveConcurrency = 0
+	return cp.Eligible(req) && s.MaxActive > 0 && s.ActiveConcurrency >= s.MaxActive
+}
+
+// HasWaitableSeat reports whether at least one seat can serve req as soon as an in-flight turn finishes.
+func HasWaitableSeat(seats []Seat, req RequestContext) bool {
+	if req.Now.IsZero() {
+		req.Now = time.Now()
+	}
+	for _, s := range seats {
+		if s.Waitable(req) {
+			return true
+		}
+	}
+	return false
+}
+
+// FindSeat looks up a specific seat by AccountID.
+func FindSeat(seats []Seat, accountID string) (Seat, bool) {
+	for _, s := range seats {
+		if s.AccountID == accountID {
+			return s, true
+		}
+	}
+	return Seat{}, false
+}
+
+// Pace returns remaining weekly quota per hour until weekly reset.
+func (s Seat) Pace(now time.Time) float64 {
+	left := max(0.0, 100.0-s.Quota7dUsedPct)
+	if s.Reset7dAt.IsZero() || !s.Reset7dAt.After(now) {
+		return left / 168.0
+	}
+	hours := s.Reset7dAt.Sub(now).Hours()
+	if hours < 0.25 {
+		hours = 0.25
+	}
+	return left / hours
+}
+
+// Pick selects the ordered list of eligible seats for req using strategy.
+// Strictly preserves model family boundaries (never silently downgrades families).
+func Pick(seats []Seat, req RequestContext, strategy Strategy) []Seat {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	req.Now = now
+
+	var eligible []Seat
+	var sticky *Seat
+	for _, s := range seats {
+		if !s.Eligible(req) {
+			continue
+		}
+		if req.StickyPodID != "" && s.AccountID == req.StickyPodID {
+			cp := s
+			sticky = &cp
+			continue
+		}
+		eligible = append(eligible, s)
+	}
+
+	slices.SortStableFunc(eligible, func(a, b Seat) int {
+		switch strategy {
+		case StrategyDrain:
+			// Prefer higher used quota (burn one down before moving on for cache locality).
+			if c := cmp.Compare(b.Quota5hUsedPct, a.Quota5hUsedPct); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+		case StrategyPace:
+			if c := cmp.Compare(b.Pace(now), a.Pace(now)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+		case StrategyLeastUsed:
+			if c := cmp.Compare(a.Quota7dUsedPct, b.Quota7dUsedPct); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Quota5hUsedPct, b.Quota5hUsedPct)
+		case StrategyFastest:
+			ta, tb := a.TTFTMs, b.TTFTMs
+			if ta <= 0 {
+				ta = 1e9
+			}
+			if tb <= 0 {
+				tb = 1e9
+			}
+			if c := cmp.Compare(ta, tb); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+		default: // StrategySmart: expiring-soon quota first, then pace, then lower concurrency.
+			aSoon := !a.Reset7dAt.IsZero() && a.Reset7dAt.Sub(now) <= 24*time.Hour && a.Quota7dUsedPct < 100
+			bSoon := !b.Reset7dAt.IsZero() && b.Reset7dAt.Sub(now) <= 24*time.Hour && b.Quota7dUsedPct < 100
+			if aSoon != bSoon {
+				if aSoon {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(b.Pace(now), a.Pace(now)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+		}
+	})
+
+	if sticky != nil {
+		return append([]Seat{*sticky}, eligible...)
+	}
+	return eligible
+}

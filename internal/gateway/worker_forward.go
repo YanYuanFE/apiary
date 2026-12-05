@@ -1,0 +1,358 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/scheduler"
+)
+
+type parkedMetadataKey struct{}
+type usageMetadataKey struct{}
+type internalSessionKey struct{}
+
+// ParkedCallback is attached to request context by Gateway so streaming Worker responses
+// can register parked (callID, sessionID) routes in real time as SSE chunks flow through.
+type ParkedCallback func(callID, sessionID string)
+
+// UsageCallback reports per-turn token usage parsed from Worker headers or SSE metadata comments.
+type UsageCallback func(inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens int64)
+
+func withParkedCallback(ctx context.Context, fn ParkedCallback) context.Context {
+	return context.WithValue(ctx, parkedMetadataKey{}, fn)
+}
+
+func getParkedCallback(ctx context.Context) ParkedCallback {
+	fn, _ := ctx.Value(parkedMetadataKey{}).(ParkedCallback)
+	return fn
+}
+
+func withUsageCallback(ctx context.Context, fn UsageCallback) context.Context {
+	return context.WithValue(ctx, usageMetadataKey{}, fn)
+}
+
+func getUsageCallback(ctx context.Context) UsageCallback {
+	fn, _ := ctx.Value(usageMetadataKey{}).(UsageCallback)
+	return fn
+}
+
+func withInternalSessionID(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, internalSessionKey{}, sessionID)
+}
+
+func getInternalSessionID(ctx context.Context) string {
+	s, _ := ctx.Value(internalSessionKey{}).(string)
+	return s
+}
+
+// NewUnixWorkerForwarder creates a streaming Forwarder that proxies turns over each
+// Hive Pod's dedicated host-side Unix socket with pooled per-pod HTTP transports.
+func NewUnixWorkerForwarder(dataDir string) Forwarder {
+	fwd, _ := NewManagedUnixWorkerForwarder(dataDir)
+	return fwd
+}
+
+// NewManagedUnixWorkerForwarder returns both the streaming Forwarder and an account transport
+// cleanup function so deleted or rotated Hive Pods immediately close and release their idle HTTP clients.
+func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID string)) {
+	var (
+		mu      sync.Mutex
+		clients = make(map[string]*http.Client)
+	)
+	purgeClient := func(accountID string) {
+		if accountID == "" {
+			return
+		}
+		mu.Lock()
+		c := clients[accountID]
+		delete(clients, accountID)
+		mu.Unlock()
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+	getClient := func(accountID string) *http.Client {
+		mu.Lock()
+		defer mu.Unlock()
+		if c, ok := clients[accountID]; ok {
+			return c
+		}
+		sockPath := claudebridge.WorkerSocketPath(dataDir, accountID)
+		c := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "unix", sockPath)
+				},
+				MaxIdleConns:          8,
+				MaxIdleConnsPerHost:   8,
+				IdleConnTimeout:       90 * time.Second,
+				ResponseHeaderTimeout: 5 * time.Minute,
+			},
+		}
+		clients[accountID] = c
+		return c
+	}
+
+	forward := func(ctx context.Context, seat scheduler.Seat, origReq *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+		client := getClient(seat.AccountID)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker"+origReq.URL.Path, bytes.NewReader(body))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "api_error", "forward_build_error", err.Error())
+			return http.StatusInternalServerError, false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if reqID := strings.TrimSpace(origReq.Header.Get("X-Request-Id")); reqID != "" {
+			req.Header.Set("X-Request-Id", reqID)
+		}
+		// Only propagate server-verified internal session ID, never untrusted client headers!
+		if sid := getInternalSessionID(ctx); sid != "" {
+			req.Header.Set("X-Apiary-Session-Id", sid)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			// If caller disconnected (499), never failover to another account.
+			if ctx.Err() != nil {
+				return 499, false
+			}
+			// Only retry on another Hive Pod if the Unix socket dial itself failed (request never accepted by worker).
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return http.StatusServiceUnavailable, true
+			}
+			writeErr(w, http.StatusGatewayTimeout, "api_error", "upstream_timeout",
+				"Hive worker timed out or closed connection before response headers.")
+			return http.StatusGatewayTimeout, false
+		}
+		defer resp.Body.Close()
+
+		// 429 / 529 / 503 are retryable on another Hive Pod; 400 safety policy is NEVER retried.
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529 {
+			return resp.StatusCode, true
+		}
+
+		onParked := getParkedCallback(ctx)
+		onUsage := getUsageCallback(ctx)
+		if onParked != nil {
+			respSid := strings.TrimSpace(resp.Header.Get("X-Apiary-Session-Id"))
+			if rawIDs := strings.TrimSpace(resp.Header.Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
+				for _, cid := range strings.Split(rawIDs, ",") {
+					if cid = strings.TrimSpace(cid); cid != "" {
+						onParked(cid, respSid)
+					}
+				}
+			}
+		}
+		if onUsage != nil {
+			if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
+				inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
+				onUsage(inTok, outTok, ccTok, crTok)
+			}
+		}
+
+		for k, vals := range resp.Header {
+			// Strip all internal X-Apiary-* metadata headers before writing to external callers.
+			if strings.HasPrefix(strings.ToLower(k), "x-apiary-") {
+				continue
+			}
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+			streamWithKeepalive(ctx, w, resp.Body, onParked, onUsage)
+			return resp.StatusCode, false
+		}
+		_, _ = io.Copy(w, resp.Body)
+		return resp.StatusCode, false
+	}
+	return forward, purgeClient
+}
+
+func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.ReadCloser, onParked ParkedCallback, onUsage UsageCallback) {
+	flusher, _ := w.(http.Flusher)
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = src.Close()
+	})
+	defer stopClose()
+
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan chunk, 16)
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 16<<10)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case ch <- chunk{data: cp}:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case ch <- chunk{err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	var sseCarry string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case c, ok := <-ch:
+			if !ok {
+				if sseCarry != "" {
+					_, _ = w.Write([]byte(sseCarry))
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+			if len(c.data) > 0 {
+				var forwardStr string
+				sseCarry, forwardStr = filterAndInspectSSE(sseCarry+string(c.data), onParked, onUsage)
+				if forwardStr != "" {
+					_, _ = w.Write([]byte(forwardStr))
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+			}
+			if c.err != nil {
+				if sseCarry != "" {
+					_, _ = w.Write([]byte(sseCarry))
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+		}
+	}
+}
+
+func parseUsageFields(raw, sep string) (inTok, outTok, ccTok, crTok int64) {
+	var parts []string
+	if sep == "" {
+		parts = strings.Fields(raw)
+	} else {
+		parts = strings.Split(raw, sep)
+	}
+	for _, p := range parts {
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if !ok {
+			continue
+		}
+		n, _ := strconv.ParseInt(v, 10, 64)
+		switch k {
+		case "in":
+			inTok = n
+		case "out":
+			outTok = n
+		case "cc":
+			ccTok = n
+		case "cr":
+			crTok = n
+		}
+	}
+	return
+}
+
+// filterAndInspectSSE extracts `: apiary-parked` and `: apiary-usage` metadata lines and strips them
+// from the external client stream while forwarding all standard SSE events untouched.
+func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallback) (carry string, out string) {
+	var clean strings.Builder
+	for {
+		idx := strings.IndexByte(buf, '\n')
+		if idx < 0 {
+			if len(buf) > 4096 {
+				clean.WriteString(buf[:len(buf)-1024])
+				return buf[len(buf)-1024:], clean.String()
+			}
+			return buf, clean.String()
+		}
+		rawLine := buf[:idx+1]
+		trimmed := strings.TrimSpace(buf[:idx])
+		buf = buf[idx+1:]
+
+		if after, ok := strings.CutPrefix(trimmed, ": apiary-parked "); ok {
+			if onParked != nil {
+				var cid, sid string
+				for _, part := range strings.Fields(after) {
+					if v, ok := strings.CutPrefix(part, "call_id="); ok {
+						cid = v
+					} else if v, ok := strings.CutPrefix(part, "session_id="); ok {
+						sid = v
+					}
+				}
+				if cid != "" {
+					for _, single := range strings.Split(cid, ",") {
+						if single = strings.TrimSpace(single); single != "" {
+							onParked(single, sid)
+						}
+					}
+				}
+			}
+			// Swallow optional trailing blank line belonging to the internal comment block.
+			if strings.HasPrefix(buf, "\n") {
+				buf = buf[1:]
+			} else if strings.HasPrefix(buf, "\r\n") {
+				buf = buf[2:]
+			}
+			continue
+		}
+		if after, ok := strings.CutPrefix(trimmed, ": apiary-usage "); ok {
+			if onUsage != nil {
+				inTok, outTok, ccTok, crTok := parseUsageFields(after, "")
+				onUsage(inTok, outTok, ccTok, crTok)
+			}
+			if strings.HasPrefix(buf, "\n") {
+				buf = buf[1:]
+			} else if strings.HasPrefix(buf, "\r\n") {
+				buf = buf[2:]
+			}
+			continue
+		}
+		clean.WriteString(rawLine)
+	}
+}
+
+func inspectSSEMetadataComments(buf string, onParked ParkedCallback, onUsage UsageCallback) string {
+	carry, _ := filterAndInspectSSE(buf, onParked, onUsage)
+	return carry
+}

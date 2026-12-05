@@ -1,0 +1,161 @@
+package scheduler
+
+import (
+	"testing"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+func TestSmartPrioritizesExpiringSoonQuota(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seats := []Seat{
+		{
+			AccountID:      "fresh-week",
+			Provider:       provider.ProviderClaudeCode,
+			Status:         hive.StatusReady,
+			MaxActive:      3,
+			Quota7dUsedPct: 10,
+			Reset7dAt:      now.Add(6 * 24 * time.Hour),
+		},
+		{
+			AccountID:      "expiring-today",
+			Provider:       provider.ProviderClaudeCode,
+			Status:         hive.StatusReady,
+			MaxActive:      3,
+			Quota7dUsedPct: 85,
+			Reset7dAt:      now.Add(4 * time.Hour),
+		},
+	}
+
+	picked := Pick(seats, RequestContext{
+		Provider: provider.ProviderClaudeCode,
+		Model:    "claude-sonnet-4-5",
+		Now:      now,
+	}, StrategySmart)
+
+	if len(picked) != 2 || picked[0].AccountID != "expiring-today" {
+		t.Fatalf("expected expiring-today first, got %+v", picked)
+	}
+}
+
+func TestModelFamilyCooldownDoesNotBlockOtherFamilies(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seat := Seat{
+		AccountID:       "acc-1",
+		Provider:        provider.ProviderClaudeCode,
+		Status:          hive.StatusReady,
+		MaxActive:       3,
+		FamilyCooldowns: map[string]time.Time{"opus": now.Add(2 * time.Hour)},
+	}
+
+	if got := Pick([]Seat{seat}, RequestContext{Provider: provider.ProviderClaudeCode, Model: "claude-opus-4-5", Now: now}, StrategySmart); len(got) != 0 {
+		t.Fatalf("expected opus to be cooled down, got %+v", got)
+	}
+	if got := Pick([]Seat{seat}, RequestContext{Provider: provider.ProviderClaudeCode, Model: "claude-sonnet-4-5", Now: now}, StrategySmart); len(got) != 1 {
+		t.Fatalf("expected sonnet to remain eligible, got %+v", got)
+	}
+}
+
+func TestToolWakeupPinsDrainingPod(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seats := []Seat{
+		{AccountID: "pod-a", Provider: provider.ProviderClaudeCode, Status: hive.StatusDraining, MaxActive: 3},
+		{AccountID: "pod-b", Provider: provider.ProviderClaudeCode, Status: hive.StatusReady, MaxActive: 3},
+	}
+
+	picked := Pick(seats, RequestContext{
+		Provider:     provider.ProviderClaudeCode,
+		Model:        "claude-sonnet-4-5",
+		StickyPodID:  "pod-a",
+		IsToolWakeup: true,
+		Now:          now,
+	}, StrategySmart)
+
+	if len(picked) == 0 || picked[0].AccountID != "pod-a" {
+		t.Fatalf("expected tool wakeup to stay pinned to draining pod-a, got %+v", picked)
+	}
+}
+
+func TestAllowedModelsRoutesOpusToMaxAccountOnly(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	seats := []Seat{
+		{
+			AccountID:     "pro-sonnet-only",
+			Provider:      provider.ProviderClaudeCode,
+			Status:        hive.StatusReady,
+			MaxActive:     2,
+			AllowedModels: []string{"claude-sonnet-5-5", "claude-haiku-5-5"},
+		},
+		{
+			AccountID: "max-all-models",
+			Provider:  provider.ProviderClaudeCode,
+			Status:    hive.StatusReady,
+			MaxActive: 2,
+		},
+	}
+
+	opusPicked := Pick(seats, RequestContext{
+		Provider: provider.ProviderClaudeCode,
+		Model:    "claude-opus-5-5",
+		Now:      now,
+	}, StrategySmart)
+	if len(opusPicked) != 1 || opusPicked[0].AccountID != "max-all-models" {
+		t.Fatalf("expected opus to route exclusively to max-all-models, got %+v", opusPicked)
+	}
+
+	sonnetPicked := Pick(seats, RequestContext{
+		Provider: provider.ProviderClaudeCode,
+		Model:    "claude-sonnet-5-5",
+		Now:      now,
+	}, StrategySmart)
+	if len(sonnetPicked) != 2 {
+		t.Fatalf("expected both accounts to serve sonnet, got %+v", sonnetPicked)
+	}
+}
+
+func TestQuotaExhaustionBlocksOnlyUntilReset(t *testing.T) {
+	now := time.Now()
+	base := Seat{AccountID: "a", Provider: provider.ProviderClaudeCode, Status: hive.StatusReady, MaxActive: 1}
+	req := RequestContext{Provider: provider.ProviderClaudeCode, Model: "claude-sonnet-4-5", Now: now}
+
+	cases := []struct {
+		name  string
+		mut   func(*Seat)
+		allow bool
+	}{
+		{"5h full, unknown reset", func(s *Seat) { s.Quota5hUsedPct = 100 }, false},
+		{"5h full, reset future", func(s *Seat) { s.Quota5hUsedPct = 100; s.Reset5hAt = now.Add(time.Hour) }, false},
+		{"5h full, reset passed", func(s *Seat) { s.Quota5hUsedPct = 100; s.Reset5hAt = now.Add(-time.Minute) }, true},
+		{"7d full, reset future", func(s *Seat) { s.Quota7dUsedPct = 100; s.Reset7dAt = now.Add(time.Hour) }, false},
+		{"7d full, reset passed", func(s *Seat) { s.Quota7dUsedPct = 101; s.Reset7dAt = now.Add(-time.Second) }, true},
+		{"extra usage overrides", func(s *Seat) { s.Quota7dUsedPct = 100; s.ExtraUsageEnabled = true }, true},
+	}
+	for _, c := range cases {
+		s := base
+		c.mut(&s)
+		if got := s.Eligible(req); got != c.allow {
+			t.Errorf("%s: Eligible=%v want %v", c.name, got, c.allow)
+		}
+	}
+}
+
+func TestGroupIsolationIsStrictForUnboundKeys(t *testing.T) {
+	now := time.Now()
+	shared := Seat{AccountID: "s", Provider: provider.ProviderClaudeCode, GroupID: "shared:1", Status: hive.StatusReady, MaxActive: 1}
+	plain := Seat{AccountID: "p", Provider: provider.ProviderClaudeCode, Status: hive.StatusReady, MaxActive: 1}
+	unbound := RequestContext{Provider: provider.ProviderClaudeCode, Model: "claude-sonnet-4-5", Now: now}
+	bound := unbound
+	bound.RequiredGroupID = "shared:1"
+
+	if shared.Eligible(unbound) {
+		t.Fatal("unbound key must not use a grouped hive")
+	}
+	if !plain.Eligible(unbound) {
+		t.Fatal("unbound key must use ungrouped hive")
+	}
+	if !shared.Eligible(bound) || plain.Eligible(bound) {
+		t.Fatal("bound key must use only its own group's hives")
+	}
+}

@@ -1,0 +1,33 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.out
+/apiary-server
+/apiary-netd
+/apiary-worker
+/apiary-mcp-helper
+/apiary-init
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Runtime data & SQLite
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/

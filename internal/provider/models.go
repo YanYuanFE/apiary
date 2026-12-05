@@ -1,0 +1,581 @@
+package provider
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ModelOption describes one selectable / routable model for a subscription provider.
+type ModelOption struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Family string `json:"family,omitempty"`
+	Gated  bool   `json:"gated,omitempty"` // true when discovered from an account's .claude.json / catalog rather than universal builtin
+}
+
+// ClaudeVolumeModels captures the account identity and model entitlements passively written by
+// official Claude Code into <CLAUDE_CONFIG_DIR>/.claude.json and cache/model-catalog/*-cc.json
+// (modeled after Magpie's claude_code_models.go & claude_code_catalog.go: Apiary never queries
+// Anthropic's model API directly in Claude Code's name).
+type ClaudeVolumeModels struct {
+	Email        string
+	ExtraModels  []ModelOption
+	DeniedModels []string // canonical model IDs where modelAccessCache explicitly reported entitled=false
+}
+
+var claudeBuiltinCatalog = []ModelOption{
+	{ID: "claude-fable-5-2", Name: "Claude Fable 5.2", Family: "fable"},
+	{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", Family: "opus"},
+	{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", Family: "sonnet"},
+	{ID: "claude-haiku-5-5", Name: "Claude Haiku 5.5", Family: "haiku"},
+	{ID: "claude-fable-5-1", Name: "Claude Fable 5.1", Family: "fable"},
+	{ID: "claude-opus-5", Name: "Claude Opus 5", Family: "opus"},
+	{ID: "claude-sonnet-5", Name: "Claude Sonnet 5", Family: "sonnet"},
+	{ID: "claude-fable-5", Name: "Claude Fable 5", Family: "fable"},
+	{ID: "claude-opus-4-8", Name: "Claude Opus 4.8", Family: "opus"},
+	{ID: "claude-opus-4-7", Name: "Claude Opus 4.7", Family: "opus"},
+	{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Family: "opus"},
+	{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Family: "sonnet"},
+	{ID: "claude-opus-4-5", Name: "Claude Opus 4.5", Family: "opus"},
+	{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5", Family: "sonnet"},
+	{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Family: "haiku"},
+}
+
+var codexBuiltinCatalog = []ModelOption{
+	{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex"},
+	{ID: "gpt-5.2-codex", Name: "GPT-5.2 Codex"},
+	{ID: "gpt-5.4", Name: "GPT-5.4"},
+	{ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini"},
+}
+
+var geminiBuiltinCatalog = []ModelOption{
+	{ID: "gemini-3.1-pro-preview", Name: "Gemini 3.1 Pro Preview"},
+	{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash"},
+	{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro"},
+	{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash"},
+}
+
+// BuiltinModels returns a copy of the built-in model catalog for prov.
+func BuiltinModels(prov ProviderName) []ModelOption {
+	switch prov {
+	case ProviderCodex:
+		return slices.Clone(codexBuiltinCatalog)
+	case ProviderGemini:
+		return slices.Clone(geminiBuiltinCatalog)
+	default:
+		return slices.Clone(claudeBuiltinCatalog)
+	}
+}
+
+// IsBuiltinClaudeModel reports whether model matches one of the universal built-in Anthropic Claude models.
+func IsBuiltinClaudeModel(model string) bool {
+	for _, b := range claudeBuiltinCatalog {
+		if MatchModelRule(b.ID, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeModelID trims vendor prefixes ("anthropic/"), colon mode tags (":thinking"),
+// and bracket window tags ("[1m]" even before suffixes like "claude-opus-5-5[1m]-thinking"),
+// returning a lowercase model identifier suitable for canonical comparison and storage.
+func NormalizeModelID(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	for _, prefix := range []string{"anthropic/", "openai/", "google/"} {
+		if after, ok := strings.CutPrefix(v, prefix); ok {
+			v = strings.TrimSpace(after)
+			break
+		}
+	}
+	// Strip any [...] window tag (e.g. "claude-mythos-5-1[1m]" or "claude-opus-5-5[1m]-thinking").
+	for {
+		openIdx := strings.IndexByte(v, '[')
+		if openIdx <= 0 {
+			break
+		}
+		closeRel := strings.IndexByte(v[openIdx:], ']')
+		if closeRel <= 0 {
+			break
+		}
+		v = strings.TrimSpace(v[:openIdx] + v[openIdx+closeRel+1:])
+	}
+	// Strip colon effort/reasoning suffix such as ":thinking" or ":high".
+	if colonIdx := strings.IndexByte(v, ':'); colonIdx > 0 {
+		v = strings.TrimSpace(v[:colonIdx])
+	}
+	return v
+}
+
+// CanonicalClaudeAPIID validates and normalizes a Claude model ID read from .claude.json or model-catalog.
+func CanonicalClaudeAPIID(raw string) string {
+	v := NormalizeModelID(raw)
+	if !strings.HasPrefix(v, "claude-") || strings.ContainsAny(v, " /\t\r\n,*\"'\\") {
+		return ""
+	}
+	return v
+}
+
+// IsFamilyShorthand reports whether id is a bare family rule ("opus", "sonnet", "haiku", "fable", "mythos").
+func IsFamilyShorthand(id string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "opus", "sonnet", "haiku", "fable", "mythos":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLiteralModelID reports whether id is a concrete model ID suitable for listing in /v1/models
+// (as opposed to a family shorthand like "sonnet" or a prefix glob like "claude-sonnet-*").
+func IsLiteralModelID(id string) bool {
+	clean := NormalizeModelID(id)
+	if clean == "" || IsFamilyShorthand(clean) || strings.Contains(clean, "*") {
+		return false
+	}
+	return true
+}
+
+// NormalizeModelList validates, deduplicates, and canonicalizes an account's allowed_models list.
+// An empty slice means "all models supported by the account's subscription" (same as Magpie's AccountModels).
+func NormalizeModelList(models []string) ([]string, error) {
+	if len(models) == 0 {
+		return []string{}, nil
+	}
+	if len(models) > 64 {
+		return nil, errors.New("单个账号最多配置 64 个指定模型")
+	}
+	seen := make(map[string]bool, len(models))
+	out := make([]string, 0, len(models))
+	for _, raw := range models {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "*" {
+			return nil, errors.New("若需接入全部模型，请选择「全部可用模型」（传空数组），不要填写通配符 *")
+		}
+		id := NormalizeModelID(raw)
+		if id == "" {
+			return nil, fmt.Errorf("模型标识不能为空: %q", raw)
+		}
+		if len(id) > 96 || strings.ContainsAny(id, " /\t\r\n,\"'\\") {
+			return nil, fmt.Errorf("无效的模型标识: %q", raw)
+		}
+		if strings.Contains(id, "*") {
+			prefix, ok := strings.CutSuffix(id, "*")
+			if !ok || len(prefix) < 3 || strings.Contains(prefix, "*") {
+				return nil, fmt.Errorf("通配规则仅支持前缀匹配（如 claude-sonnet-*）: %q", raw)
+			}
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func isSnapshotOrVariantSuffix(s string) bool {
+	switch s {
+	case "latest", "thinking", "fast", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	// 8-digit release snapshot suffix such as 20250929 or 20251101.
+	// Never treat single version digits like "-5" (in claude-opus-5-5 vs claude-opus-5) as a snapshot!
+	if len(s) == 8 {
+		for i := 0; i < 8; i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// BaseModelID strips snapshot dates and effort/speed variant tags (e.g. "-20250929", "-thinking", "-high", "-fast")
+// while keeping distinct model versions like "claude-opus-5-5" separate from "claude-opus-5".
+func BaseModelID(raw string) string {
+	id := strings.ReplaceAll(NormalizeModelID(raw), ".", "-")
+	for {
+		idx := strings.LastIndexByte(id, '-')
+		if idx <= 0 {
+			return id
+		}
+		if isSnapshotOrVariantSuffix(id[idx+1:]) {
+			id = id[:idx]
+			continue
+		}
+		return id
+	}
+}
+
+// MatchModelRule reports whether a configured model rule matches requestedModel.
+// Supports exact match, dot-vs-dash spelling ("claude-sonnet-4.6" <-> "claude-sonnet-4-6"),
+// date/latest/thinking/effort/fast suffixes, prefix glob ("claude-sonnet-*"), or family shorthand ("sonnet").
+func MatchModelRule(rule, requestedModel string) bool {
+	r := NormalizeModelID(rule)
+	req := NormalizeModelID(requestedModel)
+	if r == "" || req == "" {
+		return false
+	}
+	if r == req {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(r, "*"); ok && prefix != "" {
+		return strings.HasPrefix(strings.ReplaceAll(req, ".", "-"), strings.ReplaceAll(prefix, ".", "-"))
+	}
+	if IsFamilyShorthand(r) {
+		return ModelFamily(req) == r
+	}
+	return BaseModelID(r) == BaseModelID(req)
+}
+
+// AccountServesModel is a convenience wrapper around AccountServesClaudeModel when no gated pool context is needed.
+func AccountServesModel(allowedModels, deniedModels []string, requestedModel string) bool {
+	return AccountServesClaudeModel(allowedModels, nil, deniedModels, nil, requestedModel)
+}
+
+// AccountServesClaudeModel reports whether a Claude Code account can serve requestedModel, modeled after Magpie's
+// AccountServes + claudeLists:
+//  1. Models explicitly marked entitled=false in .claude.json (deniedModels) are always rejected (including variants like -high/-fast).
+//  2. Non-"claude-" models are rejected unless explicitly listed in allowedModels.
+//  3. Gated non-builtin models discovered on at least one account in the pool (knownGatedModels, e.g. claude-mythos-5-1)
+//     are ONLY served by accounts whose own extraModels offer them (or whose allowedModels explicitly name that model ID).
+//  4. When allowedModels is non-empty, requestedModel must match at least one rule in allowedModels.
+func AccountServesClaudeModel(allowedModels, extraModels, deniedModels, knownGatedModels []string, requestedModel string) bool {
+	req := NormalizeModelID(requestedModel)
+	if req == "" {
+		req = "claude-sonnet-4-5"
+	}
+	for _, denied := range deniedModels {
+		if MatchModelRule(denied, req) {
+			return false
+		}
+	}
+
+	explicitLiteralAllow := false
+	matchedAllow := len(allowedModels) == 0
+	for _, allow := range allowedModels {
+		if MatchModelRule(allow, req) {
+			matchedAllow = true
+			if IsLiteralModelID(allow) {
+				explicitLiteralAllow = true
+			}
+		}
+	}
+	if !matchedAllow {
+		return false
+	}
+
+	if !strings.HasPrefix(req, "claude-") && !explicitLiteralAllow {
+		return false
+	}
+
+	// Check Magpie's gated-model entitlement rule: if req is NOT a universal builtin model AND at least one
+	// account's Claude Code reported req as an extra/gated model, require this account to offer it (or explicitly pin its literal ID).
+	if !IsBuiltinClaudeModel(req) && len(knownGatedModels) > 0 {
+		isKnownGated := false
+		for _, gm := range knownGatedModels {
+			if MatchModelRule(gm, req) {
+				isKnownGated = true
+				break
+			}
+		}
+		if isKnownGated && !explicitLiteralAllow {
+			hasExtra := false
+			for _, ex := range extraModels {
+				if MatchModelRule(ex, req) {
+					hasExtra = true
+					break
+				}
+			}
+			if !hasExtra {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type volumeMemoEntry struct {
+	gen         uint64
+	checkedAt   time.Time
+	modTimeNano int64
+	size        int64
+	catPath     string
+	catModNano  int64
+	catSize     int64
+	parsed      ClaudeVolumeModels
+}
+
+var (
+	volumeMemoMu sync.RWMutex
+	volumeMemo   = make(map[string]volumeMemoEntry)
+	volumeGen    = make(map[string]uint64)
+)
+
+const (
+	volumeStatTTL    = 5 * time.Second
+	maxClaudeStateMB = 32 << 20
+)
+
+func cloneVolumeModels(src ClaudeVolumeModels) ClaudeVolumeModels {
+	return ClaudeVolumeModels{
+		Email:        src.Email,
+		ExtraModels:  slices.Clone(src.ExtraModels),
+		DeniedModels: slices.Clone(src.DeniedModels),
+	}
+}
+
+// PurgeVolumeMemo drops cached discovery state for volumeDir and bumps its generation counter
+// so any concurrent in-flight disk reader cannot overwrite the invalidated cache with stale data.
+func PurgeVolumeMemo(volumeDir string) {
+	if strings.TrimSpace(volumeDir) == "" {
+		return
+	}
+	clean := filepath.Clean(volumeDir)
+	volumeMemoMu.Lock()
+	volumeGen[clean]++
+	delete(volumeMemo, clean)
+	volumeMemoMu.Unlock()
+}
+
+func statOptionalFile(path string) (modNano int64, size int64) {
+	if path == "" {
+		return 0, 0
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, 0
+	}
+	return st.ModTime().UnixNano(), st.Size()
+}
+
+// DiscoverClaudeVolume passively reads <volumeDir>/.claude.json (and any matching v2 model-catalog)
+// with a 5-second stat throttle and mtime+size memoization on BOTH .claude.json and *-cc.json.
+func DiscoverClaudeVolume(volumeDir string) ClaudeVolumeModels {
+	if strings.TrimSpace(volumeDir) == "" {
+		return ClaudeVolumeModels{}
+	}
+	cleanDir := filepath.Clean(volumeDir)
+	now := time.Now()
+
+	volumeMemoMu.RLock()
+	startGen := volumeGen[cleanDir]
+	cached, ok := volumeMemo[cleanDir]
+	volumeMemoMu.RUnlock()
+	if ok && now.Sub(cached.checkedAt) < volumeStatTTL {
+		return cloneVolumeModels(cached.parsed)
+	}
+
+	commitMemo := func(entry volumeMemoEntry) ClaudeVolumeModels {
+		volumeMemoMu.Lock()
+		if volumeGen[cleanDir] == startGen {
+			entry.gen = startGen
+			volumeMemo[cleanDir] = entry
+		} else if newer, exists := volumeMemo[cleanDir]; exists {
+			volumeMemoMu.Unlock()
+			return cloneVolumeModels(newer.parsed)
+		}
+		volumeMemoMu.Unlock()
+		return cloneVolumeModels(entry.parsed)
+	}
+
+	statePath := filepath.Join(cleanDir, ".claude.json")
+	st, err := os.Stat(statePath)
+	if err != nil {
+		entry := volumeMemoEntry{checkedAt: now}
+		if ok && !os.IsNotExist(err) {
+			entry = cached
+			entry.checkedAt = now
+		}
+		return commitMemo(entry)
+	}
+
+	modNano := st.ModTime().UnixNano()
+	sz := st.Size()
+
+	// Fast path: neither .claude.json nor its resolved model-catalog file (if any) changed in mtime or size!
+	if ok && cached.modTimeNano == modNano && cached.size == sz {
+		curCatMod, curCatSz := statOptionalFile(cached.catPath)
+		if curCatMod == cached.catModNano && curCatSz == cached.catSize {
+			cached.checkedAt = now
+			return commitMemo(cached)
+		}
+	}
+
+	parsed, catPath, catMod, catSz, perr := parseClaudeVolumeFiles(cleanDir, statePath)
+	if perr != nil && ok {
+		cached.checkedAt = now
+		return commitMemo(cached)
+	}
+
+	return commitMemo(volumeMemoEntry{
+		checkedAt:   now,
+		modTimeNano: modNano,
+		size:        sz,
+		catPath:     catPath,
+		catModNano:  catMod,
+		catSize:     catSz,
+		parsed:      parsed,
+	})
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if st.Size() > maxBytes {
+		return nil, st, fmt.Errorf("file %s exceeds %d bytes", filepath.Base(path), maxBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, st, fmt.Errorf("file %s exceeds %d bytes", filepath.Base(path), maxBytes)
+	}
+	return b, st, nil
+}
+
+func parseClaudeVolumeFiles(volumeDir, statePath string) (ClaudeVolumeModels, string, int64, int64, error) {
+	b, _, err := readBoundedFile(statePath, maxClaudeStateMB)
+	if err != nil {
+		return ClaudeVolumeModels{}, "", 0, 0, err
+	}
+	var raw struct {
+		Options []struct {
+			Value    *string `json:"value"`
+			Label    string  `json:"label"`
+			Disabled bool    `json:"disabled"`
+		} `json:"additionalModelOptionsCache"`
+		Access []struct {
+			APIName  string `json:"apiName"`
+			Entitled *bool  `json:"entitled"`
+		} `json:"modelAccessCache"`
+		Account struct {
+			Email   string `json:"emailAddress"`
+			Org     string `json:"organizationUuid"`
+			Account string `json:"accountUuid"`
+		} `json:"oauthAccount"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return ClaudeVolumeModels{}, "", 0, 0, err
+	}
+
+	out := ClaudeVolumeModels{
+		Email: strings.TrimSpace(raw.Account.Email),
+	}
+	seenExtra := make(map[string]int)
+	deniedSet := make(map[string]bool)
+
+	addExtra := func(id, name string) {
+		if id == "" || IsBuiltinClaudeModel(id) {
+			return
+		}
+		if idx, exists := seenExtra[id]; exists {
+			if out.ExtraModels[idx].Name == out.ExtraModels[idx].ID && name != "" {
+				out.ExtraModels[idx].Name = strings.TrimSpace(name)
+			}
+			return
+		}
+		label := strings.TrimSpace(name)
+		if label == "" {
+			label = id
+		}
+		seenExtra[id] = len(out.ExtraModels)
+		out.ExtraModels = append(out.ExtraModels, ModelOption{
+			ID:     id,
+			Name:   label,
+			Family: ModelFamily(id),
+			Gated:  true,
+		})
+	}
+
+	for _, o := range raw.Options {
+		if o.Value == nil || o.Disabled {
+			continue
+		}
+		addExtra(CanonicalClaudeAPIID(*o.Value), o.Label)
+	}
+	for _, a := range raw.Access {
+		id := CanonicalClaudeAPIID(a.APIName)
+		if id == "" || a.Entitled == nil {
+			continue
+		}
+		if *a.Entitled {
+			delete(deniedSet, id)
+			addExtra(id, "")
+		} else {
+			deniedSet[id] = true
+		}
+	}
+
+	var catPath string
+	var catMod, catSz int64
+	org := strings.TrimSpace(raw.Account.Org)
+	acct := strings.TrimSpace(raw.Account.Account)
+	if org != "" && acct != "" && filepath.Base(org) == org && org != "." && org != ".." && !strings.ContainsAny(org, `/\`) {
+		sum := sha256.Sum256([]byte(acct))
+		catName := org + "-" + hex.EncodeToString(sum[:])[:12] + "-cc.json"
+		catPath = filepath.Join(volumeDir, "cache", "model-catalog", catName)
+		if cb, cst, cerr := readBoundedFile(catPath, maxClaudeStateMB); cerr == nil {
+			catMod = cst.ModTime().UnixNano()
+			catSz = cst.Size()
+			var catRaw struct {
+				Version int `json:"version"`
+				Catalog *struct {
+					Surface string `json:"surface"`
+					Config  *struct {
+						Models []struct {
+							ID   string `json:"id"`
+							Name string `json:"name"`
+						} `json:"models"`
+					} `json:"config"`
+				} `json:"catalog"`
+			}
+			if json.Unmarshal(cb, &catRaw) == nil &&
+				catRaw.Version == 2 &&
+				catRaw.Catalog != nil &&
+				catRaw.Catalog.Surface == "cc" &&
+				catRaw.Catalog.Config != nil {
+				for _, m := range catRaw.Catalog.Config.Models {
+					id := CanonicalClaudeAPIID(m.ID)
+					if id != "" && !deniedSet[id] {
+						addExtra(id, m.Name)
+					}
+				}
+			}
+		}
+	}
+
+	if len(deniedSet) > 0 {
+		out.DeniedModels = make([]string, 0, len(deniedSet))
+		for id := range deniedSet {
+			out.DeniedModels = append(out.DeniedModels, id)
+		}
+		slices.Sort(out.DeniedModels)
+		out.ExtraModels = slices.DeleteFunc(out.ExtraModels, func(m ModelOption) bool {
+			return slices.ContainsFunc(out.DeniedModels, func(d string) bool {
+				return MatchModelRule(d, m.ID)
+			})
+		})
+	}
+	return out, catPath, catMod, catSz, nil
+}

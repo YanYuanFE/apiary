@@ -1,0 +1,14 @@
+[Unit]
+Description=Apiary Control Plane Server
+After=apiary-netd.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/apiary/.env
+ExecStart=%h/.local/bin/apiary-server
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

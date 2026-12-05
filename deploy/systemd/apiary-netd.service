@@ -1,0 +1,14 @@
+[Unit]
+Description=Apiary Standalone Host Network Isolation Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/apiary/.env
+ExecStart=%h/.local/bin/apiary-netd
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

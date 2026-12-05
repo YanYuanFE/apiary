@@ -1,0 +1,1310 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/guard"
+	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/scheduler"
+	"github.com/apiary-dev/apiary/internal/store"
+)
+
+// Forwarder dispatches an authorized, guard-checked turn to the selected Hive Pod.
+type Forwarder func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (statusCode int, retryable bool)
+
+type parkedCallRoute struct {
+	gatewayKeyID string
+	accountID    string
+	sessionID    string
+	model        string
+	expiresAt    time.Time
+}
+
+type parkedTrackerEntry struct {
+	accountID string
+	gen       uint64
+	expiresAt time.Time
+}
+
+type podCounter struct {
+	gen    uint64
+	active int
+	fenced bool
+}
+
+type keyRateState struct {
+	inFlight    int
+	windowStart time.Time
+	windowCount int
+}
+
+const (
+	DefaultQueueLimit = 64
+	DefaultQueueWait  = 30 * time.Second
+	maxParkedRoutes   = 4096
+	maxAffinityRoutes = 16384
+)
+
+// PodLoadTracker atomically enforces per-account MaxActive concurrency, tracks queued waiters
+// and time-bounded parked tool calls, and broadcasts immediately on Freed() when a slot opens.
+type PodLoadTracker struct {
+	mu       sync.Mutex
+	counters map[string]*podCounter
+	parked   map[string]parkedTrackerEntry // callID -> (accountID, gen, expiresAt)
+	// queued counts waiters per queue group (gateway key BoundGroupID, "" = unbound) so one group's
+	// backlog never blocks or 429s another group whose hives are idle.
+	queued map[string]int
+	freed    chan struct{}
+}
+
+func NewPodLoadTracker() *PodLoadTracker {
+	return &PodLoadTracker{
+		counters: make(map[string]*podCounter),
+		parked:   make(map[string]parkedTrackerEntry),
+		queued:   make(map[string]int),
+		freed:    make(chan struct{}),
+	}
+}
+
+func (t *PodLoadTracker) ensureCounterLocked(accountID string) *podCounter {
+	if t.counters == nil {
+		t.counters = make(map[string]*podCounter)
+	}
+	c := t.counters[accountID]
+	if c == nil {
+		c = &podCounter{}
+		t.counters[accountID] = c
+	}
+	return c
+}
+
+// TryAcquire is TryAcquireInGroup for the unbound ("") queue group.
+func (t *PodLoadTracker) TryAcquire(accountID string, maxActive int, fromQueue bool) (func(), bool) {
+	return t.TryAcquireInGroup("", accountID, maxActive, fromQueue)
+}
+
+// TryAcquireInGroup atomically checks fence state and MaxActive (and yields to queued waiters of the same
+// queue group when !fromQueue), increments active concurrency under the account's current generation,
+// and returns an idempotent release closure.
+func (t *PodLoadTracker) TryAcquireInGroup(group, accountID string, maxActive int, fromQueue bool) (func(), bool) {
+	if t == nil || accountID == "" {
+		return func() {}, true
+	}
+	t.mu.Lock()
+	if !fromQueue && t.queued[group] > 0 {
+		t.mu.Unlock()
+		return nil, false
+	}
+	c := t.ensureCounterLocked(accountID)
+	if c.fenced {
+		t.mu.Unlock()
+		return nil, false
+	}
+	if maxActive > 0 && c.active >= maxActive {
+		t.mu.Unlock()
+		return nil, false
+	}
+	c.active++
+	claimedGen := c.gen
+	t.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.decActiveGen(accountID, claimedGen)
+		})
+	}, true
+}
+
+func (t *PodLoadTracker) IncActive(accountID string) {
+	if t == nil || accountID == "" {
+		return
+	}
+	t.mu.Lock()
+	c := t.ensureCounterLocked(accountID)
+	c.active++
+	t.mu.Unlock()
+}
+
+func (t *PodLoadTracker) DecActive(accountID string) {
+	if t == nil || accountID == "" {
+		return
+	}
+	t.mu.Lock()
+	if c := t.counters[accountID]; c != nil && c.active > 0 {
+		c.active--
+	}
+	if t.freed != nil {
+		close(t.freed)
+		t.freed = make(chan struct{})
+	}
+	t.mu.Unlock()
+}
+
+func (t *PodLoadTracker) decActiveGen(accountID string, gen uint64) {
+	if t == nil || accountID == "" {
+		return
+	}
+	t.mu.Lock()
+	if c := t.counters[accountID]; c != nil && c.gen == gen && c.active > 0 {
+		c.active--
+	}
+	if t.freed != nil {
+		close(t.freed)
+		t.freed = make(chan struct{})
+	}
+	t.mu.Unlock()
+}
+
+// TryFenceAccount atomically checks (active, parked) counts and blocks new TryAcquire / putParked calls
+// on accountID so DELETE / reset-identity cannot race with Gateway.handleTurn.
+func (t *PodLoadTracker) TryFenceAccount(accountID string, force bool) (unfence func(), active, parked int, ok bool) {
+	if t == nil || accountID == "" {
+		return func() {}, 0, 0, true
+	}
+	now := time.Now()
+	t.mu.Lock()
+	t.pruneParkedLocked(now)
+	c := t.ensureCounterLocked(accountID)
+	for _, e := range t.parked {
+		if e.accountID == accountID && e.gen == c.gen {
+			parked++
+		}
+	}
+	active = c.active
+	if (active > 0 || parked > 0) && !force {
+		t.mu.Unlock()
+		return nil, active, parked, false
+	}
+	c.fenced = true
+	fencedGen := c.gen
+	t.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if cur := t.counters[accountID]; cur != nil && cur.gen == fencedGen && cur.fenced {
+				cur.fenced = false
+				if t.freed != nil {
+					close(t.freed)
+					t.freed = make(chan struct{})
+				}
+			}
+			t.mu.Unlock()
+		})
+	}, active, parked, true
+}
+
+func (t *PodLoadTracker) IsFenced(accountID string) bool {
+	if t == nil || accountID == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c := t.counters[accountID]; c != nil {
+		return c.fenced
+	}
+	return false
+}
+
+// Signal wakes all queued requests waiting for an eligible seat (e.g. when cooldowns lift or concurrency increases).
+func (t *PodLoadTracker) Signal() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.freed != nil {
+		close(t.freed)
+		t.freed = make(chan struct{})
+	}
+	t.mu.Unlock()
+}
+
+// Freed returns a channel closed the next time any active slot is released or Signal() is called.
+func (t *PodLoadTracker) Freed() <-chan struct{} {
+	if t == nil {
+		return make(chan struct{})
+	}
+	t.mu.Lock()
+	if t.freed == nil {
+		t.freed = make(chan struct{})
+	}
+	ch := t.freed
+	t.mu.Unlock()
+	return ch
+}
+
+// TryEnterQueue admits a waiter into the given queue group; limit applies per group.
+func (t *PodLoadTracker) TryEnterQueue(group string, limit int) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.queued == nil {
+		t.queued = make(map[string]int)
+	}
+	if limit > 0 && t.queued[group] >= limit {
+		return false
+	}
+	t.queued[group]++
+	return true
+}
+
+func (t *PodLoadTracker) LeaveQueue(group string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if n := t.queued[group]; n > 1 {
+		t.queued[group] = n - 1
+	} else {
+		delete(t.queued, group)
+	}
+	t.mu.Unlock()
+}
+
+// QueuedCount returns the total number of queued waiters across all groups.
+func (t *PodLoadTracker) QueuedCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	total := 0
+	for _, n := range t.queued {
+		total += n
+	}
+	return total
+}
+
+func (t *PodLoadTracker) putParked(callID, accountID string, expiresAt time.Time) {
+	if t == nil || callID == "" || accountID == "" {
+		return
+	}
+	t.mu.Lock()
+	c := t.ensureCounterLocked(accountID)
+	if c.fenced {
+		t.mu.Unlock()
+		return
+	}
+	if t.parked == nil {
+		t.parked = make(map[string]parkedTrackerEntry)
+	}
+	t.parked[callID] = parkedTrackerEntry{accountID: accountID, gen: c.gen, expiresAt: expiresAt}
+	t.mu.Unlock()
+}
+
+func (t *PodLoadTracker) deleteParked(callID string) {
+	if t == nil || callID == "" {
+		return
+	}
+	t.mu.Lock()
+	delete(t.parked, callID)
+	t.mu.Unlock()
+}
+
+func (t *PodLoadTracker) pruneParkedLocked(now time.Time) {
+	for id, e := range t.parked {
+		if now.After(e.expiresAt) {
+			delete(t.parked, id)
+		}
+	}
+}
+
+func (t *PodLoadTracker) Counts(accountID string) (active, parked int) {
+	if t == nil {
+		return 0, 0
+	}
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pruneParkedLocked(now)
+	c := t.counters[accountID]
+	if c == nil {
+		return 0, 0
+	}
+	for _, e := range t.parked {
+		if e.accountID == accountID && e.gen == c.gen {
+			parked++
+		}
+	}
+	return c.active, parked
+}
+
+func (t *PodLoadTracker) Totals() (totalActive, totalParked int) {
+	if t == nil {
+		return 0, 0
+	}
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pruneParkedLocked(now)
+	for _, c := range t.counters {
+		if c != nil && !c.fenced {
+			totalActive += c.active
+		}
+	}
+	for _, e := range t.parked {
+		if c := t.counters[e.accountID]; c == nil || (c.gen == e.gen && !c.fenced) {
+			totalParked++
+		}
+	}
+	return totalActive, totalParked
+}
+
+// PurgeAccount advances the account's generation counter, clears fenced/active/parked state for that
+// generation (so late unwinding turns cannot corrupt a recreated account with the same ID), and wakes waiters.
+func (t *PodLoadTracker) PurgeAccount(accountID string) {
+	if t == nil || accountID == "" {
+		return
+	}
+	t.mu.Lock()
+	c := t.ensureCounterLocked(accountID)
+	c.gen++
+	c.active = 0
+	c.fenced = false
+	for id, e := range t.parked {
+		if e.accountID == accountID {
+			delete(t.parked, id)
+		}
+	}
+	if t.freed != nil {
+		close(t.freed)
+		t.freed = make(chan struct{})
+	}
+	t.mu.Unlock()
+}
+
+// Gateway serves /v1/messages, /v1/chat/completions, /v1/responses, and /v1/models.
+type Gateway struct {
+	Store              *store.Store
+	Guard              *guard.Guard
+	Strategy           scheduler.Strategy
+	SeatsFunc          func(ctx context.Context) ([]scheduler.Seat, error)
+	ModelsFunc         func(ctx context.Context) ([]provider.ModelOption, error)
+	ModelsForGroupFunc func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
+	Forward            Forwarder
+	OnPurgeAccount     func(accountID string)
+	LoadTracker        *PodLoadTracker
+	Traffic            *TrafficMeter
+	QueueLimit         int           // default 64 (< 0 disables bounded wait queue)
+	QueueWait          time.Duration // default 30s
+	OnUpstreamStatus   func(ctx context.Context, accountID, model string, statusCode int)
+
+	trackerOnce    sync.Once
+	defaultTracker *PodLoadTracker
+
+	parkedMu        sync.Mutex
+	lastSweepAt     time.Time
+	parkedCalls     map[string]parkedCallRoute // tool_use_id -> active parked pod + session route (6m TTL)
+	callAffinity    map[string]parkedCallRoute // tool_use_id -> soft account affinity for expired/replayed turns (30m TTL)
+	sessionAffinity map[string]parkedCallRoute // sha256(keyID+hint) -> soft account affinity for prompt cache hits (30m TTL)
+
+	rateMu    sync.Mutex
+	keyLimits map[string]*keyRateState
+}
+
+func (gw *Gateway) tracker() *PodLoadTracker {
+	if gw.LoadTracker != nil {
+		return gw.LoadTracker
+	}
+	gw.trackerOnce.Do(func() {
+		gw.defaultTracker = NewPodLoadTracker()
+	})
+	return gw.defaultTracker
+}
+
+func evictOldestRoute(m map[string]parkedCallRoute) (evictedID string) {
+	var oldestID string
+	var oldestExp time.Time
+	for id, r := range m {
+		if oldestID == "" || r.expiresAt.Before(oldestExp) {
+			oldestID = id
+			oldestExp = r.expiresAt
+		}
+	}
+	if oldestID != "" {
+		delete(m, oldestID)
+	}
+	return oldestID
+}
+
+// RegisterParkedCall records server-owned (gatewayKeyID, accountID, sessionID) ownership for tool_result wakeups.
+func (gw *Gateway) RegisterParkedCall(gatewayKeyID, callID, accountID, sessionID string, ttl time.Duration) {
+	gw.RegisterParkedCallWithModel(gatewayKeyID, callID, accountID, sessionID, "", ttl)
+}
+
+// RegisterParkedCallWithModel records server-owned (gatewayKeyID, accountID, sessionID, model) ownership
+// for tool_result wakeups (matching Worker's 5m park TTL) plus bounded 30-minute soft account affinity.
+func (gw *Gateway) RegisterParkedCallWithModel(gatewayKeyID, callID, accountID, sessionID, model string, ttl time.Duration) {
+	if callID == "" || accountID == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	tr := gw.tracker()
+	if tr.IsFenced(accountID) {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(ttl)
+
+	gw.parkedMu.Lock()
+	if gw.parkedCalls == nil {
+		gw.parkedCalls = make(map[string]parkedCallRoute)
+	}
+	if gw.callAffinity == nil {
+		gw.callAffinity = make(map[string]parkedCallRoute)
+	}
+	if now.Sub(gw.lastSweepAt) >= 15*time.Second {
+		gw.lastSweepAt = now
+		for id, r := range gw.parkedCalls {
+			if now.After(r.expiresAt) {
+				delete(gw.parkedCalls, id)
+				tr.deleteParked(id)
+			}
+		}
+		for id, r := range gw.callAffinity {
+			if now.After(r.expiresAt) {
+				delete(gw.callAffinity, id)
+			}
+		}
+		for id, r := range gw.sessionAffinity {
+			if now.After(r.expiresAt) {
+				delete(gw.sessionAffinity, id)
+			}
+		}
+	}
+	if _, exists := gw.parkedCalls[callID]; !exists && len(gw.parkedCalls) >= maxParkedRoutes {
+		if oldID := evictOldestRoute(gw.parkedCalls); oldID != "" {
+			tr.deleteParked(oldID)
+		}
+	}
+	if _, exists := gw.callAffinity[callID]; !exists && len(gw.callAffinity) >= maxAffinityRoutes {
+		evictOldestRoute(gw.callAffinity)
+	}
+	gw.parkedCalls[callID] = parkedCallRoute{
+		gatewayKeyID: gatewayKeyID,
+		accountID:    accountID,
+		sessionID:    sessionID,
+		model:        model,
+		expiresAt:    exp,
+	}
+	gw.callAffinity[callID] = parkedCallRoute{
+		gatewayKeyID: gatewayKeyID,
+		accountID:    accountID,
+		sessionID:    sessionID,
+		model:        model,
+		expiresAt:    now.Add(30 * time.Minute),
+	}
+	gw.parkedMu.Unlock()
+
+	tr.putParked(callID, accountID, exp)
+}
+
+func (gw *Gateway) peekToolCallRoutes(gatewayKeyID, reqModel string, callIDs []string) (stickyPod, stickySession string, isLiveWakeup bool) {
+	if len(callIDs) == 0 {
+		return "", "", false
+	}
+	now := time.Now()
+	tr := gw.tracker()
+	reqBase := provider.BaseModelID(reqModel)
+
+	gw.parkedMu.Lock()
+	defer gw.parkedMu.Unlock()
+
+	for _, callID := range callIDs {
+		if callID == "" {
+			continue
+		}
+		if gw.parkedCalls != nil {
+			if r, exists := gw.parkedCalls[callID]; exists {
+				if now.After(r.expiresAt) {
+					delete(gw.parkedCalls, callID)
+					tr.deleteParked(callID)
+				} else if r.gatewayKeyID == "" || gatewayKeyID == "" || r.gatewayKeyID == gatewayKeyID {
+					// A live PTY cannot switch models mid-session: if caller switched model on tool_result,
+					// downgrade to cold replay so scheduler enforces the new model's account eligibility!
+					modelCompatible := r.model == "" || reqBase == "" || provider.BaseModelID(r.model) == reqBase
+					if modelCompatible && !isLiveWakeup {
+						stickyPod = r.accountID
+						stickySession = r.sessionID
+						isLiveWakeup = true
+					}
+					continue
+				} else {
+					continue
+				}
+			}
+		}
+		if !isLiveWakeup && stickyPod == "" && gw.callAffinity != nil {
+			if r, exists := gw.callAffinity[callID]; exists {
+				if now.After(r.expiresAt) {
+					delete(gw.callAffinity, callID)
+				} else if r.gatewayKeyID == "" || gatewayKeyID == "" || r.gatewayKeyID == gatewayKeyID {
+					stickyPod = r.accountID
+				}
+			}
+		}
+	}
+	return stickyPod, stickySession, isLiveWakeup
+}
+
+func (gw *Gateway) consumeToolCallRoutes(gatewayKeyID string, callIDs []string) {
+	if len(callIDs) == 0 {
+		return
+	}
+	tr := gw.tracker()
+	gw.parkedMu.Lock()
+	for _, callID := range callIDs {
+		if gw.parkedCalls == nil {
+			break
+		}
+		if r, exists := gw.parkedCalls[callID]; exists {
+			if r.gatewayKeyID == "" || gatewayKeyID == "" || r.gatewayKeyID == gatewayKeyID {
+				delete(gw.parkedCalls, callID)
+				tr.deleteParked(callID)
+			}
+		}
+	}
+	gw.parkedMu.Unlock()
+}
+
+// PurgeAccount clears parked tool routes, soft affinity, load tracker state, and pooled HTTP transports for a deleted/rotated account.
+func (gw *Gateway) PurgeAccount(accountID string) {
+	if gw == nil || accountID == "" {
+		return
+	}
+	gw.parkedMu.Lock()
+	for id, r := range gw.parkedCalls {
+		if r.accountID == accountID {
+			delete(gw.parkedCalls, id)
+		}
+	}
+	for id, r := range gw.callAffinity {
+		if r.accountID == accountID {
+			delete(gw.callAffinity, id)
+		}
+	}
+	for id, r := range gw.sessionAffinity {
+		if r.accountID == accountID {
+			delete(gw.sessionAffinity, id)
+		}
+	}
+	gw.parkedMu.Unlock()
+	gw.tracker().PurgeAccount(accountID)
+	if gw.OnPurgeAccount != nil {
+		gw.OnPurgeAccount(accountID)
+	}
+}
+
+func hashSessionAffinityKey(gatewayKeyID, hint string) string {
+	hint = strings.TrimSpace(hint)
+	if hint == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(gatewayKeyID + "\x00" + hint))
+	return hex.EncodeToString(sum[:])
+}
+
+func extractClientSessionHint(r *http.Request, body []byte) string {
+	for _, hdr := range []string{"Session-Id", "X-Session-Id", "Conversation-Id"} {
+		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" && len(v) <= 256 {
+			return v
+		}
+	}
+	var parsed struct {
+		Metadata struct {
+			UserID string `json:"user_id"`
+		} `json:"metadata"`
+		PromptCacheKey string `json:"prompt_cache_key"`
+		User           string `json:"user"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return ""
+	}
+	if rawUID := strings.TrimSpace(parsed.Metadata.UserID); rawUID != "" && len(rawUID) <= 1024 {
+		if strings.HasPrefix(rawUID, "{") {
+			var uidObj struct {
+				SessionID string `json:"session_id"`
+				DeviceID  string `json:"device_id"`
+			}
+			if json.Unmarshal([]byte(rawUID), &uidObj) == nil {
+				if s := strings.TrimSpace(uidObj.SessionID); s != "" {
+					return "cc_sess:" + s
+				}
+				if d := strings.TrimSpace(uidObj.DeviceID); d != "" {
+					return "cc_dev:" + d
+				}
+			}
+		}
+		if idx := strings.Index(rawUID, "_session_"); idx >= 0 {
+			if s := strings.TrimSpace(rawUID[idx+len("_session_"):]); s != "" {
+				return "cc_sess:" + s
+			}
+		}
+		return "meta_uid:" + rawUID
+	}
+	if pck := strings.TrimSpace(parsed.PromptCacheKey); pck != "" && len(pck) <= 256 {
+		return "pck:" + pck
+	}
+	if u := strings.TrimSpace(parsed.User); u != "" && len(u) <= 256 {
+		return "user:" + u
+	}
+	return ""
+}
+
+func (gw *Gateway) peekSessionAffinity(gatewayKeyID, affKey string) string {
+	if affKey == "" {
+		return ""
+	}
+	now := time.Now()
+	gw.parkedMu.Lock()
+	defer gw.parkedMu.Unlock()
+	if gw.sessionAffinity == nil {
+		return ""
+	}
+	r, exists := gw.sessionAffinity[affKey]
+	if !exists {
+		return ""
+	}
+	if now.After(r.expiresAt) {
+		delete(gw.sessionAffinity, affKey)
+		return ""
+	}
+	if r.gatewayKeyID != "" && gatewayKeyID != "" && r.gatewayKeyID != gatewayKeyID {
+		return ""
+	}
+	return r.accountID
+}
+
+func (gw *Gateway) recordSessionAffinity(gatewayKeyID, affKey, accountID, model string) {
+	if affKey == "" || accountID == "" {
+		return
+	}
+	if gw.tracker().IsFenced(accountID) {
+		return
+	}
+	now := time.Now()
+	gw.parkedMu.Lock()
+	if gw.sessionAffinity == nil {
+		gw.sessionAffinity = make(map[string]parkedCallRoute)
+	}
+	if _, exists := gw.sessionAffinity[affKey]; !exists && len(gw.sessionAffinity) >= maxAffinityRoutes {
+		evictOldestRoute(gw.sessionAffinity)
+	}
+	gw.sessionAffinity[affKey] = parkedCallRoute{
+		gatewayKeyID: gatewayKeyID,
+		accountID:    accountID,
+		model:        model,
+		expiresAt:    now.Add(30 * time.Minute),
+	}
+	gw.parkedMu.Unlock()
+}
+
+func (gw *Gateway) acquireKeyConcurrency(key *store.GatewayKey) (ok bool, retryAfterSec int) {
+	if key == nil {
+		return true, 0
+	}
+	now := time.Now()
+	gw.rateMu.Lock()
+	defer gw.rateMu.Unlock()
+	if gw.keyLimits == nil {
+		gw.keyLimits = make(map[string]*keyRateState)
+	}
+	st := gw.keyLimits[key.ID]
+	if st == nil {
+		st = &keyRateState{windowStart: now}
+		gw.keyLimits[key.ID] = st
+	}
+	if elapsed := now.Sub(st.windowStart); elapsed >= time.Minute {
+		st.windowStart = now
+		st.windowCount = 0
+	}
+	if key.ConcurrencyLimit > 0 && st.inFlight >= key.ConcurrencyLimit {
+		return false, 2
+	}
+	if key.RPMLimit > 0 && st.windowCount >= key.RPMLimit {
+		rem := int(math.Ceil((time.Minute - now.Sub(st.windowStart)).Seconds()))
+		if rem < 1 {
+			rem = 1
+		}
+		return false, rem
+	}
+	st.inFlight++
+	return true, 0
+}
+
+func (gw *Gateway) commitKeyRPM(key *store.GatewayKey) (ok bool, retryAfterSec int) {
+	if key == nil || key.RPMLimit <= 0 {
+		return true, 0
+	}
+	now := time.Now()
+	gw.rateMu.Lock()
+	defer gw.rateMu.Unlock()
+	st := gw.keyLimits[key.ID]
+	if st == nil {
+		st = &keyRateState{windowStart: now}
+		gw.keyLimits[key.ID] = st
+	}
+	if now.Sub(st.windowStart) >= time.Minute {
+		st.windowStart = now
+		st.windowCount = 0
+	}
+	if st.windowCount >= key.RPMLimit {
+		rem := int(math.Ceil((time.Minute - now.Sub(st.windowStart)).Seconds()))
+		if rem < 1 {
+			rem = 1
+		}
+		return false, rem
+	}
+	st.windowCount++
+	return true, 0
+}
+
+func (gw *Gateway) releaseKeyConcurrency(keyID string) {
+	if keyID == "" {
+		return
+	}
+	gw.rateMu.Lock()
+	if st := gw.keyLimits[keyID]; st != nil && st.inFlight > 0 {
+		st.inFlight--
+	}
+	gw.rateMu.Unlock()
+}
+
+func (gw *Gateway) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/v1/messages", gw.handleTurn)
+	mux.HandleFunc("/v1/chat/completions", gw.handleTurn)
+	mux.HandleFunc("/v1/responses", gw.handleTurn)
+	mux.HandleFunc("/v1/models", gw.handleModels)
+}
+
+func extractAPIKey(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if after, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			return strings.TrimSpace(after)
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("x-api-key"))
+}
+
+func (gw *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
+	keyRec, err := gw.Store.LookupGatewayKey(r.Context(), extractAPIKey(r))
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid or missing apiary gateway key")
+		return
+	}
+	var models []provider.ModelOption
+	if gw.ModelsForGroupFunc != nil {
+		ms, merr := gw.ModelsForGroupFunc(r.Context(), keyRec.BoundGroupID)
+		if merr != nil {
+			writeErr(w, http.StatusInternalServerError, "api_error", "models_error", merr.Error())
+			return
+		}
+		models = ms
+	} else if keyRec.BoundGroupID != "" {
+		// Fail closed: a group-bound key must never see the global catalog.
+		models = []provider.ModelOption{}
+	} else if gw.ModelsFunc != nil {
+		ms, merr := gw.ModelsFunc(r.Context())
+		if merr != nil {
+			writeErr(w, http.StatusInternalServerError, "api_error", "models_error", merr.Error())
+			return
+		}
+		models = ms
+	} else {
+		models = provider.BuiltinModels(provider.ProviderClaudeCode)
+	}
+	data := make([]map[string]any, 0, len(models))
+	seen := make(map[string]bool, len(models))
+	for _, m := range models {
+		if m.ID == "" || seen[m.ID] {
+			continue
+		}
+		prov := inferProvider(m.ID)
+		if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
+			continue
+		}
+		seen[m.ID] = true
+		owner := "anthropic"
+		switch prov {
+		case provider.ProviderCodex:
+			owner = "openai"
+		case provider.ProviderGemini:
+			owner = "google"
+		}
+		data = append(data, map[string]any{
+			"id":       m.ID,
+			"object":   "model",
+			"owned_by": owner,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "list",
+		"data":   data,
+	})
+}
+
+func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	keyRec, err := gw.Store.LookupGatewayKey(r.Context(), extractAPIKey(r))
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid or missing apiary gateway key")
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, guard.MaxInspectBytes+1))
+	if err != nil || int64(len(rawBody)) > guard.MaxInspectBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "request body exceeds 16MiB")
+		return
+	}
+	inspectable, ok := guard.DecodeBody(rawBody, r.Header.Get("Content-Encoding"))
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_encoding", "unsupported content encoding")
+		return
+	}
+
+	var meta struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(inspectable, &meta)
+	reqID := r.Header.Get("X-Request-Id")
+	if reqID == "" {
+		reqID = r.Header.Get("X-Oneapi-Request-Id")
+	}
+
+	// 1. Pre-flight L1 + L2 guard (Fail-Closed). Blocked requests return 400 immediately and NEVER retry/switch accounts.
+	if gw.Guard != nil {
+		dec := gw.Guard.Inspect(r.Context(), inspectable)
+		if dec.Blocked || dec.ShadowHit || dec.SoftAlert {
+			action := "SOFT_ALERT"
+			if dec.Blocked {
+				action = "BLOCK"
+			}
+			_ = gw.Store.RecordGuardEvent(r.Context(), store.GuardEvent{
+				RequestID:    reqID,
+				GatewayKeyID: keyRec.ID,
+				Model:        meta.Model,
+				Layer:        dec.Layer,
+				Action:       action,
+				Shadow:       dec.ShadowHit,
+				Rule:         dec.Rule,
+				LatencyMs:    dec.LatencyMs,
+			})
+		}
+		if dec.Blocked {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "content_policy_violation",
+				"Request rejected by upstream safety policy.")
+			return
+		}
+	}
+
+	prov := inferProvider(meta.Model)
+	if strings.TrimSpace(meta.Model) == "" && prov == provider.ProviderClaudeCode {
+		meta.Model = "claude-sonnet-4-5"
+	}
+	if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
+		writeErr(w, http.StatusForbidden, "permission_error", "provider_not_allowed",
+			"Gateway key is not authorized for provider "+string(prov)+".")
+		return
+	}
+
+	if ok, retryAfter := gw.acquireKeyConcurrency(keyRec); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_key_rate_limited",
+			"Gateway key RPM or concurrency limit exceeded.")
+		return
+	}
+	defer gw.releaseKeyConcurrency(keyRec.ID)
+
+	// Strip all untrusted internal routing headers from external clients before server-authoritative assignment.
+	r.Header.Del("X-Apiary-Sticky-Pod")
+	r.Header.Del("X-Apiary-Session-Id")
+	r.Header.Del("X-Apiary-Run-Mode")
+
+	incomingCallIDs := extractIncomingToolUseIDs(inspectable)
+	stickyPod, stickySession, isToolWakeup := gw.peekToolCallRoutes(keyRec.ID, meta.Model, incomingCallIDs)
+	affKey := hashSessionAffinityKey(keyRec.ID, extractClientSessionHint(r, inspectable))
+	if !isToolWakeup && stickyPod == "" && affKey != "" {
+		stickyPod = gw.peekSessionAffinity(keyRec.ID, affKey)
+	}
+
+	seats, err := gw.SeatsFunc(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "api_error", "scheduler_error", err.Error())
+		return
+	}
+
+	reqCtx := scheduler.RequestContext{
+		Provider:        prov,
+		RequiredGroupID: keyRec.BoundGroupID,
+		Model:           meta.Model,
+		StickyPodID:     stickyPod,
+		IsToolWakeup:    isToolWakeup,
+		Now:             time.Now(),
+	}
+
+	tr := gw.tracker()
+	qLimit := gw.QueueLimit
+	if qLimit == 0 {
+		qLimit = DefaultQueueLimit
+	}
+	qWait := gw.QueueWait
+	if qWait <= 0 {
+		qWait = DefaultQueueWait
+	}
+
+	var (
+		claimedSeat    scheduler.Seat
+		claimedRelease func()
+		haveClaim      bool
+	)
+
+	// 2a. Live Tool-Wakeup Pinning: if stickyPod is online and either free or temporarily at MaxActive,
+	// claim or wait specifically for stickyPod BEFORE ever failing over to another pod (prevents cross-pod session leak & orphan parks).
+	if isToolWakeup && stickyPod != "" {
+		if stickySeat, found := scheduler.FindSeat(seats, stickyPod); found {
+			if stickySeat.Eligible(reqCtx) {
+				if rel, ok := tr.TryAcquireInGroup(reqCtx.RequiredGroupID, stickySeat.AccountID, stickySeat.MaxActive, true); ok {
+					claimedSeat, claimedRelease, haveClaim = stickySeat, rel, true
+				}
+			}
+			if !haveClaim && gw.QueueLimit >= 0 && (stickySeat.Waitable(reqCtx) || stickySeat.Eligible(reqCtx)) {
+				if !tr.TryEnterQueue(reqCtx.RequiredGroupID, qLimit) {
+					w.Header().Set("Retry-After", "2")
+					writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "queue_full",
+						"Gateway wait queue is full; please retry shortly.")
+					return
+				}
+				stickyWait := min(qWait, 10*time.Second)
+				sSeat, sRel, sOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, stickyPod, stickyWait)
+				tr.LeaveQueue(reqCtx.RequiredGroupID)
+				if r.Context().Err() != nil {
+					return
+				}
+				if werr != nil {
+					writeErr(w, http.StatusInternalServerError, "api_error", "scheduler_error", werr.Error())
+					return
+				}
+				if sOK {
+					claimedSeat, claimedRelease, haveClaim = sSeat, sRel, true
+				}
+			}
+		}
+		// If stickyPod went offline or timed out waiting, fall back to cold replay on any healthy seat without leaking stickySession!
+		if !haveClaim {
+			isToolWakeup = false
+			stickySession = ""
+			reqCtx.IsToolWakeup = false
+		}
+	}
+
+	// 2b. Normal Atomic Pick + Bounded Wait Queue (with anti-barging and zero thundering-herd over-allocation).
+	if !haveClaim {
+		if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, false, nil); ok {
+			claimedSeat, claimedRelease, haveClaim = seat, rel, true
+		} else if gw.QueueLimit >= 0 && (scheduler.HasWaitableSeat(seats, reqCtx) || len(scheduler.Pick(seats, reqCtx, gw.Strategy)) > 0) {
+			if !tr.TryEnterQueue(reqCtx.RequiredGroupID, qLimit) {
+				w.Header().Set("Retry-After", "2")
+				writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "queue_full",
+					"Gateway wait queue is full; please retry shortly.")
+				return
+			}
+			wSeat, wRel, wOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, "", qWait)
+			tr.LeaveQueue(reqCtx.RequiredGroupID)
+			if r.Context().Err() != nil {
+				return
+			}
+			if werr != nil {
+				writeErr(w, http.StatusInternalServerError, "api_error", "scheduler_error", werr.Error())
+				return
+			}
+			if wOK {
+				claimedSeat, claimedRelease, haveClaim = wSeat, wRel, true
+			}
+		}
+	}
+
+	if !haveClaim {
+		w.Header().Set("Retry-After", "2")
+		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "no_available_hive",
+			"No eligible Hive Pod available for the requested model family.")
+		return
+	}
+
+	// Commit GatewayKey RPM only once an eligible seat has actually been acquired!
+	if ok, retryAfter := gw.commitKeyRPM(keyRec); !ok {
+		claimedRelease()
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_key_rate_limited",
+			"Gateway key RPM limit exceeded.")
+		return
+	}
+
+	// 3. Forward decoded JSON with controlled failover (strictly no retry on 400 safety/policy violations).
+	if gw.Traffic != nil {
+		gw.Traffic.RecordRequest(time.Now())
+	}
+	tried := make(map[string]bool, 4)
+	lastCode := http.StatusServiceUnavailable
+
+	for {
+		seat := claimedSeat
+		release := claimedRelease
+		tried[seat.AccountID] = true
+
+		var turnIn, turnOut, turnCC, turnCR int64
+		var parkedViaCallback bool
+		turnCtx := withParkedCallback(r.Context(), func(callID, sessionID string) {
+			parkedViaCallback = true
+			gw.RegisterParkedCallWithModel(keyRec.ID, callID, seat.AccountID, sessionID, meta.Model, 5*time.Minute)
+		})
+		turnCtx = withUsageCallback(turnCtx, func(inTok, outTok, ccTok, crTok int64) {
+			turnIn, turnOut, turnCC, turnCR = inTok, outTok, ccTok, crTok
+		})
+		if isToolWakeup && seat.AccountID == stickyPod && stickySession != "" {
+			turnCtx = withInternalSessionID(turnCtx, stickySession)
+			// Also set on r.Header temporarily ONLY when Forward is a custom test mock reading r.Header, cleared immediately after!
+			r.Header.Set("X-Apiary-Session-Id", stickySession)
+		} else {
+			r.Header.Del("X-Apiary-Session-Id")
+		}
+
+		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, w)
+		r.Header.Del("X-Apiary-Session-Id")
+		release()
+		// Only consume parked call records once the Worker actually accepted the turn (!retryable && code != 499)
+		// so queue_full, key rate limits, dial errors, or pre-accept cancels preserve the parked route for immediate retry!
+		if !retryable && code != 499 && len(incomingCallIDs) > 0 {
+			gw.consumeToolCallRoutes(keyRec.ID, incomingCallIDs)
+		}
+		if !retryable && code >= 200 && code < 400 && affKey != "" {
+			gw.recordSessionAffinity(keyRec.ID, affKey, seat.AccountID, meta.Model)
+		}
+
+		if gw.Traffic != nil && (turnIn > 0 || turnOut > 0 || turnCC > 0 || turnCR > 0) {
+			gw.Traffic.RecordTokens(time.Now(), turnIn, turnOut, turnCC, turnCR)
+		}
+
+		// Custom mock Forwarder header fallback (stripped before returning to external caller).
+		if !parkedViaCallback {
+			if rawIDs := strings.TrimSpace(w.Header().Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
+				sid := strings.TrimSpace(w.Header().Get("X-Apiary-Session-Id"))
+				for _, cid := range strings.Split(rawIDs, ",") {
+					if cid = strings.TrimSpace(cid); cid != "" {
+						gw.RegisterParkedCallWithModel(keyRec.ID, cid, seat.AccountID, sid, meta.Model, 5*time.Minute)
+					}
+				}
+			}
+		}
+		w.Header().Del("X-Apiary-Tool-Call-Id")
+		w.Header().Del("X-Apiary-Session-Id")
+		w.Header().Del("X-Apiary-Usage")
+
+		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
+		acctCtx, acctCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		if gw.Store != nil {
+			_ = gw.Store.RecordUsageRollup(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, code)
+		}
+		if gw.OnUpstreamStatus != nil && code >= 400 {
+			gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, code)
+		}
+		acctCancel()
+
+		lastCode = code
+		if code == http.StatusBadRequest || !retryable || r.Context().Err() != nil {
+			return
+		}
+
+		// Attempt atomic failover to the next eligible untried seat.
+		freshSeats, serr := gw.SeatsFunc(r.Context())
+		if serr != nil {
+			break
+		}
+		reqCtx.Now = time.Now()
+		reqCtx.IsToolWakeup = false
+		nextSeat, nextRel, nextOK := pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
+		if !nextOK {
+			break
+		}
+		claimedSeat, claimedRelease = nextSeat, nextRel
+	}
+
+	if lastCode < 400 {
+		lastCode = http.StatusServiceUnavailable
+	}
+	writeErr(w, lastCode, "api_error", "all_hives_unavailable",
+		"All eligible Hive Pods failed or were busy; please retry.")
+}
+
+func pickAndAcquire(
+	seats []scheduler.Seat,
+	reqCtx scheduler.RequestContext,
+	strategy scheduler.Strategy,
+	tr *PodLoadTracker,
+	fromQueue bool,
+	exclude map[string]bool,
+) (scheduler.Seat, func(), bool) {
+	candidates := scheduler.Pick(seats, reqCtx, strategy)
+	for _, s := range candidates {
+		if exclude != nil && exclude[s.AccountID] {
+			continue
+		}
+		if rel, ok := tr.TryAcquireInGroup(reqCtx.RequiredGroupID, s.AccountID, s.MaxActive, fromQueue); ok {
+			return s, rel, true
+		}
+	}
+	return scheduler.Seat{}, nil, false
+}
+
+func (gw *Gateway) waitForSeatAndAcquire(
+	ctx context.Context,
+	reqCtx scheduler.RequestContext,
+	onlyAccountID string,
+	maxWait time.Duration,
+) (scheduler.Seat, func(), bool, error) {
+	tr := gw.tracker()
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		// Subscribe to Freed() BEFORE sampling SeatsFunc + TryAcquire so zero wakeups can be lost.
+		freedCh := tr.Freed()
+		seats, err := gw.SeatsFunc(ctx)
+		if err != nil {
+			return scheduler.Seat{}, nil, false, err
+		}
+		if onlyAccountID != "" {
+			if target, found := scheduler.FindSeat(seats, onlyAccountID); found {
+				seats = []scheduler.Seat{target}
+			} else {
+				return scheduler.Seat{}, nil, false, nil
+			}
+		}
+		reqCtx.Now = time.Now()
+		if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, true, nil); ok {
+			return seat, rel, true, nil
+		}
+		if !scheduler.HasWaitableSeat(seats, reqCtx) && len(scheduler.Pick(seats, reqCtx, gw.Strategy)) == 0 {
+			return scheduler.Seat{}, nil, false, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return scheduler.Seat{}, nil, false, ctx.Err()
+		case <-timer.C:
+			return scheduler.Seat{}, nil, false, nil
+		case <-freedCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func extractIncomingToolUseIDs(body []byte) []string {
+	var parsed struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    any    `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
+		Input any `json:"input"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil
+	}
+	var ids []string
+
+	// Extract ALL trailing `role: "tool"` messages after the last assistant message (no -4 truncation)
+	// or Anthropic `tool_result` blocks from the final `role: "user"` message.
+	for i := len(parsed.Messages) - 1; i >= 0; i-- {
+		m := parsed.Messages[i]
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "tool" && strings.TrimSpace(m.ToolCallID) != "" {
+			ids = append(ids, strings.TrimSpace(m.ToolCallID))
+			continue
+		}
+		if role == "user" && i == len(parsed.Messages)-1 {
+			if arr, ok := m.Content.([]any); ok {
+				for _, item := range arr {
+					if em, ok := item.(map[string]any); ok {
+						if typ, _ := em["type"].(string); strings.EqualFold(typ, "tool_result") {
+							if id, _ := em["tool_use_id"].(string); strings.TrimSpace(id) != "" {
+								ids = append(ids, strings.TrimSpace(id))
+							}
+						}
+					}
+				}
+			}
+		}
+		break
+	}
+	slices.Reverse(ids)
+
+	// OpenAI /v1/responses: ONLY extract trailing `function_call_output` items from the current turn.
+	if len(parsed.Messages) == 0 {
+		if arr, ok := parsed.Input.([]any); ok {
+			var respIDs []string
+			for i := len(arr) - 1; i >= 0; i-- {
+				em, ok := arr[i].(map[string]any)
+				if !ok {
+					break
+				}
+				if typ, _ := em["type"].(string); typ == "function_call_output" {
+					if id, _ := em["call_id"].(string); strings.TrimSpace(id) != "" {
+						respIDs = append(respIDs, strings.TrimSpace(id))
+					}
+					continue
+				}
+				break
+			}
+			slices.Reverse(respIDs)
+			ids = append(ids, respIDs...)
+		}
+	}
+	return ids
+}
+
+func inferProvider(model string) provider.ProviderName {
+	low := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(low, "codex") || strings.Contains(low, "gpt-"):
+		return provider.ProviderCodex
+	case strings.Contains(low, "gemini"):
+		return provider.ProviderGemini
+	default:
+		return provider.ProviderClaudeCode
+	}
+}
+
+func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    typ,
+			"code":    code,
+			"message": msg,
+		},
+	})
+}
