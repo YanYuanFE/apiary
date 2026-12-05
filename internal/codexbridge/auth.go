@@ -1,0 +1,477 @@
+package codexbridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	DefaultIssuer       = "https://auth.openai.com"
+	DefaultCodexBase    = "https://chatgpt.com/backend-api/codex"
+	DefaultCodexClient  = "app_EMoamEEZ73f0CkXaXp7hrann"
+	DefaultCodexVersion = "0.166.0"
+	refreshMargin       = 3 * time.Minute
+)
+
+// Credentials stores a ChatGPT/Codex OAuth session on disk inside a Hive Pod's volume (<volume>/auth.json).
+// Compatible with Codex CLI's nested `tokens` layout and flat Apiary fields.
+type Credentials struct {
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token"`
+	IDToken      string    `json:"id_token,omitempty"`
+	AccountID    string    `json:"account_id,omitempty"`
+	Email        string    `json:"email,omitempty"`
+	Plan         string    `json:"plan,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+}
+
+// DeviceCodeChallenge is returned to the admin UI so the operator can approve sign-in in any browser.
+type DeviceCodeChallenge struct {
+	DeviceAuthID    string `json:"device_auth_id"`
+	UserCode        string `json:"user_code"`
+	VerificationURL string `json:"verification_url"`
+	IntervalSeconds int    `json:"interval_seconds"`
+}
+
+// Config configures a Codex worker or auth client.
+type Config struct {
+	VolumeDir    string
+	IssuerURL    string
+	CodexBaseURL string
+	ClientID     string
+	CodexVersion string
+	ClientKind   string // "" or "cli" (codex_cli_rs), or "desktop" (Codex Desktop)
+	HTTPClient   *http.Client
+}
+
+func (c *Config) normalize() {
+	if strings.TrimSpace(c.IssuerURL) == "" {
+		c.IssuerURL = DefaultIssuer
+	}
+	c.IssuerURL = strings.TrimRight(c.IssuerURL, "/")
+	if strings.TrimSpace(c.CodexBaseURL) == "" {
+		c.CodexBaseURL = DefaultCodexBase
+	}
+	c.CodexBaseURL = strings.TrimRight(c.CodexBaseURL, "/")
+	if strings.TrimSpace(c.ClientID) == "" {
+		c.ClientID = DefaultCodexClient
+	}
+	if strings.TrimSpace(c.CodexVersion) == "" {
+		c.CodexVersion = DefaultCodexVersion
+	}
+	if c.HTTPClient == nil {
+		c.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+	}
+}
+
+// ApplyClientHeaders attaches the Codex CLI / Desktop originator and User-Agent headers
+// required by ChatGPT's backend (/codex/responses, /codex/models, /wham/usage, /oauth/token).
+func ApplyClientHeaders(h http.Header, version, clientKind string) {
+	if strings.TrimSpace(version) == "" {
+		version = DefaultCodexVersion
+	}
+	arch := runtime.GOARCH
+	if arch == "amd64" {
+		arch = "x86_64"
+	}
+	osLabel := "Linux 6.8.0"
+	term := "xterm-256color"
+	switch runtime.GOOS {
+	case "darwin":
+		osLabel = "Mac OS 15.0.0"
+		term = "Apple_Terminal/455"
+	case "windows":
+		osLabel = "Windows 10.0.26100"
+		term = "WindowsTerminal"
+	}
+	if strings.EqualFold(clientKind, "desktop") {
+		h.Set("originator", "Codex Desktop")
+		h.Set("User-Agent", fmt.Sprintf("Codex Desktop/%s (%s; %s) unknown (Codex Desktop; 26.1026.10807)", version, osLabel, arch))
+		return
+	}
+	h.Set("originator", "codex_cli_rs")
+	h.Set("User-Agent", fmt.Sprintf("codex_cli_rs/%s (%s; %s) %s", version, osLabel, arch, term))
+}
+
+// StartDeviceAuth requests a ChatGPT device-code login challenge (same flow as `codex login --device-auth`).
+func StartDeviceAuth(ctx context.Context, cfg Config) (*DeviceCodeChallenge, error) {
+	cfg.normalize()
+	payload, _ := json.Marshal(map[string]string{"client_id": cfg.ClientID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.IssuerURL+"/api/accounts/deviceauth/usercode", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request codex device code: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errors.New("ChatGPT device code auth is currently disabled upstream")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("codex device code HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed struct {
+		ID       string `json:"device_auth_id"`
+		Code     string `json:"user_code"`
+		Code2    string `json:"usercode"`
+		Interval any    `json:"interval"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode device code response: %w", err)
+	}
+	code := strings.TrimSpace(parsed.Code)
+	if code == "" {
+		code = strings.TrimSpace(parsed.Code2)
+	}
+	if parsed.ID == "" || code == "" {
+		return nil, errors.New("empty device_auth_id or user_code from OpenAI")
+	}
+	secs := 5
+	switch v := parsed.Interval.(type) {
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			secs = n
+		}
+	case float64:
+		if int(v) > 0 {
+			secs = int(v)
+		}
+	}
+	return &DeviceCodeChallenge{
+		DeviceAuthID:    parsed.ID,
+		UserCode:        code,
+		VerificationURL: cfg.IssuerURL + "/codex/device",
+		IntervalSeconds: secs,
+	}, nil
+}
+
+// PollDeviceAuth polls OpenAI until the user completes the device code challenge, then exchanges
+// the authorization code for OAuth tokens and persists them into cfg.VolumeDir/auth.json.
+func PollDeviceAuth(ctx context.Context, cfg Config, ch *DeviceCodeChallenge) (*Credentials, error) {
+	cfg.normalize()
+	if ch == nil || ch.DeviceAuthID == "" || ch.UserCode == "" {
+		return nil, errors.New("invalid device code challenge")
+	}
+	interval := time.Duration(max(3, ch.IntervalSeconds)) * time.Second
+	deadline := time.Now().Add(15 * time.Minute)
+	misses := 0
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("codex device code expired")
+		}
+
+		payload, _ := json.Marshal(map[string]string{
+			"device_auth_id": ch.DeviceAuthID,
+			"user_code":      ch.UserCode,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.IssuerURL+"/api/accounts/deviceauth/token", bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := cfg.HTTPClient.Do(req)
+		if err != nil {
+			if misses++; misses >= 5 {
+				return nil, fmt.Errorf("poll codex device token: %w", err)
+			}
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+			misses = 0
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("codex device poll HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+
+		var authRes struct {
+			Code     string `json:"authorization_code"`
+			Verifier string `json:"code_verifier"`
+		}
+		if err := json.Unmarshal(body, &authRes); err != nil || authRes.Code == "" || authRes.Verifier == "" {
+			return nil, errors.New("codex device poll returned incomplete authorization code")
+		}
+
+		creds, err := exchangeAuthCode(ctx, cfg, authRes.Code, authRes.Verifier, cfg.IssuerURL+"/deviceauth/callback")
+		if err != nil {
+			return nil, err
+		}
+		if cfg.VolumeDir != "" {
+			if err := SaveCredentials(cfg.VolumeDir, creds); err != nil {
+				return nil, err
+			}
+		}
+		return creds, nil
+	}
+}
+
+func exchangeAuthCode(ctx context.Context, cfg Config, code, verifier, redirectURI string) (*Credentials, error) {
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {cfg.ClientID},
+		"code_verifier": {verifier},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.IssuerURL+"/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("exchange codex auth code: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("codex token exchange HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return parseTokenResponse(body, nil)
+}
+
+func parseTokenResponse(body []byte, prev *Credentials) (*Credentials, error) {
+	var raw struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		IDToken      string `json:"id_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode token response: %w", err)
+	}
+	if strings.TrimSpace(raw.AccessToken) == "" {
+		return nil, errors.New("token response missing access_token")
+	}
+	creds := &Credentials{
+		AccessToken:  raw.AccessToken,
+		RefreshToken: raw.RefreshToken,
+		IDToken:      raw.IDToken,
+		UpdatedAt:    time.Now().UTC(),
+	}
+	if prev != nil {
+		if creds.RefreshToken == "" {
+			creds.RefreshToken = prev.RefreshToken
+		}
+		if creds.IDToken == "" {
+			creds.IDToken = prev.IDToken
+		}
+		creds.AccountID = prev.AccountID
+		creds.Email = prev.Email
+		creds.Plan = prev.Plan
+	}
+	if raw.ExpiresIn > 0 {
+		creds.ExpiresAt = time.Now().UTC().Add(time.Duration(raw.ExpiresIn) * time.Second)
+	}
+	enrichFromJWT(creds, creds.IDToken)
+	enrichFromJWT(creds, creds.AccessToken)
+	return creds, nil
+}
+
+func enrichFromJWT(creds *Credentials, tok string) {
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return
+	}
+	if email, _ := claims["email"].(string); email != "" && creds.Email == "" {
+		creds.Email = email
+	}
+	if exp, ok := claims["exp"].(float64); ok && exp > 0 && creds.ExpiresAt.IsZero() {
+		creds.ExpiresAt = time.Unix(int64(exp), 0).UTC()
+	}
+	if authClaim, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+		if aid, _ := authClaim["chatgpt_account_id"].(string); aid != "" {
+			creds.AccountID = aid
+		}
+		if plan, _ := authClaim["chatgpt_plan_type"].(string); plan != "" {
+			creds.Plan = plan
+		}
+	}
+	if prof, ok := claims["https://api.openai.com/profile"].(map[string]any); ok {
+		if email, _ := prof["email"].(string); email != "" && creds.Email == "" {
+			creds.Email = email
+		}
+	}
+}
+
+// AuthFilePath returns the canonical credentials file path inside volumeDir.
+func AuthFilePath(volumeDir string) string {
+	return filepath.Join(volumeDir, "auth.json")
+}
+
+// ParseCredentialsJSON validates and parses raw Codex auth.json bytes in memory
+// without touching disk (supports both flat Apiary and nested Codex CLI layouts).
+func ParseCredentialsJSON(b []byte) (*Credentials, error) {
+	var flat Credentials
+	if err := json.Unmarshal(b, &flat); err == nil && flat.AccessToken != "" {
+		enrichFromJWT(&flat, flat.IDToken)
+		enrichFromJWT(&flat, flat.AccessToken)
+		return &flat, nil
+	}
+	var cliFormat struct {
+		Tokens struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			IDToken      string `json:"id_token"`
+			AccountID    string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(b, &cliFormat); err != nil {
+		return nil, fmt.Errorf("parse codex auth.json: %w", err)
+	}
+	if cliFormat.Tokens.AccessToken == "" && cliFormat.Tokens.RefreshToken == "" {
+		return nil, errors.New("codex auth.json contains no tokens")
+	}
+	creds := &Credentials{
+		AccessToken:  cliFormat.Tokens.AccessToken,
+		RefreshToken: cliFormat.Tokens.RefreshToken,
+		IDToken:      cliFormat.Tokens.IDToken,
+		AccountID:    cliFormat.Tokens.AccountID,
+	}
+	enrichFromJWT(creds, creds.IDToken)
+	enrichFromJWT(creds, creds.AccessToken)
+	return creds, nil
+}
+
+// LoadCredentials reads Codex credentials from <volumeDir>/auth.json, supporting both
+// flat Apiary format and official Codex CLI's nested {"tokens": {...}} layout.
+func LoadCredentials(volumeDir string) (*Credentials, error) {
+	b, err := os.ReadFile(AuthFilePath(volumeDir))
+	if err != nil {
+		return nil, err
+	}
+	return ParseCredentialsJSON(b)
+}
+
+// SaveCredentials atomically writes creds to <volumeDir>/auth.json with 0600 permissions.
+func SaveCredentials(volumeDir string, creds *Credentials) error {
+	if err := os.MkdirAll(volumeDir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(creds, "", "  ")
+	if err != nil {
+		return err
+	}
+	dest := AuthFilePath(volumeDir)
+	tmp := dest + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dest)
+}
+
+// TokenManager serializes token reads and refreshes per Hive Pod so concurrent requests
+// never race on single-use refresh tokens.
+type TokenManager struct {
+	cfg   Config
+	mu    sync.Mutex
+	creds *Credentials
+}
+
+func NewTokenManager(cfg Config) *TokenManager {
+	cfg.normalize()
+	return &TokenManager{cfg: cfg}
+}
+
+// Token returns a valid access token and chatgpt_account_id, refreshing proactively when near expiry.
+func (tm *TokenManager) Token(ctx context.Context, forceRefresh bool) (accessToken, accountID string, err error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+
+	if tm.creds == nil || forceRefresh {
+		if loaded, lerr := LoadCredentials(tm.cfg.VolumeDir); lerr == nil {
+			tm.creds = loaded
+		} else if tm.creds == nil {
+			return "", "", fmt.Errorf("codex credentials unavailable: %w", lerr)
+		}
+	}
+
+	needsRefresh := forceRefresh ||
+		tm.creds.AccessToken == "" ||
+		(!tm.creds.ExpiresAt.IsZero() && time.Now().Add(refreshMargin).After(tm.creds.ExpiresAt))
+
+	if needsRefresh {
+		if tm.creds.RefreshToken == "" {
+			if tm.creds.AccessToken != "" && !forceRefresh {
+				return tm.creds.AccessToken, tm.creds.AccountID, nil
+			}
+			return "", "", errors.New("codex refresh_token missing; re-authentication required")
+		}
+		refreshed, rerr := tm.refreshLocked(ctx, tm.creds)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		tm.creds = refreshed
+		_ = SaveCredentials(tm.cfg.VolumeDir, refreshed)
+	}
+	return tm.creds.AccessToken, tm.creds.AccountID, nil
+}
+
+func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials) (*Credentials, error) {
+	payload, _ := json.Marshal(map[string]string{
+		"grant_type":     "refresh_token",
+		"refresh_token":  cur.RefreshToken,
+		"client_id":      tm.cfg.ClientID,
+		"refresh_reason": "scheduled",
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tm.cfg.IssuerURL+"/oauth/token", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	ApplyClientHeaders(req.Header, tm.cfg.CodexVersion, tm.cfg.ClientKind)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := tm.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("refresh codex token: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("codex token refresh HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return parseTokenResponse(body, cur)
+}

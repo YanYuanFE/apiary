@@ -9,14 +9,24 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/codexbridge"
+	"github.com/apiary-dev/apiary/internal/grokbridge"
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
-// apiary-worker runs inside each unprivileged Hive Pod and bridges
-// canonical requests to the official CLI (claudetui primary / -p fallback).
+type workerRunner interface {
+	Register(mux *http.ServeMux)
+	Close()
+}
+
+// apiary-worker runs inside each unprivileged Hive Pod and dispatches to the configured
+// subscription provider driver (claude_code, codex, grok, agy) over the pod-isolated network.
 func main() {
 	sockPath := envOr("APIARY_WORKER_SOCK", "/run/apiary/worker.sock")
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
@@ -34,6 +44,7 @@ func main() {
 		_ = os.Remove(sockPath)
 	}()
 
+	prov := provider.ProviderName(strings.ToLower(strings.TrimSpace(envOr("APIARY_PROVIDER", string(provider.ProviderClaudeCode)))))
 	autoProcs, autoRSS := claudebridge.DefaultProcessRoom()
 	maxActive := min(2, autoProcs)
 	if raw := os.Getenv("APIARY_MAX_ACTIVE"); raw != "" {
@@ -43,17 +54,51 @@ func main() {
 	}
 	maxParked, _ := strconv.Atoi(envOr("APIARY_MAX_PARKED", "16"))
 	callbackAddr := envOr("APIARY_CALLBACK_ADDR", "127.0.0.1:17070")
+	homeDir := envOr("HOME", "/home/dev")
+	volumeDir := envOr("APIARY_VOLUME_DIR", "")
 
-	handler := claudebridge.NewWorkerHandler(claudebridge.WorkerConfig{
-		ClaudeBin:      os.Getenv("APIARY_CLAUDE_BIN"),
-		MCPHelperBin:   envOr("APIARY_MCP_HELPER_BIN", "/usr/local/bin/apiary-mcp-helper"),
-		DefaultMode:    claudebridge.ModeInteractiveTUI,
-		MaxActive:      maxActive,
-		MaxParked:      maxParked,
-		MaxProcesses:   autoProcs,
-		RSSBudgetBytes: autoRSS,
-		CallbackBase:   "http://" + callbackAddr,
-	})
+	var handler workerRunner
+	switch prov {
+	case provider.ProviderCodex:
+		if volumeDir == "" {
+			volumeDir = envOr("CODEX_HOME", filepath.Join(homeDir, ".codex"))
+		}
+		handler = codexbridge.NewWorkerHandler(codexbridge.Config{
+			VolumeDir:    volumeDir,
+			IssuerURL:    os.Getenv("APIARY_CODEX_ISSUER"),
+			CodexBaseURL: os.Getenv("APIARY_CODEX_BASE_URL"),
+			ClientKind:   os.Getenv("APIARY_CODEX_CLIENT"),
+		})
+	case provider.ProviderGrok:
+		if volumeDir == "" {
+			volumeDir = envOr("GROK_HOME", filepath.Join(homeDir, ".grok"))
+		}
+		handler = grokbridge.NewWorkerHandler(grokbridge.Config{
+			VolumeDir: volumeDir,
+			GrokBin:   os.Getenv("APIARY_GROK_BIN"),
+			BaseURL:   os.Getenv("APIARY_GROK_BASE_URL"),
+		})
+	case provider.ProviderAgy:
+		if volumeDir == "" {
+			volumeDir = filepath.Join(homeDir, ".agy-home")
+		}
+		handler = agybridge.NewWorkerHandler(agybridge.Config{
+			AgyBin:    os.Getenv("APIARY_AGY_BIN"),
+			HomeDir:   volumeDir,
+			MaxActive: maxActive,
+		})
+	default:
+		handler = claudebridge.NewWorkerHandler(claudebridge.WorkerConfig{
+			ClaudeBin:      os.Getenv("APIARY_CLAUDE_BIN"),
+			MCPHelperBin:   envOr("APIARY_MCP_HELPER_BIN", "/usr/local/bin/apiary-mcp-helper"),
+			DefaultMode:    claudebridge.ModeInteractiveTUI,
+			MaxActive:      maxActive,
+			MaxParked:      maxParked,
+			MaxProcesses:   autoProcs,
+			RSSBudgetBytes: autoRSS,
+			CallbackBase:   "http://" + callbackAddr,
+		})
+	}
 
 	mux := http.NewServeMux()
 	handler.Register(mux)
@@ -76,8 +121,7 @@ func main() {
 			_ = cbSrv.Shutdown(ctx)
 		}()
 	}
-	// Register handler.Close() AFTER cbSrv.Shutdown defer so LIFO executes handler.Close() FIRST,
-	// immediately canceling any parked /_internal/mcp-call requests before HTTP shutdown waits.
+	// Register handler.Close() AFTER cbSrv.Shutdown defer so LIFO executes handler.Close() FIRST.
 	defer handler.Close()
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
@@ -91,7 +135,7 @@ func main() {
 		_ = srv.Shutdown(ctx)
 	}()
 
-	log.Printf("apiary-worker listening on unix://%s (uid=%d)", sockPath, os.Getuid())
+	log.Printf("apiary-worker listening on unix://%s (provider=%s uid=%d)", sockPath, prov, os.Getuid())
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("apiary-worker failed: %v", err)
 	}

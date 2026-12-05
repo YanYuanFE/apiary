@@ -40,12 +40,36 @@ type EgressGate struct {
 	activeConns map[net.Conn]struct{}
 }
 
+const DirectProxySentinel = "direct://"
+
 // NewEgressGate creates a gate that starts CLOSED (fail-closed) until explicitly opened.
+// Passing DirectProxySentinel ("direct://") enables direct IPv4-TCP/DoH egress for providers
+// that do not mandate a proxy while still enforcing ValidateTarget and gate open/close semantics.
 func NewEgressGate(rawProxyURL, dohURL string) (*EgressGate, error) {
-	if strings.TrimSpace(rawProxyURL) == "" {
+	trimmed := strings.TrimSpace(rawProxyURL)
+	if trimmed == "" {
 		return nil, errors.New("proxyURL is required")
 	}
-	pu, err := url.Parse(strings.TrimSpace(rawProxyURL))
+	if dohURL == "" {
+		dohURL = "https://cloudflare-dns.com/dns-query"
+	}
+	if strings.EqualFold(trimmed, DirectProxySentinel) {
+		return &EgressGate{
+			open:        false,
+			closeReason: "initial fail-closed state",
+			proxyURL:    nil,
+			dohURL:      dohURL,
+			httpClient: &http.Client{
+				Timeout: 10 * time.Second,
+				Transport: &http.Transport{
+					DisableKeepAlives:   true,
+					TLSHandshakeTimeout: 8 * time.Second,
+				},
+			},
+			activeConns: make(map[net.Conn]struct{}),
+		}, nil
+	}
+	pu, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("parse proxyURL: %w", err)
 	}
@@ -159,7 +183,9 @@ func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net
 
 	var conn net.Conn
 	var err error
-	if strings.EqualFold(pu.Scheme, "socks5") || strings.EqualFold(pu.Scheme, "socks5h") {
+	if pu == nil {
+		conn, err = (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp4", addr)
+	} else if strings.EqualFold(pu.Scheme, "socks5") || strings.EqualFold(pu.Scheme, "socks5h") {
 		conn, err = dialSOCKS5(ctx, pu, addr)
 	} else {
 		conn, err = dialHTTPConnect(ctx, pu, addr)

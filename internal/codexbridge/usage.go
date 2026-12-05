@@ -1,0 +1,244 @@
+package codexbridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+// whamUsageURL derives https://chatgpt.com/backend-api/wham/usage from CodexBaseURL
+// (https://chatgpt.com/backend-api/codex -> https://chatgpt.com/backend-api/wham/usage).
+func whamUsageURL(codexBase string) string {
+	base := strings.TrimRight(codexBase, "/")
+	if prefix, ok := strings.CutSuffix(base, "/codex"); ok {
+		return prefix + "/wham/usage"
+	}
+	return base + "/wham/usage"
+}
+
+// FetchUsage actively queries ChatGPT's /backend-api/wham/usage endpoint using Codex headers.
+func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.UsageReport, int, error) {
+	cfg.normalize()
+	tok, accountID, err := tm.Token(ctx, false)
+	if err != nil {
+		return nil, http.StatusUnauthorized, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, whamUsageURL(cfg.CodexBaseURL), nil)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if accountID != "" {
+		req.Header.Set("chatgpt-account-id", accountID)
+	}
+	req.Header.Set("Accept", "application/json")
+	ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+
+	resp, err := cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("fetch wham usage: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, fmt.Errorf("wham usage HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	rep, err := ParseWhamUsageJSON(body, time.Now().UTC())
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	return rep, http.StatusOK, nil
+}
+
+// ParseWhamUsageJSON parses /backend-api/wham/usage into a canonical provider.UsageReport.
+func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error) {
+	var data struct {
+		RateLimit *struct {
+			PrimaryWindow   *whamWindow `json:"primary_window"`
+			SecondaryWindow *whamWindow `json:"secondary_window"`
+		} `json:"rate_limit"`
+		Credits *struct {
+			HasCredits bool   `json:"has_credits"`
+			Unlimited  bool   `json:"unlimited"`
+			Balance    any    `json:"balance"`
+		} `json:"credits"`
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("decode wham usage: %w", err)
+	}
+
+	rep := &provider.UsageReport{
+		UsageScope: "full",
+		Windows:    []provider.UsageWindow{},
+	}
+	if data.Credits != nil {
+		rep.HasCredits = data.Credits.HasCredits
+		rep.Unlimited = data.Credits.Unlimited
+		if data.Credits.Balance != nil {
+			rep.CreditsBalance = fmt.Sprint(data.Credits.Balance)
+		}
+	}
+	if data.RateLimit != nil {
+		if w := data.RateLimit.PrimaryWindow; w != nil {
+			addWhamWindow(rep, "Current session", "5h", w, now)
+		}
+		if w := data.RateLimit.SecondaryWindow; w != nil {
+			addWhamWindow(rep, "Current week", "7d", w, now)
+		}
+	}
+	return rep, nil
+}
+
+type whamWindow struct {
+	UsedPercent       float64 `json:"used_percent"`
+	LimitWindowSecs   int64   `json:"limit_window_seconds"`
+	ResetAfterSeconds int64   `json:"reset_after_seconds"`
+	ResetAt           int64   `json:"reset_at"`
+}
+
+func addWhamWindow(rep *provider.UsageReport, name, defaultKey string, w *whamWindow, now time.Time) {
+	span := w.LimitWindowSecs
+	key := defaultKey
+	if span >= 24*3600 {
+		key = "7d"
+	} else if span > 0 {
+		key = "5h"
+	}
+	var resetsAt string
+	if w.ResetAt > 0 {
+		resetsAt = time.Unix(w.ResetAt, 0).UTC().Format(time.RFC3339)
+	} else if w.ResetAfterSeconds > 0 {
+		resetsAt = now.Add(time.Duration(w.ResetAfterSeconds) * time.Second).UTC().Format(time.RFC3339)
+	}
+	rep.Windows = append(rep.Windows, provider.UsageWindow{
+		Name:        name,
+		Key:         key,
+		Utilization: w.UsedPercent,
+		SpanSeconds: span,
+		ResetsAt:    resetsAt,
+	})
+	if key == "7d" {
+		rep.Quota7dUsedPct = w.UsedPercent
+		rep.Reset7dAt = resetsAt
+	} else {
+		rep.Quota5hUsedPct = w.UsedPercent
+		rep.Reset5hAt = resetsAt
+	}
+}
+
+// ParseCodexLimitHeaders extracts passive real-time rate-limit windows and credits from
+// ChatGPT Codex response headers (x-codex-primary-*, x-codex-secondary-*, x-codex-credits-*).
+func ParseCodexLimitHeaders(h http.Header, now time.Time) *provider.UsageReport {
+	var rep provider.UsageReport
+	rep.UsageScope = "full"
+	found := false
+
+	parseWin := func(prefix, name, defaultKey string) {
+		usedStr := strings.TrimSpace(h.Get(prefix + "-used-percent"))
+		if usedStr == "" {
+			return
+		}
+		used, err := strconv.ParseFloat(usedStr, 64)
+		if err != nil {
+			return
+		}
+		found = true
+		var span int64
+		if mins, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-window-minutes")), 10, 64); err == nil && mins > 0 {
+			span = mins * 60
+		}
+		var resetsAt string
+		if after, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-reset-after-seconds")), 10, 64); err == nil && after > 0 {
+			resetsAt = now.Add(time.Duration(after) * time.Second).UTC().Format(time.RFC3339)
+		} else if ts, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-reset-at")), 10, 64); err == nil && ts > 0 {
+			resetsAt = time.Unix(ts, 0).UTC().Format(time.RFC3339)
+		}
+		key := defaultKey
+		if span >= 24*3600 {
+			key = "7d"
+		} else if span > 0 {
+			key = "5h"
+		}
+		rep.Windows = append(rep.Windows, provider.UsageWindow{
+			Name:        name,
+			Key:         key,
+			Utilization: used,
+			SpanSeconds: span,
+			ResetsAt:    resetsAt,
+		})
+		if key == "7d" {
+			rep.Quota7dUsedPct = used
+			rep.Reset7dAt = resetsAt
+		} else {
+			rep.Quota5hUsedPct = used
+			rep.Reset5hAt = resetsAt
+		}
+	}
+
+	parseWin("X-Codex-Primary", "Current session", "5h")
+	parseWin("X-Codex-Secondary", "Current week", "7d")
+
+	if v := strings.TrimSpace(h.Get("X-Codex-Credits-Has-Credits")); v != "" {
+		rep.HasCredits = strings.EqualFold(v, "true") || v == "1"
+		found = true
+	}
+	if v := strings.TrimSpace(h.Get("X-Codex-Credits-Unlimited")); v != "" {
+		rep.Unlimited = strings.EqualFold(v, "true") || v == "1"
+		found = true
+	}
+	if v := strings.TrimSpace(h.Get("X-Codex-Credits-Balance")); v != "" {
+		rep.CreditsBalance = v
+		found = true
+	}
+	if !found {
+		return nil
+	}
+	return &rep
+}
+
+// ParseCodexRateLimitEvent extracts passive windows from a `codex.rate_limits` SSE data payload.
+func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport {
+	var ev struct {
+		Type       string `json:"type"`
+		RateLimits *struct {
+			Primary   *whamWindow `json:"primary"`
+			Secondary *whamWindow `json:"secondary"`
+			Credits   *struct {
+				HasCredits bool `json:"has_credits"`
+				Unlimited  bool `json:"unlimited"`
+				Balance    any  `json:"balance"`
+			} `json:"credits"`
+		} `json:"rate_limits"`
+	}
+	if json.Unmarshal(data, &ev) != nil || ev.RateLimits == nil {
+		return nil
+	}
+	rep := &provider.UsageReport{
+		UsageScope: "full",
+		Windows:    []provider.UsageWindow{},
+	}
+	if ev.RateLimits.Primary != nil {
+		addWhamWindow(rep, "Current session", "5h", ev.RateLimits.Primary, now)
+	}
+	if ev.RateLimits.Secondary != nil {
+		addWhamWindow(rep, "Current week", "7d", ev.RateLimits.Secondary, now)
+	}
+	if ev.RateLimits.Credits != nil {
+		rep.HasCredits = ev.RateLimits.Credits.HasCredits
+		rep.Unlimited = ev.RateLimits.Credits.Unlimited
+		if ev.RateLimits.Credits.Balance != nil {
+			rep.CreditsBalance = fmt.Sprint(ev.RateLimits.Credits.Balance)
+		}
+	}
+	if len(rep.Windows) == 0 && !rep.HasCredits && !rep.Unlimited {
+		return nil
+	}
+	return rep
+}

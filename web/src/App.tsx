@@ -147,6 +147,10 @@ function providerLabel(provider: string): string {
       return "Claude Code";
     case "codex":
       return "OpenAI Codex";
+    case "grok":
+      return "Grok Build";
+    case "agy":
+      return "Antigravity TUI";
     case "gemini":
       return "Google Gemini";
     default:
@@ -295,6 +299,7 @@ interface GuardConfigData {
 }
 
 interface StagedRuntime {
+  tool?: string;
   version: string;
   abi: string;
   sha256?: string;
@@ -517,8 +522,9 @@ export function App() {
   const [guardFormKey, setGuardFormKey] = useState("");
   const [guardTesting, setGuardTesting] = useState(false);
   const [runtimeDialogOpen, setRuntimeDialogOpen] = useState(false);
+  const [newRuntimeTool, setNewRuntimeTool] = useState("claude");
   const [newRuntimeVersion, setNewRuntimeVersion] = useState("latest");
-  const [newRuntimeAbi, setNewRuntimeAbi] = useState("linux-x64");
+  const [newRuntimeAbi, setNewRuntimeAbi] = useState("auto");
   const [resetTarget, setResetTarget] = useState<HiveAccount | null>(null);
   const [resetNewEgress, setResetNewEgress] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -527,6 +533,7 @@ export function App() {
   const [authTargetId, setAuthTargetId] = useState<string | null>(null);
   const [authTab, setAuthTab] = useState<"oauth" | "import">("oauth");
   const [authUrl, setAuthUrl] = useState("");
+  const [authUserCode, setAuthUserCode] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [authCredJson, setAuthCredJson] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
@@ -962,10 +969,14 @@ export function App() {
     }
   }
 
+  const authTargetProvider =
+    hives.find((h) => h.id === authTargetId)?.provider ?? "claude_code";
+
   function openAuthDialog(id: string) {
     setAuthTargetId(id);
     setAuthTab("oauth");
     setAuthUrl("");
+    setAuthUserCode("");
     setAuthCode("");
     setAuthCredJson("");
     setAuthError("");
@@ -977,14 +988,23 @@ export function App() {
     setAuthBusy(true);
     setAuthError("");
     try {
-      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/start`, {
-        method: "POST",
-      });
-      const data = (await res.json().catch(() => ({}))) as { auth_url?: string; error?: string };
-      if (!res.ok || !data.auth_url) {
+      const isClaude = authTargetProvider === "claude_code";
+      const endpoint = isClaude
+        ? `/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/start`
+        : `/api/v1/hives/${encodeURIComponent(authTargetId)}/device-auth`;
+      const res = await fetch(endpoint, { method: "POST" });
+      const data = (await res.json().catch(() => ({}))) as {
+        auth_url?: string;
+        verification_url?: string;
+        user_code?: string;
+        error?: string;
+      };
+      const url = data.auth_url ?? data.verification_url;
+      if (!res.ok || !url) {
         setAuthError(data.error ?? "获取授权链接失败。");
       } else {
-        setAuthUrl(data.auth_url);
+        setAuthUrl(url);
+        setAuthUserCode(data.user_code ?? "");
         setCopiedAuthUrl(false);
       }
     } catch {
@@ -999,7 +1019,11 @@ export function App() {
     setAuthBusy(true);
     setAuthError("");
     try {
-      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/complete`, {
+      const endpoint =
+        authTargetProvider === "claude_code"
+          ? `/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/complete`
+          : `/api/v1/hives/${encodeURIComponent(authTargetId)}/device-auth-complete`;
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: authCode.trim() }),
@@ -1008,7 +1032,7 @@ export function App() {
       if (!res.ok) {
         setAuthError(data.error ?? "提交授权码失败。");
       } else {
-        toast.success(`实例 ${authTargetId} 授权成功，已进入出口体检阶段。`);
+        toast.success(`实例 ${authTargetId} 授权成功。`);
         setAuthTargetId(null);
         await refreshAll();
       }
@@ -1024,16 +1048,24 @@ export function App() {
     setAuthBusy(true);
     setAuthError("");
     try {
-      const res = await fetch(`/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/import`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ credentials_json: authCredJson.trim() }),
-      });
+      const isClaude = authTargetProvider === "claude_code";
+      const res = await fetch(
+        isClaude
+          ? `/api/v1/hives/${encodeURIComponent(authTargetId)}/auth/import`
+          : `/api/v1/hives/${encodeURIComponent(authTargetId)}/credentials-import`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: isClaude
+            ? JSON.stringify({ credentials_json: authCredJson.trim() })
+            : authCredJson.trim(),
+        },
+      );
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setAuthError(data.error ?? "导入凭据失败。");
       } else {
-        toast.success(`实例 ${authTargetId} 凭据已以 0600 权限落盘至独立数据卷，已进入出口体检阶段。`);
+        toast.success(`实例 ${authTargetId} 凭据已安全导入。`);
         setAuthTargetId(null);
         await refreshAll();
       }
@@ -1261,7 +1293,7 @@ export function App() {
         body: JSON.stringify({
           id,
           name: newKeyName.trim(),
-          allowed_providers: ["claude_code"],
+          allowed_providers: ["claude_code", "codex", "grok", "agy"],
           rpm_limit: 120,
           concurrency_limit: 20,
         }),
@@ -1312,8 +1344,10 @@ export function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          tool: newRuntimeTool,
           version: newRuntimeVersion.trim() || "latest",
           abi: newRuntimeAbi,
+          activate: true,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -1322,13 +1356,54 @@ export function App() {
       };
       if (res.ok && data.staged) {
         setRuntimeDialogOpen(false);
-        toast.success(`已下载并校验官方 Claude Code ${data.staged.version} (${data.staged.abi})。`);
+        toast.success(
+          `已下载并设为默认：${data.staged.tool ?? newRuntimeTool} ${data.staged.version} (${data.staged.abi})，点击「生效并重启」即可切到运行中实例。`,
+        );
         await refreshAll();
       } else {
         toast.error(data.error ?? "拉取官方运行时失败。");
       }
     } catch {
       toast.error("网络请求失败，无法拉取官方运行时。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleActivateRuntime(tool: string, version: string, rollingRestart: boolean) {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/runtimes/activate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tool: tool || "claude",
+          version,
+          rolling_restart: rollingRestart,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        restarted_ids?: string[];
+        failed?: Record<string, string>;
+        error?: string;
+      };
+      if (res.ok) {
+        if (rollingRestart) {
+          const okCount = data.restarted_ids?.length ?? 0;
+          const failCount = Object.keys(data.failed ?? {}).length;
+          toast.success(
+            `已切换默认版本为 ${tool || "claude"} ${version}（已滚动重启 ${okCount} 个实例${failCount > 0 ? `，失败 ${failCount} 个` : ""}）。`,
+          );
+        } else {
+          toast.success(`已将 ${tool || "claude"} ${version} 设为默认生效版本（重启或新建实例生效）。`);
+        }
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "切换默认版本失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法切换默认版本。");
     } finally {
       setSubmitting(false);
     }
@@ -1659,8 +1734,14 @@ export function App() {
                             <SelectItem value="claude_code">
                               Claude Code（Anthropic Pro / Max 订阅）
                             </SelectItem>
-                            <SelectItem value="codex" disabled>
-                              OpenAI Codex（ChatGPT Plus / Pro，即将支持）
+                            <SelectItem value="codex">
+                              OpenAI Codex（ChatGPT Plus / Pro 订阅）
+                            </SelectItem>
+                            <SelectItem value="grok">
+                              Grok Build（SuperGrok / X Premium+ 订阅）
+                            </SelectItem>
+                            <SelectItem value="agy">
+                              Antigravity TUI（Google agy 交互订阅）
                             </SelectItem>
                             <SelectItem value="gemini" disabled>
                               Google Gemini CLI（即将支持）
@@ -2020,31 +2101,60 @@ export function App() {
                   </DialogTrigger>
                   <DialogContent>
                     <DialogHeader>
-                      <DialogTitle>拉取官方 Claude Code 二进制</DialogTitle>
+                      <DialogTitle>拉取官方 CLI 运行时二进制</DialogTitle>
                       <DialogDescription>
-                        从 Anthropic 官方发布通道下载并校验 SHA-256，原子落盘至只读挂载父目录。
+                        从官方发布通道下载并校验后原子落盘至只读挂载父目录，并自动设为默认版本。
                       </DialogDescription>
                     </DialogHeader>
                     <div className="space-y-3 py-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[13px] font-medium">CLI 工具</label>
+                        <Select value={newRuntimeTool} onValueChange={setNewRuntimeTool}>
+                          <SelectTrigger>
+                            <SelectValue placeholder="选择 CLI 工具" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="claude">Claude Code (claude)</SelectItem>
+                            <SelectItem value="grok">Grok Build Native (grok)</SelectItem>
+                            <SelectItem value="agy">Antigravity CLI (agy)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
                       <div className="space-y-1.5">
                         <label className="text-[13px] font-medium">版本号</label>
                         <Input
                           value={newRuntimeVersion}
                           onChange={(e) => setNewRuntimeVersion(e.target.value)}
                           placeholder="latest 或指定版本号如 2.1.333"
+                          disabled={newRuntimeTool === "grok"}
                         />
                       </div>
-                      <div className="space-y-1.5">
-                        <label className="text-[13px] font-medium">目标容器 ABI</label>
-                        <Select value={newRuntimeAbi} onValueChange={setNewRuntimeAbi}>
-                          <SelectTrigger>
-                            <SelectValue placeholder="选择目标容器 ABI" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="linux-x64">linux-x64 (Debian 13 glibc)</SelectItem>
-                            <SelectItem value="linux-arm64">linux-arm64 (Debian 13 glibc)</SelectItem>
-                          </SelectContent>
-                        </Select>
+                      <div className="rounded-md border border-[var(--border)] bg-[var(--muted)]/40 px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
+                        将自动匹配当前服务器容器架构：
+                        <span className="ml-1 font-mono font-medium text-[var(--foreground)]">
+                          {newRuntimeAbi === "auto"
+                            ? runtimes?.default_abi || "linux-x64"
+                            : newRuntimeAbi}
+                        </span>
+                        <details className="mt-2">
+                          <summary className="cursor-pointer select-none text-[12px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                            高级选项：手动指定架构
+                          </summary>
+                          <div className="mt-2">
+                            <Select value={newRuntimeAbi} onValueChange={setNewRuntimeAbi}>
+                              <SelectTrigger>
+                                <SelectValue placeholder="自动匹配当前服务器架构" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="auto">
+                                  自动匹配（{runtimes?.default_abi || "linux-x64"}）
+                                </SelectItem>
+                                <SelectItem value="linux-x64">linux-x64 (x86_64 / AMD64)</SelectItem>
+                                <SelectItem value="linux-arm64">linux-arm64 (ARM64)</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </details>
                       </div>
                     </div>
                     <DialogFooter>
@@ -2823,36 +2933,62 @@ export function App() {
                       <TableHead>文件大小</TableHead>
                       <TableHead>落盘时间</TableHead>
                       <TableHead>状态</TableHead>
+                      <TableHead className="text-right">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {(runtimes?.items ?? []).map((rt) => (
-                      <TableRow key={rt.version}>
-                        <TableCell className="font-mono text-[13px] font-medium">
-                          claude {rt.version}
-                        </TableCell>
-                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
-                          {rt.abi}
-                        </TableCell>
-                        <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
-                          {rt.container_path}
-                        </TableCell>
-                        <TableCell className="tabular-nums text-[var(--muted-foreground)]">
-                          {(rt.size_bytes / (1024 * 1024)).toFixed(1)} MB
-                        </TableCell>
-                        <TableCell className="tabular-nums text-[13px] text-[var(--muted-foreground)]">
-                          {rt.modified_at.replace("T", " ").replace("Z", " UTC")}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={rt.active ? "success" : "neutral"}>
-                            {rt.active ? "生效中" : "已就绪"}
-                          </Badge>
-                        </TableCell>
-                      </TableRow>
-                    ))}
+                    {(runtimes?.items ?? []).map((rt) => {
+                      const toolName = rt.tool || "claude";
+                      return (
+                        <TableRow key={`${toolName}-${rt.version}`}>
+                          <TableCell className="font-mono text-[13px] font-medium">
+                            {toolName} {rt.version}
+                          </TableCell>
+                          <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                            {rt.abi}
+                          </TableCell>
+                          <TableCell className="font-mono text-[13px] text-[var(--muted-foreground)]">
+                            {rt.container_path}
+                          </TableCell>
+                          <TableCell className="tabular-nums text-[var(--muted-foreground)]">
+                            {(rt.size_bytes / (1024 * 1024)).toFixed(1)} MB
+                          </TableCell>
+                          <TableCell className="tabular-nums text-[13px] text-[var(--muted-foreground)]">
+                            {rt.modified_at.replace("T", " ").replace("Z", " UTC")}
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant={rt.active ? "success" : "neutral"}>
+                              {rt.active ? "默认生效" : "已就绪"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex justify-end gap-2">
+                              {!rt.active && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={submitting}
+                                  onClick={() => void handleActivateRuntime(toolName, rt.version, false)}
+                                >
+                                  设为默认
+                                </Button>
+                              )}
+                              <Button
+                                variant="accent"
+                                size="sm"
+                                disabled={submitting}
+                                onClick={() => void handleActivateRuntime(toolName, rt.version, true)}
+                              >
+                                {rt.active ? "滚动重启实例" : "生效并重启"}
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                     {(runtimes?.items ?? []).length === 0 && (
                       <TableRow>
-                        <TableCell colSpan={6} className="py-10 text-center text-[var(--muted-foreground)]">
+                        <TableCell colSpan={7} className="py-10 text-center text-[var(--muted-foreground)]">
                           宿主机尚未落盘官方 CLI 版本，点击右上角「拉取官方版本」下载并校验。
                         </TableCell>
                       </TableRow>
@@ -3127,7 +3263,13 @@ export function App() {
               {!authUrl ? (
                 <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/50 p-4 text-[13px] text-[var(--muted-foreground)]">
                   <p>
-                    点击下方按钮将在该实例独立目录中启动官方 claude auth login，并生成授权链接。
+                    {authTargetProvider === "codex"
+                      ? "点击下方按钮将通过该实例绑定出口发起 OpenAI Codex 设备码授权。"
+                      : authTargetProvider === "grok"
+                        ? "点击下方按钮将通过该实例绑定出口启动官方 grok login 并生成授权链接。"
+                        : authTargetProvider === "agy"
+                          ? "点击下方按钮将通过该实例绑定出口启动官方 agy acp --login 并生成 Google 授权链接。"
+                          : "点击下方按钮将在该实例独立目录中启动官方 claude auth login，并生成授权链接。"}
                   </p>
                   <Button
                     variant="accent"
@@ -3161,23 +3303,41 @@ export function App() {
                       </Button>
                     )}
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="text-[13px] font-medium">
-                      粘贴授权码或回调链接
-                    </label>
-                    <Input
-                      value={authCode}
-                      onChange={(e) => setAuthCode(e.target.value)}
-                      placeholder="粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
-                    />
-                  </div>
+                  {authUserCode && (
+                    <div className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--muted)]/50 px-3 py-2 text-[13px]">
+                      <span className="text-[var(--muted-foreground)]">设备验证码（User Code）</span>
+                      <span className="font-mono text-[15px] font-semibold tracking-wider text-[var(--foreground)]">
+                        {authUserCode}
+                      </span>
+                    </div>
+                  )}
+                  {authTargetProvider === "codex" || authTargetProvider === "grok" ? (
+                    <p className="text-[12px] text-[var(--muted-foreground)]">
+                      请在浏览器打开上方链接完成登录，后台正在自动轮询状态，成功后实例将自动就绪。
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <label className="text-[13px] font-medium">
+                        粘贴授权码或回调链接
+                      </label>
+                      <Input
+                        value={authCode}
+                        onChange={(e) => setAuthCode(e.target.value)}
+                        placeholder={
+                          authTargetProvider === "agy"
+                            ? "粘贴 Google 页面显示的授权码"
+                            : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
               )}
               <DialogFooter>
                 <Button variant="outline" onClick={closeAuthDialog}>
-                  取消
+                  {authTargetProvider === "codex" || authTargetProvider === "grok" ? "关闭" : "取消"}
                 </Button>
-                {authUrl && (
+                {authUrl && authTargetProvider !== "codex" && authTargetProvider !== "grok" && (
                   <Button
                     variant="accent"
                     disabled={authBusy || !authCode.trim()}
@@ -3192,7 +3352,13 @@ export function App() {
             <div className="space-y-3">
               <div className="space-y-1.5">
                 <label className="text-[13px] font-medium">
-                  粘贴 ~/.claude/.credentials.json 内容
+                  {authTargetProvider === "codex"
+                    ? "粘贴 ~/.codex/auth.json 内容"
+                    : authTargetProvider === "grok"
+                      ? "粘贴 ~/.grok/auth.json 内容"
+                      : authTargetProvider === "agy"
+                        ? "粘贴 antigravity-oauth-token 凭据内容"
+                        : "粘贴 ~/.claude/.credentials.json 内容"}
                 </label>
                 <textarea
                   rows={6}

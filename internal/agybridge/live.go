@@ -1,0 +1,300 @@
+package agybridge
+
+import (
+	"database/sql"
+	"encoding/binary"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	stepTypePlannerResponse = 15
+	stepStatusStreaming     = 8
+	stepStatusCompleted     = 3
+)
+
+// LiveStep represents the latest model response row read from agy's conversations/<id>.db.
+type LiveStep struct {
+	StepIndex int64
+	Status    int
+	Text      string
+	Thinking  string
+	Done      bool
+}
+
+// ConversationsDir returns the directory where agy writes per-conversation SQLite WAL databases.
+func ConversationsDir(homeDir string) string {
+	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversations")
+}
+
+// SnapshotConversationDBs returns the set of existing *.db paths before a new agy turn starts.
+func SnapshotConversationDBs(homeDir string) map[string]bool {
+	out := make(map[string]bool)
+	entries, err := os.ReadDir(ConversationsDir(homeDir))
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".db") {
+			out[filepath.Join(ConversationsDir(homeDir), e.Name())] = true
+		}
+	}
+	return out
+}
+
+// ConversationDBPath returns the exact SQLite DB path for a known conversation ID.
+func ConversationDBPath(homeDir, convID string) string {
+	convID = strings.TrimSpace(convID)
+	if convID == "" || strings.ContainsAny(convID, "/\\") || strings.Contains(convID, "..") {
+		return ""
+	}
+	return filepath.Join(ConversationsDir(homeDir), convID+".db")
+}
+
+// ConversationWorkspace reads the workspace path bound to a conversation DB from
+// trajectory_metadata_blob (id='main', protobuf field 7, aligned with opencode-agy-tui-auth live.mjs).
+func ConversationWorkspace(dbPath string) string {
+	if dbPath == "" {
+		return ""
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=50")
+	if err != nil {
+		return ""
+	}
+	defer db.Close()
+
+	var data []byte
+	if err := db.QueryRow(`SELECT data FROM trajectory_metadata_blob WHERE id = 'main'`).Scan(&data); err != nil || len(data) == 0 {
+		return ""
+	}
+	for _, f := range parseProtoFields(data) {
+		if f.num == 7 && f.wire == 2 && utf8.Valid(f.bytes) {
+			raw := strings.TrimSpace(string(f.bytes))
+			if strings.HasPrefix(raw, "file://") {
+				if u, uerr := url.Parse(raw); uerr == nil && u.Path != "" {
+					return filepath.Clean(u.Path)
+				}
+			}
+			return filepath.Clean(raw)
+		}
+	}
+	return ""
+}
+
+// EncodeTrajectoryMetadata builds a protobuf trajectory_metadata_blob payload containing
+// the workspace file:// URI in field 7 (matching agy 1.5.20+).
+func EncodeTrajectoryMetadata(workDir string) []byte {
+	clean := filepath.Clean(workDir)
+	uri := "file://" + clean
+	return appendProtoBytes(nil, 7, []byte(uri))
+}
+
+// FindConversationDBForWorkspace scans conversations/*.db for a newly created DB (not in knownDBs)
+// whose trajectory_metadata_blob workspace strictly matches workDir.
+// Never falls back to guessing by mtime across concurrent turns.
+func FindConversationDBForWorkspace(homeDir, workDir string, knownDBs map[string]bool) string {
+	target := filepath.Clean(workDir)
+	if target == "" || target == "." {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(target); err == nil {
+		target = filepath.Clean(real)
+	}
+	entries, err := os.ReadDir(ConversationsDir(homeDir))
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") {
+			continue
+		}
+		p := filepath.Join(ConversationsDir(homeDir), e.Name())
+		if knownDBs != nil && knownDBs[p] {
+			continue
+		}
+		ws := ConversationWorkspace(p)
+		if ws == "" {
+			continue
+		}
+		if realWS, err := filepath.EvalSymlinks(ws); err == nil {
+			ws = filepath.Clean(realWS)
+		}
+		if ws == target {
+			return p
+		}
+	}
+	return ""
+}
+
+// LastStepIndex returns the highest step idx currently committed in dbPath, or (-1, true)
+// when the steps table is empty. Returns (0, false) if the DB exists but cannot be read yet.
+func LastStepIndex(dbPath string) (int64, bool) {
+	if dbPath == "" {
+		return -1, false
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return -1, true
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=50")
+	if err != nil {
+		return 0, false
+	}
+	defer db.Close()
+
+	var maxIdx sql.NullInt64
+	if err := db.QueryRow(`SELECT max(idx) FROM steps`).Scan(&maxIdx); err != nil {
+		return 0, false
+	}
+	if !maxIdx.Valid {
+		return -1, true
+	}
+	return maxIdx.Int64, true
+}
+
+// ReadLiveReply opens agy's conversation SQLite DB strictly read-only and extracts the latest
+// PLANNER_RESPONSE (step_type=15) row strictly after minStepIndex.
+// Text is decoded from protobuf field 20 -> subfield 1; thinking from field 20 -> subfield 3.
+func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
+	if dbPath == "" {
+		return nil, nil
+	}
+	dsn := "file:" + dbPath + "?mode=ro&_busy_timeout=50"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	rows, err := db.Query(
+		`SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
+		stepTypePlannerResponse, minStepIndex,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		return nil, nil
+	}
+	var idx int64
+	var status int
+	var payload []byte
+	if err := rows.Scan(&idx, &status, &payload); err != nil {
+		return nil, err
+	}
+	text, thinking := decodePlannerPayload(payload)
+	return &LiveStep{
+		StepIndex: idx,
+		Status:    status,
+		Text:      text,
+		Thinking:  thinking,
+		Done:      status == stepStatusCompleted,
+	}, nil
+}
+
+// decodePlannerPayload decodes agy's PLANNER_RESPONSE protobuf wire bytes:
+//   - outer field 20 (length-delimited) -> inner field 1 (text), inner field 3 (thinking)
+func decodePlannerPayload(raw []byte) (text string, thinking string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var textParts, thinkParts []string
+	foundField20 := false
+
+	for _, f := range parseProtoFields(raw) {
+		if f.num == 20 && f.wire == 2 {
+			foundField20 = true
+			for _, sub := range parseProtoFields(f.bytes) {
+				if sub.wire != 2 || !utf8.Valid(sub.bytes) {
+					continue
+				}
+				switch sub.num {
+				case 1:
+					textParts = append(textParts, string(sub.bytes))
+				case 3:
+					thinkParts = append(thinkParts, string(sub.bytes))
+				}
+			}
+		}
+	}
+	if foundField20 {
+		return strings.Join(textParts, ""), strings.Join(thinkParts, "")
+	}
+	return "", ""
+}
+
+type protoField struct {
+	num   uint64
+	wire  uint64
+	bytes []byte
+}
+
+func parseProtoFields(data []byte) []protoField {
+	var out []protoField
+	i := 0
+	for i < len(data) {
+		tag, n := binary.Uvarint(data[i:])
+		if n <= 0 {
+			break
+		}
+		i += n
+		num := tag >> 3
+		wire := tag & 0x7
+		switch wire {
+		case 0: // varint
+			_, vn := binary.Uvarint(data[i:])
+			if vn <= 0 {
+				return out
+			}
+			i += vn
+		case 1: // 64-bit
+			if i+8 > len(data) {
+				return out
+			}
+			i += 8
+		case 2: // length-delimited
+			l, ln := binary.Uvarint(data[i:])
+			if ln <= 0 || i+ln+int(l) > len(data) {
+				return out
+			}
+			i += ln
+			out = append(out, protoField{num: num, wire: wire, bytes: data[i : i+int(l)]})
+			i += int(l)
+		case 5: // 32-bit
+			if i+4 > len(data) {
+				return out
+			}
+			i += 4
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+// EncodePlannerPayload constructs a valid agy PLANNER_RESPONSE protobuf payload (field 20 -> 1/3).
+func EncodePlannerPayload(text, thinking string) []byte {
+	var inner []byte
+	if text != "" {
+		inner = appendProtoBytes(inner, 1, []byte(text))
+	}
+	if thinking != "" {
+		inner = appendProtoBytes(inner, 3, []byte(thinking))
+	}
+	if len(inner) == 0 {
+		return nil
+	}
+	return appendProtoBytes(nil, 20, inner)
+}
+
+func appendProtoBytes(dst []byte, fieldNum uint64, val []byte) []byte {
+	dst = binary.AppendUvarint(dst, (fieldNum<<3)|2)
+	dst = binary.AppendUvarint(dst, uint64(len(val)))
+	return append(dst, val...)
+}

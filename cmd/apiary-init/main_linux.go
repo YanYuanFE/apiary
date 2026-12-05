@@ -147,6 +147,11 @@ func main() {
 func prepareContainerIdentityAndDirs(user string, uid int, gatewayIP string) error {
 	homeDir := "/home/" + user
 	claudeDir := filepath.Join(homeDir, ".claude")
+	volDir := strings.TrimSpace(os.Getenv("APIARY_VOLUME_DIR"))
+	if volDir == "" {
+		volDir = claudeDir
+	}
+	prov := strings.ToLower(strings.TrimSpace(os.Getenv("APIARY_PROVIDER")))
 
 	// 1. Ensure /etc/resolv.conf points exclusively to our gated virtual gateway DNS.
 	resolvLine := "nameserver " + gatewayIP + "\n"
@@ -186,7 +191,11 @@ func prepareContainerIdentityAndDirs(user string, uid int, gatewayIP string) err
 
 	// 3. Prepare directories with uid:0 and 02770 (setgid) so both container non-root uid
 	// and host apiary-server (mapped to container 0:0 in Rootless Docker) have clean access.
-	for _, dir := range []string{homeDir, claudeDir, "/run/apiary"} {
+	dirs := []string{homeDir, volDir, "/run/apiary"}
+	if volDir != claudeDir && (prov == "" || prov == "claude_code") {
+		dirs = append(dirs, claudeDir)
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o770); err != nil {
 			return fmt.Errorf("mkdir %s: %w", dir, err)
 		}
@@ -194,8 +203,9 @@ func prepareContainerIdentityAndDirs(user string, uid int, gatewayIP string) err
 		_ = os.Chmod(dir, 0o2770|fs.ModeSetgid)
 	}
 
-	// Adjust any pre-imported files under ~/.claude (e.g. .credentials.json) to uid:0 0660.
-	_ = filepath.WalkDir(claudeDir, func(path string, d fs.DirEntry, err error) error {
+	// Adjust any pre-imported files under the mounted provider volume (e.g. .credentials.json,
+	// auth.json, antigravity-oauth-token) to uid:0 0660 so the unprivileged worker can read them.
+	_ = filepath.WalkDir(volDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -208,15 +218,17 @@ func prepareContainerIdentityAndDirs(user string, uid int, gatewayIP string) err
 		return nil
 	})
 
-	// 4. Pre-seed ~/.claude.json onboarding/permissions state so interactive TUI never blocks on first-run wizard.
-	for _, statePath := range []string{
-		filepath.Join(homeDir, ".claude.json"),
-		filepath.Join(claudeDir, ".claude.json"),
-	} {
-		if _, err := os.Stat(statePath); errors.Is(err, os.ErrNotExist) {
-			seed := []byte(`{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true,"theme":"dark"}`)
-			if err := os.WriteFile(statePath, seed, 0o660); err == nil {
-				_ = os.Chown(statePath, uid, 0)
+	// 4. For Claude Code pods, pre-seed ~/.claude.json onboarding/permissions state so interactive TUI never blocks.
+	if prov == "" || prov == "claude_code" {
+		for _, statePath := range []string{
+			filepath.Join(homeDir, ".claude.json"),
+			filepath.Join(claudeDir, ".claude.json"),
+		} {
+			if _, err := os.Stat(statePath); errors.Is(err, os.ErrNotExist) {
+				seed := []byte(`{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true,"theme":"dark"}`)
+				if err := os.WriteFile(statePath, seed, 0o660); err == nil {
+					_ = os.Chown(statePath, uid, 0)
+				}
 			}
 		}
 	}

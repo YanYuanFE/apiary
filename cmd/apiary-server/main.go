@@ -23,11 +23,14 @@ import (
 	"time"
 
 	apiary "github.com/apiary-dev/apiary"
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/authpool"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/crypto"
 	"github.com/apiary-dev/apiary/internal/egress"
 	"github.com/apiary-dev/apiary/internal/gateway"
+	"github.com/apiary-dev/apiary/internal/grokbridge"
 	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/identity"
@@ -120,6 +123,21 @@ func main() {
 	// Per-account operation mutex shared across pod start/stop, netd recovery, egress switch, and credential updates
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
+	var agyLoginSessions sync.Map // accountID -> *agybridge.LoginSession
+	markHiveAuthReady := func(ctx context.Context, accountID, actor, detail string) {
+		acc, err := st.GetHiveAccount(ctx, accountID)
+		if err != nil || acc == nil {
+			return
+		}
+		if acc.Status == hive.StatusNeedAuth || acc.Status == hive.StatusAuthExpired || acc.Status == hive.StatusProvisioning {
+			if err := st.TransitionHiveStatus(ctx, accountID, hive.StatusProbeEgress, actor, detail); err != nil {
+				log.Printf("transition %s -> PROBE_EGRESS warning: %v", accountID, err)
+			}
+		}
+		if err := st.TransitionHiveStatus(ctx, accountID, hive.StatusReady, actor, detail); err != nil {
+			log.Printf("transition %s -> READY warning: %v", accountID, err)
+		}
+	}
 	lockAccountOp := func(accountID string) func() {
 		v, _ := accountOpLocks.LoadOrStore(accountID, &sync.Mutex{})
 		mu := v.(*sync.Mutex)
@@ -127,25 +145,33 @@ func main() {
 		return mu.Unlock
 	}
 
+	hasRequiredEgress := func(acc store.HiveAccount) bool {
+		return strings.TrimSpace(acc.EgressNodeID) != "" || !provider.RequiresEgressProxy(acc.Provider)
+	}
+
 	ensureHiveNetworkLocked := func(ctx context.Context, acc *store.HiveAccount) (*identity.Identity, *netstack.HiveNetworkStatus, error) {
-		if acc.EgressNodeID == "" {
+		if acc.EgressNodeID == "" && provider.RequiresEgressProxy(acc.Provider) {
 			return nil, nil, errors.New("请先为该实例绑定出口代理节点")
 		}
 		id, err := st.GetLatestHiveIdentity(ctx, acc.ID)
 		if err != nil {
 			return nil, nil, errors.New("读取实例身份失败: " + err.Error())
 		}
-		if egNode, nerr := st.GetEgressNode(ctx, acc.EgressNodeID); nerr == nil && egNode != nil {
-			if strings.TrimSpace(egNode.Timezone) != "" {
-				id.Timezone = strings.TrimSpace(egNode.Timezone)
+		proxyURL := netstack.DirectProxySentinel
+		if acc.EgressNodeID != "" {
+			if egNode, nerr := st.GetEgressNode(ctx, acc.EgressNodeID); nerr == nil && egNode != nil {
+				if strings.TrimSpace(egNode.Timezone) != "" {
+					id.Timezone = strings.TrimSpace(egNode.Timezone)
+				}
+				if strings.TrimSpace(egNode.Lang) != "" {
+					id.Lang = strings.TrimSpace(egNode.Lang)
+				}
 			}
-			if strings.TrimSpace(egNode.Lang) != "" {
-				id.Lang = strings.TrimSpace(egNode.Lang)
+			resolved, rerr := egressMgr.ResolveProxyURL(ctx, acc.EgressNodeID)
+			if rerr != nil {
+				return nil, nil, errors.New("解析出口代理失败: " + rerr.Error())
 			}
-		}
-		proxyURL, err := egressMgr.ResolveProxyURL(ctx, acc.EgressNodeID)
-		if err != nil {
-			return nil, nil, errors.New("解析出口代理失败: " + err.Error())
+			proxyURL = resolved
 		}
 		netStatus, err := netdClient.CreateHive(ctx, netstack.HiveNetworkConfig{
 			AccountID:  acc.ID,
@@ -181,15 +207,29 @@ func main() {
 		workerSock := claudebridge.WorkerSocketPath(dataDir, accountID)
 		_ = os.MkdirAll(volDir, 0o770)
 		_ = os.MkdirAll(filepath.Dir(workerSock), 0o770)
-		containerClaudeBin := ""
-		if acc.RuntimeVersion != "" {
-			containerClaudeBin = apruntime.ContainerBinaryPath(acc.RuntimeVersion)
-		} else if staged, err := runtimeMgr.ListStaged(claudeBin); err == nil && len(staged) > 0 {
-			containerClaudeBin = staged[0].ContainerPath
-			for _, s := range staged {
-				if s.Active {
-					containerClaudeBin = s.ContainerPath
-					break
+		containerRuntimeBin := ""
+		toolName := "claude"
+		activeHostBin := claudeBin
+		switch acc.Provider {
+		case provider.ProviderGrok:
+			toolName = "grok"
+			activeHostBin = strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))
+		case provider.ProviderAgy:
+			toolName = "agy"
+			activeHostBin = strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
+		case provider.ProviderCodex:
+			toolName = ""
+		}
+		if toolName != "" {
+			if acc.RuntimeVersion != "" {
+				containerRuntimeBin = apruntime.ContainerToolBinaryPath(toolName, acc.RuntimeVersion)
+			} else if staged, err := runtimeMgr.ListStagedTool(toolName, activeHostBin); err == nil && len(staged) > 0 {
+				containerRuntimeBin = staged[0].ContainerPath
+				for _, s := range staged {
+					if s.Active {
+						containerRuntimeBin = s.ContainerPath
+						break
+					}
 				}
 			}
 		}
@@ -201,7 +241,8 @@ func main() {
 			FrameSock:    netStatus.FrameSock,
 			WorkerSock:   workerSock,
 			VolumeDir:    volDir,
-			ClaudeBin:    containerClaudeBin,
+			ClaudeBin:    containerRuntimeBin,
+			RuntimeBin:   containerRuntimeBin,
 			MaxActive:    -1, // host Gateway enforces live hot-reloadable per-account concurrency; container enforces cgroup process room
 			MaxParked:    max(acc.MaxParkedSlots, 16),
 			MemoryLimitM: memLimitM,
@@ -282,7 +323,7 @@ func main() {
 				}
 				unlock()
 			}
-			if a.Status != hive.StatusReady || a.EgressNodeID == "" {
+			if a.Status != hive.StatusReady || !hasRequiredEgress(a) {
 				continue
 			}
 			if !running[a.ID] {
@@ -303,7 +344,7 @@ func main() {
 			if !exists || !ns.GateOpen {
 				unlock := lockAccountOp(a.ID)
 				curAcc, gerr := st.GetHiveAccount(ctx, a.ID)
-				if gerr == nil && curAcc.Status == hive.StatusReady && curAcc.EgressNodeID != "" {
+				if gerr == nil && curAcc.Status == hive.StatusReady && hasRequiredEgress(*curAcc) {
 					if _, _, nerr := ensureHiveNetworkLocked(ctx, curAcc); nerr != nil {
 						log.Printf("auto-reconcile netd network for running hive %s failed: %v", a.ID, nerr)
 					} else {
@@ -475,7 +516,7 @@ func main() {
 					})
 				}
 			}
-			if isServableStatus(a.Status) && a.EgressNodeID != "" {
+			if isServableStatus(a.Status) && hasRequiredEgress(a) {
 				activeEnts = append(activeEnts, acctEntitlement{
 					allowed: a.AllowedModels,
 					extra:   extraIDs,
@@ -519,10 +560,24 @@ func main() {
 		Forward:        workerFwd,
 		OnPurgeAccount: purgeForwardClient,
 		ModelsFunc: func(ctx context.Context) ([]provider.ModelOption, error) {
-			return buildModelCatalog(ctx, provider.ProviderClaudeCode, "", false, true)
+			var all []provider.ModelOption
+			for _, p := range []provider.ProviderName{provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy} {
+				ms, err := buildModelCatalog(ctx, p, "", false, true)
+				if err == nil {
+					all = append(all, ms...)
+				}
+			}
+			return all, nil
 		},
 		ModelsForGroupFunc: func(ctx context.Context, groupID string) ([]provider.ModelOption, error) {
-			return buildModelCatalog(ctx, provider.ProviderClaudeCode, groupID, false, true)
+			var all []provider.ModelOption
+			for _, p := range []provider.ProviderName{provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy} {
+				ms, err := buildModelCatalog(ctx, p, groupID, false, true)
+				if err == nil {
+					all = append(all, ms...)
+				}
+			}
+			return all, nil
 		},
 		SeatsFunc: func(ctx context.Context) ([]scheduler.Seat, error) {
 			accs, err := st.ListHiveAccounts(ctx, "")
@@ -592,7 +647,7 @@ func main() {
 					Provider:          a.Provider,
 					GroupID:           a.GroupID,
 					Status:            a.Status,
-					NoEgress:          a.EgressNodeID == "" || netGateDown,
+					NoEgress:          !hasRequiredEgress(a) || netGateDown,
 					ActiveConcurrency: act,
 					MaxActive:         a.MaxActiveConcurrency,
 					ParkedSlots:       prk,
@@ -614,7 +669,11 @@ func main() {
 		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
 			switch statusCode {
 			case http.StatusTooManyRequests:
-				_ = st.RecordFamilyCooldown(ctx, accountID, provider.ModelFamily(model), 5*time.Minute)
+				pool := provider.ModelFamily(model)
+				if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+					pool = provider.ModelPool(acc.Provider, model)
+				}
+				_ = st.RecordFamilyCooldown(ctx, accountID, pool, 5*time.Minute)
 				eventBus.Broadcast("refresh")
 			case http.StatusUnauthorized:
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
@@ -625,6 +684,13 @@ func main() {
 				_ = netdClient.CloseGate(ctx, accountID, "upstream 403 forbidden")
 				eventBus.Broadcast("refresh")
 			}
+		},
+		OnQuotaUpdate: func(ctx context.Context, accountID string, rep *provider.UsageReport) {
+			if rep == nil {
+				return
+			}
+			_ = st.UpdateHiveQuotaSnapshot(ctx, accountID, rep.Quota5hUsedPct, rep.Quota7dUsedPct, rep.Reset5hAt, rep.Reset7dAt)
+			eventBus.Broadcast("refresh")
 		},
 	}
 	gw.Register(mux)
@@ -669,7 +735,7 @@ func main() {
 				hivesCooldown++
 			}
 			quotaExhausted := a.Quota5hUsedPct >= 100 || a.Quota7dUsedPct >= 100
-			if a.Status == hive.StatusReady && a.EgressNodeID != "" && !inGlobalCooldown && !inFamCooldown && !quotaExhausted {
+			if a.Status == hive.StatusReady && hasRequiredEgress(a) && !inGlobalCooldown && !inFamCooldown && !quotaExhausted {
 				hivesAvailable++
 				act, _ := loadTracker.Counts(a.ID)
 				if a.MaxActiveConcurrency > 0 {
@@ -710,12 +776,16 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"providers": []map[string]any{
 				{"id": string(provider.ProviderClaudeCode), "name": "Claude Code（Anthropic Pro / Max 订阅）", "supported": true},
-				{"id": string(provider.ProviderCodex), "name": "OpenAI Codex（ChatGPT Plus / Pro，即将支持）", "supported": false},
+				{"id": string(provider.ProviderCodex), "name": "OpenAI Codex（ChatGPT Plus / Pro 订阅）", "supported": true},
+				{"id": string(provider.ProviderGrok), "name": "Grok Build（SuperGrok / X Premium+ 订阅）", "supported": true},
+				{"id": string(provider.ProviderAgy), "name": "Antigravity TUI（Google agy 交互订阅）", "supported": true},
 				{"id": string(provider.ProviderGemini), "name": "Google Gemini CLI（即将支持）", "supported": false},
 			},
 			"models": map[string]any{
 				string(provider.ProviderClaudeCode): claudeModels,
 				string(provider.ProviderCodex):      provider.BuiltinModels(provider.ProviderCodex),
+				string(provider.ProviderGrok):       provider.BuiltinModels(provider.ProviderGrok),
+				string(provider.ProviderAgy):        provider.BuiltinModels(provider.ProviderAgy),
 				string(provider.ProviderGemini):     provider.BuiltinModels(provider.ProviderGemini),
 			},
 		})
@@ -801,8 +871,10 @@ func main() {
 			if req.Provider == "" {
 				req.Provider = provider.ProviderClaudeCode
 			}
-			if req.Provider != provider.ProviderClaudeCode {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前容器运行时仅已开通 claude_code，codex 与 gemini 即将支持"})
+			switch req.Provider {
+			case provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy:
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的订阅平台: " + string(req.Provider)})
 				return
 			}
 			normalizedModels, err := provider.NormalizeModelList(req.AllowedModels)
@@ -1213,7 +1285,7 @@ func main() {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
-			if acc.EgressNodeID == "" {
+			if acc.EgressNodeID == "" && provider.RequiresEgressProxy(acc.Provider) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先为实例绑定出口代理节点后再执行连通测试"})
 				return
 			}
@@ -1225,7 +1297,16 @@ func main() {
 			}
 			testModel := strings.TrimSpace(testReq.Model)
 			if testModel == "" {
-				testModel = "claude-haiku-4-5-20251001"
+				switch acc.Provider {
+				case provider.ProviderCodex:
+					testModel = "gpt-5.4-mini"
+				case provider.ProviderGrok:
+					testModel = "grok-4-fast"
+				case provider.ProviderAgy:
+					testModel = "gemini-3.8-flash"
+				default:
+					testModel = "claude-haiku-4-5-20251001"
+				}
 			}
 			workerSock, startedWorker, err := startProbeWorker(r.Context(), accountID)
 			if err != nil {
@@ -1240,18 +1321,44 @@ func main() {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接隔离容器 worker 失败: " + werr.Error()})
 				return
 			}
-			payload, _ := json.Marshal(map[string]any{
-				"model":      testModel,
-				"max_tokens": 8,
-				"stream":     false,
-				"messages": []map[string]any{
-					{"role": "user", "content": "Reply OK"},
-				},
-			})
+			var testPath string
+			var payload []byte
+			switch acc.Provider.NativeProtocol() {
+			case provider.ProtocolResponses:
+				testPath = "/v1/responses"
+				payload, _ = json.Marshal(map[string]any{
+					"model":             testModel,
+					"max_output_tokens": 16,
+					"stream":            false,
+					"input":             "Reply OK",
+				})
+			case provider.ProtocolChat:
+				testPath = "/v1/chat/completions"
+				payload, _ = json.Marshal(map[string]any{
+					"model":      testModel,
+					"max_tokens": 16,
+					"stream":     false,
+					"messages": []map[string]any{
+						{"role": "user", "content": "Reply OK"},
+					},
+				})
+			default:
+				testPath = "/v1/messages"
+				payload, _ = json.Marshal(map[string]any{
+					"model":      testModel,
+					"max_tokens": 8,
+					"stream":     false,
+					"messages": []map[string]any{
+						{"role": "user", "content": "Reply OK"},
+					},
+				})
+			}
 			started := time.Now()
-			tReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://worker/v1/messages", bytes.NewReader(payload))
+			tReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://worker"+testPath, bytes.NewReader(payload))
 			tReq.Header.Set("Content-Type", "application/json")
-			tReq.Header.Set("X-Apiary-Run-Mode", string(claudebridge.ModePrintFallback))
+			if acc.Provider == provider.ProviderClaudeCode {
+				tReq.Header.Set("X-Apiary-Run-Mode", string(claudebridge.ModePrintFallback))
+			}
 			tResp, terr := wClient.Do(tReq)
 			latencyMs := time.Since(started).Milliseconds()
 			if terr != nil {
@@ -1486,9 +1593,17 @@ func main() {
 				}
 				restarted := false
 				if req.EgressNodeID == "" {
-					// Unbinding egress immediately stops container and closes network gate so unbound traffic never flows!
-					_ = orch.StopPod(r.Context(), accountID)
-					_ = netdClient.CloseGate(r.Context(), accountID, "egress node unbound")
+					if curAcc, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && curAcc != nil && !provider.RequiresEgressProxy(curAcc.Provider) {
+						if orch.RunningAccountIDs(r.Context())[accountID] {
+							if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
+								restarted = true
+							}
+						}
+					} else {
+						// For Claude Code, unbinding egress immediately stops container and closes gate.
+						_ = orch.StopPod(r.Context(), accountID)
+						_ = netdClient.CloseGate(r.Context(), accountID, "egress node unbound")
+					}
 				} else if orch.RunningAccountIDs(r.Context())[accountID] {
 					if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
 						restarted = true
@@ -1496,6 +1611,225 @@ func main() {
 				}
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "egress_node_id": req.EgressNodeID, "restarted": restarted})
+				return
+			case "device-auth":
+				acc, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive not found"})
+					return
+				}
+				var proxyURL string
+				httpCli := &http.Client{Timeout: 30 * time.Second}
+				if strings.TrimSpace(acc.EgressNodeID) != "" {
+					resolved, perr := egressMgr.ResolveProxyURL(r.Context(), acc.EgressNodeID)
+					if perr != nil || strings.TrimSpace(resolved) == "" {
+						msg := "解析已绑定出口代理失败，已终止授权（Fail-Closed）"
+						if perr != nil {
+							msg += ": " + perr.Error()
+						}
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
+						return
+					}
+					parsedProxy, uerr := url.Parse(resolved)
+					if uerr != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + uerr.Error()})
+						return
+					}
+					proxyURL = resolved
+					httpCli = &http.Client{
+						Timeout:   30 * time.Second,
+						Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+					}
+				} else if provider.RequiresEgressProxy(acc.Provider) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先为该实例绑定出口代理节点，禁止通过宿主机直连发起授权"})
+					return
+				}
+				volDir := resolveVolumeDir(*acc)
+				_ = os.MkdirAll(volDir, 0o700)
+				switch acc.Provider {
+				case provider.ProviderCodex:
+					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: httpCli}
+					ch, err := codexbridge.StartDeviceAuth(r.Context(), cfg)
+					if err != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						return
+					}
+					go func() {
+						pctx, cancel := context.WithTimeout(bgCtx, 15*time.Minute)
+						defer cancel()
+						creds, perr := codexbridge.PollDeviceAuth(pctx, cfg, ch)
+						if perr != nil {
+							log.Printf("codex device-auth %s failed: %v", accountID, perr)
+							return
+						}
+						if creds.Email != "" {
+							_ = st.UpdateHiveEmailIfEmpty(context.Background(), accountID, creds.Email)
+						}
+						markHiveAuthReady(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
+						eventBus.Broadcast("refresh")
+					}()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"provider":         provider.ProviderCodex,
+						"device_auth_id":   ch.DeviceAuthID,
+						"user_code":        ch.UserCode,
+						"verification_url": ch.VerificationURL,
+						"interval_seconds": ch.IntervalSeconds,
+					})
+					return
+				case provider.ProviderGrok:
+					grokBin := strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))
+					if staged, serr := runtimeMgr.ListStagedTool("grok", grokBin); serr == nil && len(staged) > 0 && grokBin == "" {
+						grokBin = staged[0].BinaryPath
+					}
+					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
+					authURL, waitFn, err := grokbridge.StartCLILogin(loginCtx, grokBin, volDir, proxyURL)
+					if err != nil {
+						loginCancel()
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						return
+					}
+					go func() {
+						defer loginCancel()
+						cred, werr := waitFn()
+						if werr != nil {
+							log.Printf("grok login %s failed: %v", accountID, werr)
+							return
+						}
+						if cred != nil && cred.Email != "" {
+							_ = st.UpdateHiveEmailIfEmpty(context.Background(), accountID, cred.Email)
+						}
+						markHiveAuthReady(context.Background(), accountID, "cli-login", `{"provider":"grok"}`)
+						eventBus.Broadcast("refresh")
+					}()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"provider":         provider.ProviderGrok,
+						"verification_url": authURL,
+					})
+					return
+				case provider.ProviderAgy:
+					agyBin := strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))
+					if staged, serr := runtimeMgr.ListStagedTool("agy", agyBin); serr == nil && len(staged) > 0 && agyBin == "" {
+						agyBin = staged[0].BinaryPath
+					}
+					if prev, ok := agyLoginSessions.LoadAndDelete(accountID); ok {
+						if ps, ok := prev.(*agybridge.LoginSession); ok {
+							ps.Cancel()
+						}
+					}
+					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
+					sess, err := agybridge.StartLogin(loginCtx, agyBin, volDir, proxyURL)
+					if err != nil {
+						loginCancel()
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						return
+					}
+					agyLoginSessions.Store(accountID, sess)
+					go func() {
+						defer loginCancel()
+						<-loginCtx.Done()
+						if cur, ok := agyLoginSessions.Load(accountID); ok && cur == sess {
+							agyLoginSessions.Delete(accountID)
+							sess.Cancel()
+						}
+					}()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"provider":         provider.ProviderAgy,
+						"verification_url": sess.AuthURL,
+					})
+					return
+				default:
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "device-auth 仅适用于 codex / grok / agy 实例"})
+					return
+				}
+			case "device-auth-complete":
+				var req struct {
+					Code string `json:"code"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请提供授权页面返回的 code"})
+					return
+				}
+				v, ok := agyLoginSessions.LoadAndDelete(accountID)
+				if !ok {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "当前实例没有等待中的 agy 登录会话，请先发起 device-auth"})
+					return
+				}
+				sess := v.(*agybridge.LoginSession)
+				if err := sess.SubmitCode(r.Context(), req.Code); err != nil {
+					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+					return
+				}
+				markHiveAuthReady(r.Context(), accountID, "cli-login", `{"provider":"agy"}`)
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "completed": true})
+				return
+			case "credentials-import":
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				unfence, _, _, fencedOK := loadTracker.TryFenceAccount(accountID, false)
+				if !fencedOK {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "实例仍有进行中的请求或挂起回调，请等待排空后再导入凭据"})
+					return
+				}
+				defer unfence()
+				acc, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive not found"})
+					return
+				}
+				rawCreds, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+				if err != nil || len(bytes.TrimSpace(rawCreds)) == 0 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "凭据内容不能为空"})
+					return
+				}
+				volDir := resolveVolumeDir(*acc)
+				_ = os.MkdirAll(volDir, 0o700)
+				atomicWrite := func(dest string, data []byte) error {
+					tmp := dest + ".tmp"
+					if err := os.WriteFile(tmp, data, 0o600); err != nil {
+						return err
+					}
+					return os.Rename(tmp, dest)
+				}
+				switch acc.Provider {
+				case provider.ProviderCodex:
+					creds, err := codexbridge.ParseCredentialsJSON(rawCreds)
+					if err != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+						return
+					}
+					if err := atomicWrite(codexbridge.AuthFilePath(volDir), rawCreds); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+						return
+					}
+					if creds.Email != "" {
+						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, creds.Email)
+					}
+				case provider.ProviderGrok:
+					cred, err := grokbridge.ParseCredentialJSON(rawCreds)
+					if err != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+						return
+					}
+					if err := atomicWrite(filepath.Join(volDir, "auth.json"), rawCreds); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+						return
+					}
+					if cred.Email != "" {
+						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, cred.Email)
+					}
+				case provider.ProviderAgy:
+					if err := agybridge.ImportOAuthToken(volDir, rawCreds); err != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+						return
+					}
+				default:
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credentials-import 仅适用于 codex / grok / agy 实例"})
+					return
+				}
+				markHiveAuthReady(r.Context(), accountID, "admin", `{"reason":"credentials_imported"}`)
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "imported": true})
 				return
 			case "reset-identity":
 				cliLoginMgr.Cancel(accountID)
@@ -1933,10 +2267,26 @@ func main() {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		items, err := runtimeMgr.ListStaged(claudeBin)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
+		toolFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tool")))
+		tools := []struct {
+			name      string
+			activeBin string
+		}{
+			{"claude", claudeBin},
+			{"grok", strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))},
+			{"agy", strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))},
+		}
+		var items []apruntime.StagedBinary
+		for _, t := range tools {
+			if toolFilter != "" && t.name != toolFilter {
+				continue
+			}
+			list, err := runtimeMgr.ListStagedTool(t.name, t.activeBin)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			items = append(items, list...)
 		}
 		if items == nil {
 			items = []apruntime.StagedBinary{}
@@ -1944,7 +2294,7 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"runtimes_dir":      runtimeMgr.RootDir(),
 			"active_claude_bin": claudeBin,
-			"default_abi":       apruntime.DefaultContainerABI,
+			"default_abi":       apruntime.DetectContainerABI(),
 			"items":             items,
 		})
 	})
@@ -1955,28 +2305,138 @@ func main() {
 			return
 		}
 		var req struct {
-			Version string `json:"version"`
-			ABI     string `json:"abi"`
+			Tool     string `json:"tool"`
+			Version  string `json:"version"`
+			ABI      string `json:"abi"`
+			Activate *bool  `json:"activate"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		ver := strings.TrimSpace(req.Version)
-		if ver == "" || strings.EqualFold(ver, "latest") {
-			latest, err := runtimeMgr.LatestVersion(r.Context())
+		tool := strings.ToLower(strings.TrimSpace(req.Tool))
+		if tool == "" {
+			tool = "claude"
+		}
+		abi := strings.TrimSpace(req.ABI)
+		if abi == "" || strings.EqualFold(abi, "auto") {
+			abi = apruntime.DetectContainerABI()
+		}
+		shouldActivate := req.Activate == nil || *req.Activate
+
+		var staged *apruntime.StagedBinary
+		switch tool {
+		case "claude":
+			ver := strings.TrimSpace(req.Version)
+			if ver == "" || strings.EqualFold(ver, "latest") {
+				latest, err := runtimeMgr.LatestVersion(r.Context())
+				if err != nil {
+					writeJSON(w, http.StatusBadGateway, map[string]any{"error": "查询官方最新版本失败: " + err.Error()})
+					return
+				}
+				ver = latest
+			}
+			s, err := runtimeMgr.StageVersion(r.Context(), ver, abi)
 			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "查询官方最新版本失败: " + err.Error()})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
-			ver = latest
+			staged = s
+		case "grok":
+			targetArch := "amd64"
+			if strings.Contains(abi, "arm64") {
+				targetArch = "arm64"
+			}
+			ver, binPath, err := grokbridge.InstallNativeCLI(r.Context(), nil, runtimeMgr.RootDir(), "linux", targetArch)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "下载 Grok Build 原生二进制失败: " + err.Error()})
+				return
+			}
+			info, _ := os.Stat(binPath)
+			var sz int64
+			if info != nil {
+				sz = info.Size()
+			}
+			staged = &apruntime.StagedBinary{
+				Tool:          "grok",
+				Version:       ver,
+				ABI:           abi,
+				BinaryPath:    binPath,
+				ContainerPath: apruntime.ContainerToolBinaryPath("grok", ver),
+				SizeBytes:     sz,
+				ModifiedAt:    time.Now().UTC().Format(time.RFC3339),
+			}
+		case "agy":
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "请将目标容器架构的 agy 二进制放入 " + filepath.Join(runtimeMgr.RootDir(), "agy", "<version>", "agy") + " 后刷新列表并点击设为默认",
+			})
+			return
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的运行时工具: " + tool})
+			return
 		}
-		staged, err := runtimeMgr.StageVersion(r.Context(), ver, strings.TrimSpace(req.ABI))
+
+		if shouldActivate && staged != nil {
+			if act, err := runtimeMgr.SetActiveTool(tool, staged.Version); err == nil && act != nil {
+				staged.Active = true
+			}
+		}
+		eventBus.Broadcast("refresh")
+		writeJSON(w, http.StatusCreated, map[string]any{"staged": staged})
+	})
+
+	mux.HandleFunc("/api/v1/runtimes/activate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Tool           string `json:"tool"`
+			Version        string `json:"version"`
+			RollingRestart bool   `json:"rolling_restart"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		tool := strings.ToLower(strings.TrimSpace(req.Tool))
+		if tool == "" {
+			tool = "claude"
+		}
+		active, err := runtimeMgr.SetActiveTool(tool, req.Version)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"staged": staged})
+		restarted := []string{}
+		failed := map[string]string{}
+		if req.RollingRestart {
+			targetProv := provider.ProviderClaudeCode
+			switch tool {
+			case "grok":
+				targetProv = provider.ProviderGrok
+			case "agy":
+				targetProv = provider.ProviderAgy
+			}
+			running := orch.RunningAccountIDs(r.Context())
+			accs, _ := st.ListHiveAccounts(r.Context(), targetProv)
+			for _, a := range accs {
+				if !running[a.ID] || strings.TrimSpace(a.RuntimeVersion) != "" {
+					continue
+				}
+				if _, _, _, rerr := ensureHivePodRunning(r.Context(), a.ID); rerr != nil {
+					failed[a.ID] = rerr.Error()
+				} else {
+					restarted = append(restarted, a.ID)
+				}
+			}
+		}
+		eventBus.Broadcast("refresh")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"active":        active,
+			"restarted_ids": restarted,
+			"failed":        failed,
+		})
 	})
 
 	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {

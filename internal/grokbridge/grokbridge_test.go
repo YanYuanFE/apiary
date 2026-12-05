@@ -1,0 +1,175 @@
+package grokbridge
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestShapeResponsesBody(t *testing.T) {
+	in := []byte(`{
+		"model": "grok-4.7",
+		"tools": [
+			{"type": "custom", "name": "apply_patch"},
+			{"type": "web_search", "external_web_access": true},
+			{
+				"type": "namespace",
+				"name": "collaboration",
+				"tools": [
+					{
+						"type": "function",
+						"name": "spawn_agent",
+						"parameters": {
+							"anyOf": [
+								{"type": "object", "properties": {"task": {"type": "string"}, "id": {"type": "string"}}, "required": ["task", "id"]},
+								{"type": "object", "properties": {"id": {"type": "string"}, "resume": {"type": "boolean"}}, "required": ["id"]}
+							]
+						}
+					}
+				]
+			}
+		],
+		"tool_choice": {"type": "function", "namespace": "collaboration", "name": "spawn_agent"},
+		"input": [
+			{"type": "reasoning", "summary": [], "content": null},
+			{"type": "agent_message", "author": "lead", "recipient": "worker", "content": [{"type": "input_text", "text": "run tests"}]}
+		]
+	}`)
+
+	out := ShapeResponsesBody(in)
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	tools := m["tools"].([]any)
+	if len(tools) != 2 {
+		t.Fatalf("expected 2 kept tools (web_search + flattened function), got %d: %s", len(tools), string(out))
+	}
+	ws := tools[0].(map[string]any)
+	if _, has := ws["external_web_access"]; has {
+		t.Fatalf("external_web_access should be stripped: %s", string(out))
+	}
+	fn := tools[1].(map[string]any)
+	if fn["name"] != "collaboration__spawn_agent" {
+		t.Fatalf("expected flattened tool name, got %v", fn["name"])
+	}
+	params := fn["parameters"].(map[string]any)
+	if params["type"] != "object" {
+		t.Fatalf("expected folded object root, got %v", params)
+	}
+	if _, hasAny := params["anyOf"]; hasAny {
+		t.Fatalf("anyOf should be removed after folding: %v", params)
+	}
+	tc := m["tool_choice"].(map[string]any)
+	if tc["name"] != "collaboration__spawn_agent" {
+		t.Fatalf("tool_choice name should be flattened: %v", tc)
+	}
+
+	input := m["input"].([]any)
+	rs := input[0].(map[string]any)
+	if _, hasContent := rs["content"]; hasContent {
+		t.Fatalf("reasoning null content should be stripped: %v", rs)
+	}
+	msg := input[1].(map[string]any)
+	if msg["type"] != "message" || msg["role"] != "user" {
+		t.Fatalf("agent_message should convert to user message: %v", msg)
+	}
+
+	// Empty tools after filtering must drop tool_choice.
+	emptyTools := ShapeResponsesBody([]byte(`{"model":"grok-4.7","tools":[{"type":"custom"}],"tool_choice":"required"}`))
+	if strings.Contains(string(emptyTools), "tool_choice") {
+		t.Fatalf("expected tool_choice dropped when no tools left: %s", string(emptyTools))
+	}
+}
+
+func TestWorkerHandlerHeadersAndTransient401(t *testing.T) {
+	volDir := t.TempDir()
+	authJSON, _ := json.Marshal(map[string]Credential{
+		"https://auth.x.ai": {
+			Key:       "grok_key_123",
+			Email:     "u@x.ai",
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+	})
+	if err := os.WriteFile(filepath.Join(volDir, "auth.json"), authJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotConvID, gotIdent string
+	mode := "ok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/responses":
+			gotConvID = r.Header.Get("x-grok-conv-id")
+			gotIdent = r.Header.Get("x-grok-client-identifier")
+			if mode == "transient401" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"Authentication required"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":30,\"output_tokens\":12}}}\n\n"))
+		case "/v1/billing":
+			if r.URL.Query().Get("format") != "credits" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"config": map[string]any{
+					"creditUsagePercent": 25.0,
+					"currentPeriod": map[string]any{
+						"type": "USAGE_PERIOD_TYPE_WEEKLY",
+						"end":  "2026-12-10T00:00:00Z",
+					},
+					"onDemandCap":  map[string]any{"val": 100.0},
+					"onDemandUsed": map[string]any{"val": 10.0},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	h := NewWorkerHandler(Config{
+		VolumeDir:  volDir,
+		BaseURL:    srv.URL + "/v1",
+		HTTPClient: srv.Client(),
+	})
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	// 1. Normal SSE response
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		bytes.NewBufferString(`{"model":"grok-4.7","stream":true,"prompt_cache_key":"conv_99","input":"hi"}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotConvID != "conv_99" || gotIdent != "grok-shell" {
+		t.Fatalf("unexpected response: code=%d conv=%q ident=%q body=%s", rec.Code, gotConvID, gotIdent, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), ": apiary-usage in=30 out=12 cc=0 cr=0") {
+		t.Fatalf("missing internal usage comment: %s", rec.Body.String())
+	}
+
+	// 2. Transient 401 ("Authentication required") maps to 503 Retry-After: 60
+	mode = "transient401"
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"grok-4.7","input":"hi"}`))
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable || rec2.Header().Get("Retry-After") != "60" {
+		t.Fatalf("expected transient 401 -> 503 Retry-After:60, got %d %q", rec2.Code, rec2.Header().Get("Retry-After"))
+	}
+
+	// 3. Usage endpoint
+	req3 := httptest.NewRequest(http.MethodGet, "/_internal/usage", nil)
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `"quota_7d_used_pct":25`) {
+		t.Fatalf("unexpected usage: %d %s", rec3.Code, rec3.Body.String())
+	}
+}

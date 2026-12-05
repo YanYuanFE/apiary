@@ -17,10 +17,11 @@ import (
 
 // ModelOption describes one selectable / routable model for a subscription provider.
 type ModelOption struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Family string `json:"family,omitempty"`
-	Gated  bool   `json:"gated,omitempty"` // true when discovered from an account's .claude.json / catalog rather than universal builtin
+	ID       string       `json:"id"`
+	Name     string       `json:"name"`
+	Family   string       `json:"family,omitempty"`
+	Provider ProviderName `json:"provider,omitempty"`
+	Gated    bool         `json:"gated,omitempty"` // true when discovered from an account's .claude.json / catalog rather than universal builtin
 }
 
 // ClaudeVolumeModels captures the account identity and model entitlements passively written by
@@ -52,10 +53,32 @@ var claudeBuiltinCatalog = []ModelOption{
 }
 
 var codexBuiltinCatalog = []ModelOption{
-	{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex"},
-	{ID: "gpt-5.2-codex", Name: "GPT-5.2 Codex"},
-	{ID: "gpt-5.4", Name: "GPT-5.4"},
-	{ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini"},
+	{ID: "gpt-5.4", Name: "GPT-5.4", Family: "gpt-5"},
+	{ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini", Family: "gpt-5-mini"},
+	{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Family: "codex"},
+	{ID: "gpt-5.2-codex", Name: "GPT-5.2 Codex", Family: "codex"},
+	{ID: "gpt-5.1-codex-max", Name: "GPT-5.1 Codex Max", Family: "codex"},
+	{ID: "gpt-5.1-codex-mini", Name: "GPT-5.1 Codex Mini", Family: "codex-mini"},
+}
+
+var grokBuiltinCatalog = []ModelOption{
+	{ID: "grok-4.7", Name: "Grok 4.7", Family: "grok-4"},
+	{ID: "grok-4.20", Name: "Grok 4.20", Family: "grok-4"},
+	{ID: "grok-4-fast", Name: "Grok 4 Fast", Family: "grok-4-fast"},
+	{ID: "grok-code-fast-1", Name: "Grok Code Fast 1", Family: "grok-code"},
+	{ID: "grok-3", Name: "Grok 3", Family: "grok-3"},
+	{ID: "grok-3-mini", Name: "Grok 3 Mini", Family: "grok-3-mini"},
+}
+
+var agyBuiltinCatalog = []ModelOption{
+	{ID: "agy/claude-opus-5-5", Name: "Claude Opus 5.5 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "agy/claude-sonnet-5-5", Name: "Claude Sonnet 5.5 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "agy/claude-opus-4-6", Name: "Claude Opus 4.6 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "agy/claude-sonnet-4-6", Name: "Claude Sonnet 4.6 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "gpt-oss-120b", Name: "GPT-OSS 120B (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen (agy)", Family: "Gemini", Provider: ProviderAgy},
+	{ID: "gemini-4-argon", Name: "Gemini 4 Argon (agy)", Family: "Gemini 4 Argon", Provider: ProviderAgy},
+	{ID: "agy/gemini-3.8-flash", Name: "Gemini 3.8 Flash (agy)", Family: "Gemini", Provider: ProviderAgy},
 }
 
 var geminiBuiltinCatalog = []ModelOption{
@@ -70,10 +93,94 @@ func BuiltinModels(prov ProviderName) []ModelOption {
 	switch prov {
 	case ProviderCodex:
 		return slices.Clone(codexBuiltinCatalog)
+	case ProviderGrok:
+		return slices.Clone(grokBuiltinCatalog)
+	case ProviderAgy:
+		return slices.Clone(agyBuiltinCatalog)
 	case ProviderGemini:
 		return slices.Clone(geminiBuiltinCatalog)
 	default:
 		return slices.Clone(claudeBuiltinCatalog)
+	}
+}
+
+// InferProvider resolves the target provider and stripped model ID from an incoming model string.
+// Explicit prefixes ("codex/", "grok/", "agy/", "agy-tui/", "claude/", "claude_code/", "gemini/")
+// take precedence over heuristic matching.
+func InferProvider(raw string) (ProviderName, string) {
+	trimmed := strings.TrimSpace(raw)
+	low := strings.ToLower(trimmed)
+	for _, entry := range []struct {
+		prefix string
+		prov   ProviderName
+	}{
+		{"codex/", ProviderCodex},
+		{"chatgpt/", ProviderCodex},
+		{"openai/", ProviderCodex},
+		{"grok/", ProviderGrok},
+		{"xai/", ProviderGrok},
+		{"agy-tui/", ProviderAgy},
+		{"agy/", ProviderAgy},
+		{"antigravity/", ProviderAgy},
+		{"claude_code/", ProviderClaudeCode},
+		{"claude/", ProviderClaudeCode},
+		{"anthropic/", ProviderClaudeCode},
+		{"gemini/", ProviderGemini},
+		{"google/", ProviderGemini},
+	} {
+		if strings.HasPrefix(low, entry.prefix) {
+			return entry.prov, strings.TrimSpace(trimmed[len(entry.prefix):])
+		}
+	}
+	switch {
+	case strings.HasPrefix(low, "grok-") || low == "grok":
+		return ProviderGrok, trimmed
+	case strings.HasPrefix(low, "gpt-oss") || strings.HasPrefix(low, "gemini-4-"):
+		return ProviderAgy, trimmed
+	case strings.Contains(low, "codex") || strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+		return ProviderCodex, trimmed
+	case strings.Contains(low, "gemini"):
+		return ProviderGemini, trimmed
+	default:
+		return ProviderClaudeCode, trimmed
+	}
+}
+
+// ModelPool returns the quota pool key for a model under prov (used for fine-grained per-pool cooldowns).
+// For Claude Code this returns the Claude model family ("opus", "sonnet", ...);
+// for Agy TUI this maps to Antigravity's shared pools ("Claude & GPT", "Gemini 4 Argon", "Gemini").
+func ModelPool(prov ProviderName, model string) string {
+	low := strings.ToLower(strings.TrimSpace(model))
+	switch prov {
+	case ProviderAgy:
+		switch {
+		case strings.Contains(low, "argon"):
+			return "Gemini 4 Argon"
+		case strings.Contains(low, "gemini"):
+			return "Gemini"
+		case strings.Contains(low, "claude") || strings.Contains(low, "gpt"):
+			return "Claude & GPT"
+		default:
+			return ""
+		}
+	case ProviderCodex:
+		if strings.Contains(low, "codex") {
+			return "codex"
+		}
+		if strings.Contains(low, "mini") {
+			return "gpt-mini"
+		}
+		return "gpt"
+	case ProviderGrok:
+		if strings.Contains(low, "code") {
+			return "grok-code"
+		}
+		if strings.Contains(low, "fast") || strings.Contains(low, "mini") {
+			return "grok-fast"
+		}
+		return "grok"
+	default:
+		return ModelFamily(model)
 	}
 }
 
@@ -92,7 +199,7 @@ func IsBuiltinClaudeModel(model string) bool {
 // returning a lowercase model identifier suitable for canonical comparison and storage.
 func NormalizeModelID(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
-	for _, prefix := range []string{"anthropic/", "openai/", "google/"} {
+	for _, prefix := range []string{"anthropic/", "openai/", "google/", "codex/", "chatgpt/", "grok/", "xai/", "agy/", "agy-tui/", "antigravity/", "claude/", "claude_code/", "gemini/"} {
 		if after, ok := strings.CutPrefix(v, prefix); ok {
 			v = strings.TrimSpace(after)
 			break

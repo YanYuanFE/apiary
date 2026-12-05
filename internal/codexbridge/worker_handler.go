@@ -1,0 +1,438 @@
+package codexbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+// WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
+// inside a Codex Hive Pod over the pod-isolated network.
+type WorkerHandler struct {
+	cfg Config
+	tm  *TokenManager
+
+	modelsMu      sync.Mutex
+	modelsFetched time.Time
+	cachedModels  []provider.ModelOption
+	basePrompts   map[string]string
+}
+
+func NewWorkerHandler(cfg Config) *WorkerHandler {
+	cfg.normalize()
+	return &WorkerHandler{
+		cfg:         cfg,
+		tm:          NewTokenManager(cfg),
+		basePrompts: make(map[string]string),
+	}
+}
+
+func (h *WorkerHandler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/healthz", h.handleHealth)
+	mux.HandleFunc("/v1/responses", h.handleResponses)
+	mux.HandleFunc("/_internal/usage", h.handleUsage)
+	mux.HandleFunc("/_internal/models", h.handleModels)
+}
+
+func (h *WorkerHandler) Close() {}
+
+func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":       true,
+		"provider": provider.ProviderCodex,
+	})
+}
+
+func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rep, code, err := FetchUsage(r.Context(), h.cfg, h.tm)
+	if err != nil {
+		writeErr(w, code, "api_error", "codex_usage_error", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rep)
+}
+
+func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
+	models, err := h.fetchModels(r.Context())
+	if err != nil || len(models) == 0 {
+		models = provider.BuiltinModels(provider.ProviderCodex)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
+}
+
+func (h *WorkerHandler) fetchModels(ctx context.Context) ([]provider.ModelOption, error) {
+	h.modelsMu.Lock()
+	if time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
+		out := append([]provider.ModelOption(nil), h.cachedModels...)
+		h.modelsMu.Unlock()
+		return out, nil
+	}
+	h.modelsMu.Unlock()
+
+	tok, accountID, err := h.tm.Token(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+h.cfg.CodexVersion, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if accountID != "" {
+		req.Header.Set("chatgpt-account-id", accountID)
+	}
+	req.Header.Set("Accept", "application/json")
+	ApplyClientHeaders(req.Header, h.cfg.CodexVersion, h.cfg.ClientKind)
+
+	resp, err := h.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("codex models HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Models []struct {
+			Slug             string `json:"slug"`
+			DisplayName      string `json:"display_name"`
+			BaseInstructions string `json:"base_instructions"`
+			ModelMessages    struct {
+				Template string `json:"instructions_template"`
+			} `json:"model_messages"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+
+	var models []provider.ModelOption
+	prompts := make(map[string]string, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if strings.TrimSpace(m.Slug) == "" {
+			continue
+		}
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = m.Slug
+		}
+		models = append(models, provider.ModelOption{
+			ID:     m.Slug,
+			Name:   name,
+			Family: provider.ModelPool(provider.ProviderCodex, m.Slug),
+		})
+		if m.ModelMessages.Template != "" {
+			prompts[m.Slug] = m.ModelMessages.Template
+		} else if m.BaseInstructions != "" {
+			prompts[m.Slug] = m.BaseInstructions
+		}
+	}
+
+	h.modelsMu.Lock()
+	h.cachedModels = models
+	h.modelsFetched = time.Now()
+	for k, v := range prompts {
+		h.basePrompts[k] = v
+	}
+	h.modelsMu.Unlock()
+	return models, nil
+}
+
+func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) string {
+	h.modelsMu.Lock()
+	s := h.basePrompts[model]
+	empty := h.modelsFetched.IsZero()
+	h.modelsMu.Unlock()
+	if s != "" {
+		return s
+	}
+	if empty {
+		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = h.fetchModels(mctx)
+		cancel()
+		h.modelsMu.Lock()
+		s = h.basePrompts[model]
+		h.modelsMu.Unlock()
+		if s != "" {
+			return s
+		}
+	}
+	return "You are a helpful coding assistant."
+}
+
+func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "read_body_error", err.Error())
+		return
+	}
+
+	upstreamBody, clientStream, cacheKey, err := h.prepareResponsesBody(r.Context(), rawBody)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+
+	resp, err := h.doUpstream(r.Context(), upstreamBody, cacheKey, r.Header.Get("version"), false)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
+		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		retryResp, rerr := h.doUpstream(r.Context(), upstreamBody, cacheKey, r.Header.Get("version"), true)
+		if rerr != nil {
+			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
+			return
+		}
+		resp = retryResp
+	}
+	defer resp.Body.Close()
+
+	if quota := ParseCodexLimitHeaders(resp.Header, time.Now().UTC()); quota != nil {
+		if qb, err := json.Marshal(quota); err == nil {
+			w.Header().Set("X-Apiary-Quota", string(qb))
+		}
+	}
+
+	if resp.StatusCode >= 400 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+		return
+	}
+
+	if clientStream {
+		h.relaySSE(r.Context(), w, resp)
+		return
+	}
+	h.aggregateSSEToJSON(w, resp)
+}
+
+func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (out []byte, clientStream bool, cacheKey string, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return nil, false, "", fmt.Errorf("invalid responses JSON body")
+	}
+	if s, ok := m["stream"].(bool); ok {
+		clientStream = s
+	}
+	if k, ok := m["prompt_cache_key"].(string); ok {
+		cacheKey = strings.TrimSpace(k)
+	}
+	model, _ := m["model"].(string)
+	if inst, _ := m["instructions"].(string); strings.TrimSpace(inst) == "" {
+		m["instructions"] = h.defaultInstructions(ctx, model)
+	}
+	// ChatGPT Codex backend requires store=false and stream=true.
+	m["store"] = false
+	m["stream"] = true
+	b, err := json.Marshal(m)
+	return b, clientStream, cacheKey, err
+}
+
+func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, clientVer string, forceRefresh bool) (*http.Response, error) {
+	tok, accountID, err := h.tm.Token(ctx, forceRefresh)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.CodexBaseURL+"/responses", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if accountID != "" {
+		req.Header.Set("chatgpt-account-id", accountID)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("OpenAI-Beta", "responses=experimental")
+	ver := h.cfg.CodexVersion
+	if strings.TrimSpace(clientVer) != "" {
+		ver = strings.TrimSpace(clientVer)
+	}
+	req.Header.Set("version", ver)
+	ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
+	if cacheKey != "" {
+		// ChatGPT backend locates prompt cache by session-id / thread-id headers (not underscored).
+		req.Header.Set("session-id", cacheKey)
+		req.Header.Set("thread-id", cacheKey)
+	}
+	return h.cfg.HTTPClient.Do(req)
+}
+
+func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
+
+	var curEvent string
+	var curData strings.Builder
+	flushEvent := func() {
+		data := strings.TrimSpace(curData.String())
+		ev := curEvent
+		curEvent = ""
+		curData.Reset()
+		if data == "" {
+			return
+		}
+		if ev == "codex.rate_limits" || strings.Contains(data, `"codex.rate_limits"`) {
+			if q := ParseCodexRateLimitEvent([]byte(data), time.Now().UTC()); q != nil {
+				if qb, err := json.Marshal(q); err == nil {
+					_, _ = fmt.Fprintf(w, ": apiary-quota %s\n\n", string(qb))
+				}
+			}
+		}
+		if ev == "response.completed" || strings.Contains(data, `"response.completed"`) {
+			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
+				_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=0 cr=%d\n\n", inTok, outTok, crTok)
+			}
+		}
+		if ev != "" {
+			_, _ = fmt.Fprintf(w, "event: %s\n", ev)
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			flushEvent()
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			curEvent = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			if curData.Len() > 0 {
+				curData.WriteByte('\n')
+			}
+			curData.WriteString(strings.TrimSpace(after))
+		}
+	}
+	flushEvent()
+}
+
+func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response) {
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
+
+	var completedResp json.RawMessage
+	var curData strings.Builder
+	var curEvent string
+
+	process := func() {
+		data := strings.TrimSpace(curData.String())
+		ev := curEvent
+		curData.Reset()
+		curEvent = ""
+		if data == "" {
+			return
+		}
+		if ev == "codex.rate_limits" || strings.Contains(data, `"codex.rate_limits"`) {
+			if q := ParseCodexRateLimitEvent([]byte(data), time.Now().UTC()); q != nil {
+				if qb, err := json.Marshal(q); err == nil {
+					w.Header().Set("X-Apiary-Quota", string(qb))
+				}
+			}
+		}
+		var env struct {
+			Type     string          `json:"type"`
+			Response json.RawMessage `json:"response"`
+		}
+		if json.Unmarshal([]byte(data), &env) == nil && env.Type == "response.completed" && len(env.Response) > 0 {
+			completedResp = env.Response
+			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
+				w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
+			}
+		}
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			process()
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			curEvent = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			if curData.Len() > 0 {
+				curData.WriteByte('\n')
+			}
+			curData.WriteString(strings.TrimSpace(after))
+		}
+	}
+	process()
+
+	if len(completedResp) == 0 {
+		writeErr(w, http.StatusBadGateway, "api_error", "codex_incomplete_stream", "upstream stream ended without response.completed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(completedResp)
+}
+
+func extractCompletedUsage(data []byte) (inTok, outTok, crTok int64) {
+	var env struct {
+		Response struct {
+			Usage struct {
+				InputTokens        int64 `json:"input_tokens"`
+				OutputTokens       int64 `json:"output_tokens"`
+				InputTokensDetails struct {
+					CachedTokens int64 `json:"cached_tokens"`
+				} `json:"input_tokens_details"`
+			} `json:"usage"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(data, &env) != nil {
+		return 0, 0, 0
+	}
+	return env.Response.Usage.InputTokens, env.Response.Usage.OutputTokens, env.Response.Usage.InputTokensDetails.CachedTokens
+}
+
+func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    typ,
+			"code":    code,
+			"message": msg,
+		},
+	})
+}

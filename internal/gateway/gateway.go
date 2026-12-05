@@ -403,6 +403,7 @@ type Gateway struct {
 	QueueLimit         int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait          time.Duration // default 30s
 	OnUpstreamStatus   func(ctx context.Context, accountID, model string, statusCode int)
+	OnQuotaUpdate      func(ctx context.Context, accountID string, report *provider.UsageReport)
 
 	trackerOnce    sync.Once
 	defaultTracker *PodLoadTracker
@@ -836,7 +837,10 @@ func (gw *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 		if m.ID == "" || seen[m.ID] {
 			continue
 		}
-		prov := inferProvider(m.ID)
+		prov := m.Provider
+		if prov == "" {
+			prov = inferProvider(m.ID)
+		}
 		if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
 			continue
 		}
@@ -845,6 +849,10 @@ func (gw *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 		switch prov {
 		case provider.ProviderCodex:
 			owner = "openai"
+		case provider.ProviderGrok:
+			owner = "xai"
+		case provider.ProviderAgy:
+			owner = "antigravity"
 		case provider.ProviderGemini:
 			owner = "google"
 		}
@@ -918,7 +926,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	prov := inferProvider(meta.Model)
+	prov, strippedModel := provider.InferProvider(meta.Model)
+	if strippedModel != "" {
+		meta.Model = strippedModel
+	}
 	if strings.TrimSpace(meta.Model) == "" && prov == provider.ProviderClaudeCode {
 		meta.Model = "claude-sonnet-4-5"
 	}
@@ -1081,6 +1092,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		turnCtx = withUsageCallback(turnCtx, func(inTok, outTok, ccTok, crTok int64) {
 			turnIn, turnOut, turnCC, turnCR = inTok, outTok, ccTok, crTok
 		})
+		if gw.OnQuotaUpdate != nil {
+			accID := seat.AccountID
+			turnCtx = withQuotaCallback(turnCtx, func(rep *provider.UsageReport) {
+				if rep != nil {
+					gw.OnQuotaUpdate(r.Context(), accID, rep)
+				}
+			})
+		}
 		if isToolWakeup && seat.AccountID == stickyPod && stickySession != "" {
 			turnCtx = withInternalSessionID(turnCtx, stickySession)
 			// Also set on r.Header temporarily ONLY when Forward is a custom test mock reading r.Header, cleared immediately after!
@@ -1286,15 +1305,8 @@ func extractIncomingToolUseIDs(body []byte) []string {
 }
 
 func inferProvider(model string) provider.ProviderName {
-	low := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(low, "codex") || strings.Contains(low, "gpt-"):
-		return provider.ProviderCodex
-	case strings.Contains(low, "gemini"):
-		return provider.ProviderGemini
-	default:
-		return provider.ProviderClaudeCode
-	}
+	prov, _ := provider.InferProvider(model)
+	return prov
 }
 
 func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {

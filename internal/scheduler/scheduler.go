@@ -126,8 +126,8 @@ func (s Seat) Eligible(req RequestContext) bool {
 	if s.RestingUntil.After(now) {
 		return false
 	}
-	family := provider.ModelFamily(effectiveModel)
-	if s.IsFamilyBlocked(family, now) {
+	pool := provider.ModelPool(req.Provider, effectiveModel)
+	if s.IsFamilyBlocked(pool, now) {
 		return false
 	}
 	if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {

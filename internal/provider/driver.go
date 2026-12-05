@@ -14,8 +14,98 @@ type ProviderName string
 const (
 	ProviderClaudeCode ProviderName = "claude_code"
 	ProviderCodex      ProviderName = "codex"
+	ProviderGrok       ProviderName = "grok"
+	ProviderAgy        ProviderName = "agy"
 	ProviderGemini     ProviderName = "gemini"
 )
+
+// Protocol identifies an external/internal wire API protocol.
+type Protocol string
+
+const (
+	ProtocolMessages  Protocol = "messages"  // Anthropic /v1/messages
+	ProtocolChat      Protocol = "chat"      // OpenAI /v1/chat/completions
+	ProtocolResponses Protocol = "responses" // OpenAI /v1/responses
+)
+
+// ValidProvider reports whether p is a supported subscription provider.
+func ValidProvider(p ProviderName) bool {
+	switch p {
+	case ProviderClaudeCode, ProviderCodex, ProviderGrok, ProviderAgy, ProviderGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequiresEgressProxy reports whether accounts of provider p must bind a dedicated egress proxy node.
+// Only Claude Code mandates a bound egress proxy; other providers may run either proxied or direct.
+func RequiresEgressProxy(p ProviderName) bool {
+	return p == ProviderClaudeCode
+}
+
+// NativeProtocol returns the primary wire protocol spoken by each Hive Worker.
+// Requests arriving on another protocol are translated via the gateway's Canonical IR.
+func (p ProviderName) NativeProtocol() Protocol {
+	switch p {
+	case ProviderCodex, ProviderGrok:
+		return ProtocolResponses
+	case ProviderAgy, ProviderGemini:
+		return ProtocolChat
+	default:
+		return ProtocolMessages
+	}
+}
+
+// EndpointPath returns the canonical HTTP path for a wire protocol.
+func (p Protocol) EndpointPath() string {
+	switch p {
+	case ProtocolResponses:
+		return "/v1/responses"
+	case ProtocolChat:
+		return "/v1/chat/completions"
+	default:
+		return "/v1/messages"
+	}
+}
+
+// ProtocolForPath maps a gateway HTTP request path to its wire Protocol.
+func ProtocolForPath(path string) Protocol {
+	switch strings.TrimSuffix(strings.TrimSpace(path), "/") {
+	case "/v1/responses", "/responses":
+		return ProtocolResponses
+	case "/v1/chat/completions", "/chat/completions":
+		return ProtocolChat
+	default:
+		return ProtocolMessages
+	}
+}
+
+// UsageWindow is a normalized rate-limit window reported by any Hive Worker's /_internal/usage.
+type UsageWindow struct {
+	Name        string   `json:"name"`
+	Key         string   `json:"key"`
+	Model       string   `json:"model,omitempty"`
+	Family      string   `json:"family,omitempty"`
+	Pool        string   `json:"pool,omitempty"`
+	Models      []string `json:"models,omitempty"`
+	Utilization float64  `json:"utilization"` // 0..100
+	SpanSeconds int64    `json:"span_seconds,omitempty"`
+	ResetsAt    string   `json:"resets_at,omitempty"`
+}
+
+// UsageReport is the canonical quota snapshot returned by every Hive Worker's /_internal/usage.
+type UsageReport struct {
+	UsageScope     string        `json:"usage_scope"` // "full" | "inference_only" | "no_limits"
+	Quota5hUsedPct float64       `json:"quota_5h_used_pct"`
+	Quota7dUsedPct float64       `json:"quota_7d_used_pct"`
+	Reset5hAt      string        `json:"reset_5h_at,omitempty"`
+	Reset7dAt      string        `json:"reset_7d_at,omitempty"`
+	HasCredits     bool          `json:"has_credits,omitempty"`
+	Unlimited      bool          `json:"unlimited,omitempty"`
+	CreditsBalance string        `json:"credits_balance,omitempty"`
+	Windows        []UsageWindow `json:"windows"`
+}
 
 // MessagesRequest is the canonical Anthropic-compatible request passed to a Hive Worker.
 type MessagesRequest struct {

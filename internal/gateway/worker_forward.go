@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 )
 
@@ -108,7 +110,28 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 	forward := func(ctx context.Context, seat scheduler.Seat, origReq *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
 		client := getClient(seat.AccountID)
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker"+origReq.URL.Path, bytes.NewReader(body))
+		fromProto := provider.ProtocolForPath(origReq.URL.Path)
+		toProto := fromProto
+		if seat.Provider != "" {
+			toProto = seat.Provider.NativeProtocol()
+		}
+		var reqMeta struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &reqMeta)
+		_, strippedModel := provider.InferProvider(reqMeta.Model)
+
+		sendBody, clientStream, terr := TranslateRequestBody(fromProto, toProto, body, strippedModel)
+		if terr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "protocol_translate_error", terr.Error())
+			return http.StatusBadRequest, false
+		}
+		targetPath := origReq.URL.Path
+		if fromProto != toProto {
+			targetPath = toProto.EndpointPath()
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker"+targetPath, bytes.NewReader(sendBody))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "api_error", "forward_build_error", err.Error())
 			return http.StatusInternalServerError, false
@@ -146,6 +169,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 
 		onParked := getParkedCallback(ctx)
 		onUsage := getUsageCallback(ctx)
+		onQuota := getQuotaCallback(ctx)
 		if onParked != nil {
 			respSid := strings.TrimSpace(resp.Header.Get("X-Apiary-Session-Id"))
 			if rawIDs := strings.TrimSpace(resp.Header.Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
@@ -162,6 +186,32 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				onUsage(inTok, outTok, ccTok, crTok)
 			}
 		}
+		if onQuota != nil {
+			if rawQuota := strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")); rawQuota != "" {
+				var rep provider.UsageReport
+				if json.Unmarshal([]byte(rawQuota), &rep) == nil {
+					onQuota(&rep)
+				}
+			}
+		}
+
+		if fromProto != toProto && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			for k, vals := range resp.Header {
+				lk := strings.ToLower(k)
+				if strings.HasPrefix(lk, "x-apiary-") || lk == "content-type" || lk == "content-length" {
+					continue
+				}
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			modelForReply := strippedModel
+			if modelForReply == "" {
+				modelForReply = reqMeta.Model
+			}
+			TranslateUpstreamResponse(ctx, fromProto, toProto, modelForReply, clientStream, resp, w, onParked, onUsage, onQuota)
+			return resp.StatusCode, false
+		}
 
 		for k, vals := range resp.Header {
 			// Strip all internal X-Apiary-* metadata headers before writing to external callers.
@@ -175,7 +225,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		w.WriteHeader(resp.StatusCode)
 
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			streamWithKeepalive(ctx, w, resp.Body, onParked, onUsage)
+			streamWithKeepalive(ctx, w, resp.Body, onParked, onUsage, onQuota)
 			return resp.StatusCode, false
 		}
 		_, _ = io.Copy(w, resp.Body)
@@ -184,7 +234,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 	return forward, purgeClient
 }
 
-func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.ReadCloser, onParked ParkedCallback, onUsage UsageCallback) {
+func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.ReadCloser, onParked ParkedCallback, onUsage UsageCallback, onQuota QuotaCallback) {
 	flusher, _ := w.(http.Flusher)
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = src.Close()
@@ -245,7 +295,7 @@ func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.Read
 			}
 			if len(c.data) > 0 {
 				var forwardStr string
-				sseCarry, forwardStr = filterAndInspectSSE(sseCarry+string(c.data), onParked, onUsage)
+				sseCarry, forwardStr = filterAndInspectSSE(sseCarry+string(c.data), onParked, onUsage, onQuota)
 				if forwardStr != "" {
 					_, _ = w.Write([]byte(forwardStr))
 					if flusher != nil {
@@ -293,9 +343,9 @@ func parseUsageFields(raw, sep string) (inTok, outTok, ccTok, crTok int64) {
 	return
 }
 
-// filterAndInspectSSE extracts `: apiary-parked` and `: apiary-usage` metadata lines and strips them
-// from the external client stream while forwarding all standard SSE events untouched.
-func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallback) (carry string, out string) {
+// filterAndInspectSSE extracts `: apiary-parked`, `: apiary-usage`, and `: apiary-quota` metadata lines
+// and strips them from the external client stream while forwarding all standard SSE events untouched.
+func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallback, onQuota QuotaCallback) (carry string, out string) {
 	var clean strings.Builder
 	for {
 		idx := strings.IndexByte(buf, '\n')
@@ -348,11 +398,25 @@ func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallb
 			}
 			continue
 		}
+		if after, ok := strings.CutPrefix(trimmed, ": apiary-quota "); ok {
+			if onQuota != nil {
+				var rep provider.UsageReport
+				if json.Unmarshal([]byte(strings.TrimSpace(after)), &rep) == nil {
+					onQuota(&rep)
+				}
+			}
+			if strings.HasPrefix(buf, "\n") {
+				buf = buf[1:]
+			} else if strings.HasPrefix(buf, "\r\n") {
+				buf = buf[2:]
+			}
+			continue
+		}
 		clean.WriteString(rawLine)
 	}
 }
 
 func inspectSSEMetadataComments(buf string, onParked ParkedCallback, onUsage UsageCallback) string {
-	carry, _ := filterAndInspectSSE(buf, onParked, onUsage)
+	carry, _ := filterAndInspectSSE(buf, onParked, onUsage, nil)
 	return carry
 }

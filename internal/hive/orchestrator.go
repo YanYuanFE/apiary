@@ -33,8 +33,9 @@ type PodSpec struct {
 	Identity     *identity.Identity
 	FrameSock    string // host path to apiary-netd frame unix socket (<frameDir>/<id>/frame.sock)
 	WorkerSock   string // host path to per-hive control unix socket (<dataDir>/workers/<id>/worker.sock)
-	VolumeDir    string // host persistent ~/.claude credentials dir
-	ClaudeBin    string // container path to staged official claude binary (e.g. /runtimes/claude/2.1.333/claude)
+	VolumeDir    string // host persistent credentials dir mounted into container
+	ClaudeBin    string // container path to staged official claude binary (legacy alias for RuntimeBin)
+	RuntimeBin   string // container path to staged provider CLI binary (e.g. /runtimes/grok/1.0.92/grok or /runtimes/agy/1.5.22/agy)
 	MaxActive    int    // active turn concurrency limit inside worker
 	MaxParked    int    // parked MCP tool callback slot limit inside worker
 	MemoryLimitM int64  // default 1024 MiB
@@ -139,13 +140,49 @@ func (o *Orchestrator) BuildRunArgs(spec PodSpec) ([]string, error) {
 		"-e", "APIARY_GUEST_MAC=" + spec.Identity.GuestMAC,
 		"-e", "APIARY_FRAME_SOCK=/run/apiary-frame/" + filepath.Base(spec.FrameSock),
 		"-e", "APIARY_WORKER_SOCK=/run/apiary/worker.sock",
-		"-e", "CLAUDE_CONFIG_DIR=" + homeDir + "/.claude",
+		"-e", "APIARY_PROVIDER=" + string(spec.Provider),
 		"-v", filepath.Dir(spec.FrameSock) + ":/run/apiary-frame",
 		"-v", filepath.Dir(spec.WorkerSock) + ":/run/apiary",
-		"-v", spec.VolumeDir + ":" + homeDir + "/.claude",
 	}
-	if spec.ClaudeBin != "" {
-		args = append(args, "-e", "APIARY_CLAUDE_BIN="+spec.ClaudeBin)
+	switch spec.Provider {
+	case provider.ProviderCodex:
+		args = append(args,
+			"-e", "APIARY_VOLUME_DIR="+homeDir+"/.codex",
+			"-e", "CODEX_HOME="+homeDir+"/.codex",
+			"-v", spec.VolumeDir+":"+homeDir+"/.codex",
+		)
+	case provider.ProviderGrok:
+		args = append(args,
+			"-e", "APIARY_VOLUME_DIR="+homeDir+"/.grok",
+			"-e", "GROK_HOME="+homeDir+"/.grok",
+			"-v", spec.VolumeDir+":"+homeDir+"/.grok",
+		)
+	case provider.ProviderAgy:
+		args = append(args,
+			"-e", "APIARY_VOLUME_DIR="+homeDir+"/.agy-home",
+			"-e", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+			"-v", spec.VolumeDir+":"+homeDir+"/.agy-home",
+		)
+	default:
+		args = append(args,
+			"-e", "APIARY_VOLUME_DIR="+homeDir+"/.claude",
+			"-e", "CLAUDE_CONFIG_DIR="+homeDir+"/.claude",
+			"-v", spec.VolumeDir+":"+homeDir+"/.claude",
+		)
+	}
+	rtBin := spec.RuntimeBin
+	if rtBin == "" {
+		rtBin = spec.ClaudeBin
+	}
+	if rtBin != "" {
+		switch spec.Provider {
+		case provider.ProviderGrok:
+			args = append(args, "-e", "APIARY_GROK_BIN="+rtBin)
+		case provider.ProviderAgy:
+			args = append(args, "-e", "APIARY_AGY_BIN="+rtBin)
+		default:
+			args = append(args, "-e", "APIARY_CLAUDE_BIN="+rtBin)
+		}
 	}
 	if spec.MaxActive != 0 {
 		args = append(args, "-e", "APIARY_MAX_ACTIVE="+strconv.Itoa(spec.MaxActive))
