@@ -41,6 +41,7 @@ import {
   SelectValue,
 } from "./components/ui/select";
 import { Separator } from "./components/ui/separator";
+import { Switch } from "./components/ui/switch";
 import {
   Table,
   TableBody,
@@ -609,6 +610,7 @@ export function App() {
   const [stagingTool, setStagingTool] = useState<string | null>(null);
 
   // Filter states
+  const [hiveProviderTab, setHiveProviderTab] = useState<string>("all");
   const [guardFilter, setGuardFilter] = useState<"ALL" | "L1" | "L2">("ALL");
   const [guardSearch, setGuardSearch] = useState("");
 
@@ -758,6 +760,11 @@ export function App() {
     setSessionState("locked");
     toast.success("已退出控制台登录会话");
   }
+
+  const filteredHives = useMemo(() => {
+    if (hiveProviderTab === "all") return hives;
+    return hives.filter((h) => h.provider === hiveProviderTab);
+  }, [hives, hiveProviderTab]);
 
   const filteredGuardEvents = useMemo(() => {
     return guardEvents.filter((ev) => {
@@ -2109,6 +2116,9 @@ export function App() {
                   onOpenChange={(open) => {
                     if (!open && submitting) return;
                     setHiveDialogOpen(open);
+                    if (open && !draftHiveId && hiveProviderTab !== "all") {
+                      setNewHiveProvider(hiveProviderTab);
+                    }
                     if (!open) resetCreateHiveForm();
                   }}
                 >
@@ -3024,28 +3034,55 @@ export function App() {
 
           {/* HIVES */}
           {section === "hives" && (
-            <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>实例 / 平台</TableHead>
-                    <TableHead title="默认接入订阅支持的全部模型；点击可按账号限定仅服务的模型（其余自动分流）">
-                      接入模型
-                    </TableHead>
-                    <TableHead>账号邮箱</TableHead>
-                    <TableHead>绑定出口</TableHead>
-                    <TableHead>状态</TableHead>
-                    <TableHead>5h / 7d 窗口用量</TableHead>
-                    <TableHead title="当前活跃请求数 / 单号并发上限（点击可实时调整；工具挂起与进程池由容器按内存自动管理）">
-                      单号并发
-                    </TableHead>
-                    <TableHead className="sticky right-0 bg-[var(--card)] text-right">
-                      操作
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {hives.map((h) => (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <Tabs value={hiveProviderTab} onValueChange={setHiveProviderTab}>
+                  <TabsList>
+                    {[
+                      { id: "all", label: "全部" },
+                      { id: "claude_code", label: "Claude Code" },
+                      { id: "codex", label: "OpenAI Codex" },
+                      { id: "grok", label: "Grok Build" },
+                      { id: "agy", label: "Antigravity" },
+                    ].map((tab) => {
+                      const count =
+                        tab.id === "all"
+                          ? hives.length
+                          : hives.filter((h) => h.provider === tab.id).length;
+                      return (
+                        <TabsTrigger key={tab.id} value={tab.id} className="gap-1.5">
+                          <span>{tab.label}</span>
+                          <span className="rounded-full bg-[var(--muted)] px-1.5 py-0.2 text-[11px] tabular-nums text-[var(--muted-foreground)]">
+                            {count}
+                          </span>
+                        </TabsTrigger>
+                      );
+                    })}
+                  </TabsList>
+                </Tabs>
+              </div>
+              <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>实例 / 平台</TableHead>
+                      <TableHead title="默认接入订阅支持的全部模型；点击可按账号限定仅服务的模型（其余自动分流）">
+                        接入模型
+                      </TableHead>
+                      <TableHead>账号邮箱</TableHead>
+                      <TableHead>绑定出口</TableHead>
+                      <TableHead>状态</TableHead>
+                      <TableHead>5h / 7d 窗口用量</TableHead>
+                      <TableHead title="当前活跃请求数 / 单号并发上限（点击可实时调整）">
+                        单号并发
+                      </TableHead>
+                      <TableHead className="sticky right-0 bg-[var(--card)] text-right">
+                        操作
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredHives.map((h) => (
                     <TableRow key={h.id}>
                       <TableCell>
                         <div className="font-mono text-[13px] font-medium">{h.id}</div>
@@ -3158,7 +3195,7 @@ export function App() {
                         </button>
                       </TableCell>
                       <TableCell className="sticky right-0 bg-[var(--card)] text-right shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
-                        <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex items-center gap-2">
                           {(h.status === "NEED_AUTH" || h.status === "AUTH_EXPIRED") && (
                             <Button
                               variant="accent"
@@ -3169,91 +3206,127 @@ export function App() {
                               登录授权
                             </Button>
                           )}
-                          {h.status === "PROBE_EGRESS" && (
-                            <Button
-                              variant="accent"
-                              size="sm"
-                              disabled={submitting}
-                              onClick={() => void handleTransitionHive(h.id, "READY")}
-                            >
-                              启用
-                            </Button>
-                          )}
-                          {h.status === "READY" && (
+                          {h.provider === "claude_code" ? (
                             <>
-                              {!h.container_running && (
+                              {h.status === "PROBE_EGRESS" && (
+                                <Button
+                                  variant="accent"
+                                  size="sm"
+                                  disabled={submitting}
+                                  onClick={() => void handleTransitionHive(h.id, "READY")}
+                                >
+                                  启用
+                                </Button>
+                              )}
+                              {h.status === "READY" && (
+                                <>
+                                  {!h.container_running && (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={submitting}
+                                      onClick={() => void handleRestartHivePod(h.id)}
+                                    >
+                                      重新拉起
+                                    </Button>
+                                  )}
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    title="暂停接入新请求，等待进行中的请求自然结束"
+                                    onClick={() => void handleTransitionHive(h.id, "DRAINING")}
+                                  >
+                                    暂停调度
+                                  </Button>
+                                </>
+                              )}
+                              {h.status === "DRAINING" && (
+                                <>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => void handleTransitionHive(h.id, "READY")}
+                                  >
+                                    恢复
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => void handleTransitionHive(h.id, "SLEEPING")}
+                                  >
+                                    休眠
+                                  </Button>
+                                </>
+                              )}
+                              {(h.status === "SLEEPING" ||
+                                h.status === "PAUSED" ||
+                                h.status === "COOLDOWN" ||
+                                h.status === "RESTING") && (
                                 <Button
                                   variant="outline"
                                   size="sm"
-                                  disabled={submitting}
-                                  onClick={() => void handleRestartHivePod(h.id)}
+                                  disabled={pendingActionId === h.id}
+                                  onClick={() => void handleTransitionHive(h.id, "READY")}
                                 >
-                                  重新拉起
+                                  唤醒
+                                </Button>
+                              )}
+                              {h.status === "EGRESS_ERR" && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={pendingActionId === h.id}
+                                  onClick={() => void handleTransitionHive(h.id, "PROBE_EGRESS")}
+                                >
+                                  重试出口
                                 </Button>
                               )}
                               <Button
-                                variant="outline"
+                                variant="ghost"
                                 size="sm"
-                                title="暂停接入新请求，等待进行中的请求自然结束"
-                                onClick={() => void handleTransitionHive(h.id, "DRAINING")}
+                                onClick={() => {
+                                  setResetTarget(h);
+                                  setResetNewEgress("");
+                                }}
+                                title="轮换主机名、MAC、UUID 并归档旧身份"
                               >
-                                暂停调度
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                换机
                               </Button>
                             </>
+                          ) : (
+                            (() => {
+                              const canToggle =
+                                h.status !== "NEED_AUTH" &&
+                                h.status !== "AUTH_EXPIRED" &&
+                                h.status !== "BANNED";
+                              const enabled = h.status === "READY";
+                              return (
+                                <label
+                                  className="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]"
+                                  title={
+                                    !canToggle
+                                      ? "请先完成登录授权后再启用调度"
+                                      : enabled
+                                        ? "已启用调度，点击关闭将暂停接入新请求"
+                                        : "已暂停调度，点击开启恢复接入请求"
+                                  }
+                                >
+                                  <Switch
+                                    checked={enabled}
+                                    disabled={!canToggle || pendingActionId === h.id}
+                                    aria-label={`启用 ${h.id}`}
+                                    onCheckedChange={(next) =>
+                                      void handleTransitionHive(h.id, next ? "READY" : "PAUSED")
+                                    }
+                                  />
+                                  <span className="w-8 text-left">
+                                    {enabled ? "启用" : "停用"}
+                                  </span>
+                                </label>
+                              );
+                            })()
                           )}
-                          {h.status === "DRAINING" && (
-                            <>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => void handleTransitionHive(h.id, "READY")}
-                              >
-                                恢复
-                              </Button>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => void handleTransitionHive(h.id, "SLEEPING")}
-                              >
-                                休眠
-                              </Button>
-                            </>
-                          )}
-                          {(h.status === "SLEEPING" ||
-                            h.status === "PAUSED" ||
-                            h.status === "COOLDOWN" ||
-                            h.status === "RESTING") && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={pendingActionId === h.id}
-                              onClick={() => void handleTransitionHive(h.id, "READY")}
-                            >
-                              唤醒
-                            </Button>
-                          )}
-                          {h.status === "EGRESS_ERR" && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={pendingActionId === h.id}
-                              onClick={() => void handleTransitionHive(h.id, "PROBE_EGRESS")}
-                            >
-                              重试出口
-                            </Button>
-                          )}
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              setResetTarget(h);
-                              setResetNewEgress("");
-                            }}
-                            title="轮换主机名、MAC、UUID 并归档旧身份"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            换机
-                          </Button>
                           <Button
                             variant="ghost"
                             size="sm"
@@ -3271,15 +3344,18 @@ export function App() {
                       </TableCell>
                     </TableRow>
                   ))}
-                  {hives.length === 0 && (
+                  {filteredHives.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={8} className="py-10 text-center text-[var(--muted-foreground)]">
-                        暂无已接入订阅，点击右上角「接入订阅」开始添加。
+                        {hiveProviderTab === "all"
+                          ? "暂无已接入订阅，点击右上角「接入订阅」开始添加。"
+                          : `当前 ${providerLabel(hiveProviderTab)} 分类下暂无已接入订阅，点击右上角「接入订阅」开始添加。`}
                       </TableCell>
                     </TableRow>
                   )}
-                </TableBody>
-              </Table>
+                  </TableBody>
+                </Table>
+              </div>
             </div>
           )}
 

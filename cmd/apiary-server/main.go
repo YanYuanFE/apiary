@@ -128,6 +128,7 @@ func main() {
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
 	var agyLoginSessions sync.Map // accountID -> *agybridge.LoginSession
+	var startNonContainerWorker func(ctx context.Context, accountID string)
 	markHiveAuthReady := func(ctx context.Context, accountID, actor, detail string) {
 		acc, err := st.GetHiveAccount(ctx, accountID)
 		if err != nil || acc == nil {
@@ -140,6 +141,9 @@ func main() {
 		}
 		if err := st.TransitionHiveStatus(ctx, accountID, hive.StatusReady, actor, detail); err != nil {
 			log.Printf("transition %s -> READY warning: %v", accountID, err)
+		}
+		if !provider.UsesContainer(acc.Provider) && startNonContainerWorker != nil {
+			startNonContainerWorker(ctx, accountID)
 		}
 	}
 	lockAccountOp := func(accountID string) func() {
@@ -367,6 +371,11 @@ func main() {
 		unlock := lockAccountOp(accountID)
 		defer unlock()
 		return ensureHivePodRunningLocked(ctx, accountID)
+	}
+	startNonContainerWorker = func(ctx context.Context, accountID string) {
+		if _, _, _, err := ensureHivePodRunning(ctx, accountID); err != nil {
+			log.Printf("start in-process worker %s after auth failed: %v", accountID, err)
+		}
 	}
 
 	// The caller holds the account lock for the probe and any teardown.
@@ -752,7 +761,7 @@ func main() {
 						}
 					}
 				}
-				netGateDown := !netReachable || !netMap[a.ID].GateOpen
+				netGateDown := provider.UsesContainer(a.Provider) && (!netReachable || !netMap[a.ID].GateOpen)
 				seats = append(seats, scheduler.Seat{
 					AccountID:         a.ID,
 					Provider:          a.Provider,
