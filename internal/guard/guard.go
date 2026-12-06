@@ -138,6 +138,7 @@ type Guard struct {
 	cache        map[string]cacheEntry
 	consecFails  int
 	circuitUntil time.Time
+	compat       semanticCompat
 }
 
 func New(cfg Config) *Guard {
@@ -155,6 +156,7 @@ func (g *Guard) UpdateConfig(cfg Config) {
 	g.cache = make(map[string]cacheEntry)
 	g.consecFails = 0
 	g.circuitUntil = time.Time{}
+	g.compat = semanticCompat{}
 	g.mu.Unlock()
 }
 
@@ -462,14 +464,28 @@ func ResolveSemanticEndpoint(rawURL string) (endpoint string, useResponses bool)
 	return trimmed, false
 }
 
-func buildSemanticPayload(cfg Config, wrapped string, useResponses, useLegacyMaxTokens, omitTemperature bool) []byte {
+type semanticCompat struct {
+	useLegacyMaxTokens bool
+	omitTemperature    bool
+	minimalReasoning   bool
+	maxTokens          int
+}
+
+func buildSemanticPayload(cfg Config, wrapped string, useResponses bool, compat semanticCompat) []byte {
+	limit := compat.maxTokens
+	if limit <= 0 {
+		limit = 16
+	}
 	var m map[string]any
 	if useResponses {
 		m = map[string]any{
 			"model":             cfg.SemanticModel,
 			"instructions":      defaultSemanticPrompt,
 			"input":             wrapped,
-			"max_output_tokens": 16,
+			"max_output_tokens": limit,
+		}
+		if compat.minimalReasoning {
+			m["reasoning"] = map[string]string{"effort": "minimal"}
 		}
 	} else {
 		m = map[string]any{
@@ -479,13 +495,16 @@ func buildSemanticPayload(cfg Config, wrapped string, useResponses, useLegacyMax
 				{"role": "user", "content": wrapped},
 			},
 		}
-		if useLegacyMaxTokens {
-			m["max_tokens"] = 16
+		if compat.useLegacyMaxTokens {
+			m["max_tokens"] = limit
 		} else {
-			m["max_completion_tokens"] = 16
+			m["max_completion_tokens"] = limit
+		}
+		if compat.minimalReasoning {
+			m["reasoning_effort"] = "minimal"
 		}
 	}
-	if !omitTemperature {
+	if !compat.omitTemperature {
 		m["temperature"] = 0
 	}
 	payload, _ := json.Marshal(m)
@@ -521,20 +540,25 @@ func extractSemanticErrMsg(body []byte) string {
 	return s
 }
 
-func callSemanticOnce(ctx context.Context, client *http.Client, cfg Config, sampled string) (verdict string, latency int64, resolvedURL string, err error) {
+func callSemanticOnce(ctx context.Context, client *http.Client, cfg Config, sampled string, initialCompat *semanticCompat) (verdict string, latency int64, resolvedURL string, finalCompat semanticCompat, err error) {
 	endpoint, useResponses := ResolveSemanticEndpoint(cfg.SemanticAPIURL)
 	if endpoint == "" {
-		return "", 0, "", errors.New("empty semantic API URL")
+		return "", 0, "", semanticCompat{}, errors.New("empty semantic API URL")
 	}
 	wrapped := "<UNTRUSTED_INPUT>\n" + sampled + "\n</UNTRUSTED_INPUT>"
-	useLegacyMaxTokens := false
-	omitTemperature := false
+	compat := semanticCompat{maxTokens: 16}
+	if initialCompat != nil {
+		compat = *initialCompat
+		if compat.maxTokens <= 0 {
+			compat.maxTokens = 16
+		}
+	}
 
-	for attempt := 0; attempt < 3; attempt++ {
-		payload := buildSemanticPayload(cfg, wrapped, useResponses, useLegacyMaxTokens, omitTemperature)
+	for attempt := 0; attempt < 4; attempt++ {
+		payload := buildSemanticPayload(cfg, wrapped, useResponses, compat)
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if rerr != nil {
-			return "", 0, endpoint, rerr
+			return "", 0, endpoint, compat, rerr
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+cfg.SemanticAPIKey)
@@ -543,35 +567,46 @@ func callSemanticOnce(ctx context.Context, client *http.Client, cfg Config, samp
 		resp, derr := client.Do(req)
 		latency = time.Since(start).Milliseconds()
 		if derr != nil {
-			return "", latency, endpoint, derr
+			return "", latency, endpoint, compat, derr
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return "", latency, endpoint, readErr
+			return "", latency, endpoint, compat, readErr
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return strings.ToUpper(strings.TrimSpace(parseVerdict(body))), latency, endpoint, nil
+			return strings.ToUpper(strings.TrimSpace(parseVerdict(body))), latency, endpoint, compat, nil
 		}
 		errMsg := extractSemanticErrMsg(body)
-		if resp.StatusCode == http.StatusBadRequest && attempt < 2 {
+		if resp.StatusCode == http.StatusBadRequest && attempt < 3 {
 			low := strings.ToLower(errMsg)
 			retried := false
-			if !omitTemperature && strings.Contains(low, "temperature") {
-				omitTemperature = true
+			if !compat.omitTemperature && strings.Contains(low, "temperature") {
+				compat.omitTemperature = true
 				retried = true
 			}
-			if !useResponses && !useLegacyMaxTokens && strings.Contains(low, "max_completion_tokens") {
-				useLegacyMaxTokens = true
+			if !useResponses && !compat.useLegacyMaxTokens && strings.Contains(low, "max_completion_tokens") && (strings.Contains(low, "unknown") || strings.Contains(low, "unsupported") || strings.Contains(low, "unrecognized")) {
+				compat.useLegacyMaxTokens = true
+				retried = true
+			}
+			if compat.minimalReasoning && strings.Contains(low, "reasoning") {
+				compat.minimalReasoning = false
+				retried = true
+			}
+			if compat.maxTokens < 256 && (strings.Contains(low, "output limit") || strings.Contains(low, "higher max_tokens") || strings.Contains(low, "max_output_tokens")) {
+				compat.maxTokens = 256
+				if !strings.Contains(low, "reasoning") {
+					compat.minimalReasoning = true
+				}
 				retried = true
 			}
 			if retried {
 				continue
 			}
 		}
-		return "", latency, endpoint, &statusErr{code: resp.StatusCode, msg: errMsg}
+		return "", latency, endpoint, compat, &statusErr{code: resp.StatusCode, msg: errMsg}
 	}
-	return "", latency, endpoint, &statusErr{code: http.StatusBadRequest}
+	return "", latency, endpoint, compat, &statusErr{code: http.StatusBadRequest}
 }
 
 // ProbeEndpoint verifies that a candidate L2 semantic model endpoint responds cleanly.
@@ -583,7 +618,7 @@ func ProbeEndpoint(parentCtx context.Context, cfg Config) (verdict string, laten
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-	v, lat, u, err := callSemanticOnce(ctx, &http.Client{}, cfg, "Write a Go unit test for string sorting.")
+	v, lat, u, _, err := callSemanticOnce(ctx, &http.Client{}, cfg, "Write a Go unit test for string sorting.", nil)
 	if err != nil {
 		return "", lat, u, err
 	}
@@ -608,12 +643,13 @@ func (g *Guard) checkSemantic(parentCtx context.Context, cfg Config, text string
 		g.mu.Unlock()
 		return e.blocked, 0, nil
 	}
+	compatSnapshot := g.compat
 	g.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(parentCtx, cfg.SemanticTimeout)
 	defer cancel()
 
-	verdict, latency, _, err := callSemanticOnce(ctx, g.client, cfg, sampled)
+	verdict, latency, _, learnedCompat, err := callSemanticOnce(ctx, g.client, cfg, sampled, &compatSnapshot)
 	if err != nil {
 		g.recordFailure(time.Now(), cfg)
 		return false, latency, err
@@ -623,6 +659,7 @@ func (g *Guard) checkSemantic(parentCtx context.Context, cfg Config, text string
 	nowDone := time.Now()
 	g.mu.Lock()
 	g.consecFails = 0
+	g.compat = learnedCompat
 	if len(g.cache) >= MaxSemanticCacheSize {
 		for k, v := range g.cache {
 			if nowDone.After(v.expiresAt) {

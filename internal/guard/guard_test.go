@@ -170,4 +170,31 @@ func TestSemanticAdaptiveFallbackAndErrorDetail(t *testing.T) {
 	if err != nil || verdict != "ALLOW" || legacyCalls != 2 {
 		t.Fatalf("expected legacy max_tokens fallback to succeed, got verdict=%q calls=%d err=%v", verdict, legacyCalls, err)
 	}
+
+	// 3. Reasoning model hitting max_completion_tokens=16 output limit retries with minimal reasoning + higher limit.
+	reasonCalls := 0
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reasonCalls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mct, _ := body["max_completion_tokens"].(float64)
+		effort, _ := body["reasoning_effort"].(string)
+		if mct < 256 || effort != "minimal" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Could not finish the message because max_tokens or model output limit was reached. Please try again with higher max_tokens."}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ALLOW"}}]}`))
+	}))
+	defer srv3.Close()
+
+	verdict, _, _, err = ProbeEndpoint(context.Background(), Config{
+		SemanticAPIURL: srv3.URL + "/v1/chat/completions",
+		SemanticAPIKey: "test-key",
+		SemanticModel:  "gpt-5-nano",
+	})
+	if err != nil || verdict != "ALLOW" || reasonCalls != 2 {
+		t.Fatalf("expected reasoning output-limit fallback to succeed, got verdict=%q calls=%d err=%v", verdict, reasonCalls, err)
+	}
 }
