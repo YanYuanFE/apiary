@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/gorilla/websocket"
 )
 
@@ -97,7 +98,7 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			postBody, warmupModel, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel)
+			postBody, warmupModel, warmupInst, warmupInput, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel)
 			if err != nil {
 				if writeWSErr(http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error()) != nil {
 					return
@@ -106,8 +107,15 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isWarmup {
-				// Codex CLI warmup frame (generate: false): respond locally without hitting upstream.
+				// Re-verify live key authorization before accepting warmup, and persist the warmup
+				// input under previous_response_id so the next turn can continue seamlessly.
+				liveKey, kerr := gw.Store.LookupGatewayKey(r.Context(), rawAPIKey)
+				if kerr != nil {
+					_ = writeWSErr(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Gateway key is revoked or invalid.")
+					return
+				}
 				respID := fmt.Sprintf("resp_ws_%d", time.Now().UnixNano())
+				codexbridge.SaveWarmupResponse(liveKey.ID, respID, warmupInst, warmupInput)
 				createdFrame, _ := json.Marshal(map[string]any{
 					"type": "response.created",
 					"response": map[string]any{
@@ -169,14 +177,14 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 // buildHTTPBodyFromWSFrame converts a WebSocket `response.create` frame (top-level or nested
 // under `response`) into a canonical HTTP POST /v1/responses JSON payload with `stream: true`.
-func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte, model string, isWarmup bool, err error) {
+func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte, model, instructions string, warmupInput []any, isWarmup bool, err error) {
 	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil || env == nil {
-		return nil, "", false, fmt.Errorf("response.create must be a JSON object")
+		return nil, "", "", nil, false, fmt.Errorf("response.create must be a JSON object")
 	}
 	typ, _ := env["type"].(string)
 	if typ != "response.create" {
-		return nil, "", false, fmt.Errorf("unsupported WebSocket event type %q (expected response.create)", typ)
+		return nil, "", "", nil, false, fmt.Errorf("unsupported WebSocket event type %q (expected response.create)", typ)
 	}
 
 	payload := env
@@ -194,16 +202,30 @@ func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte
 	}
 
 	if gen, ok := payload["generate"].(bool); ok && !gen {
-		return nil, m, true, nil
+		inst, _ := payload["instructions"].(string)
+		var items []any
+		switch in := payload["input"].(type) {
+		case string:
+			items = []any{map[string]any{
+				"type":    "message",
+				"role":    "user",
+				"content": []any{map[string]any{"type": "input_text", "text": in}},
+			}}
+		case []any:
+			items = in
+		case map[string]any:
+			items = []any{in}
+		}
+		return nil, m, inst, items, true, nil
 	}
 	delete(payload, "generate")
 	payload["stream"] = true
 
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", "", nil, false, err
 	}
-	return b, m, false, nil
+	return b, m, "", nil, false, nil
 }
 
 type bytesReadCloser struct {

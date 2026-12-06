@@ -1152,9 +1152,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		if isErr {
 			ttftMs = 0
 		}
-		// Normalize Codex and Grok input_tokens (which include cached_tokens) to non-cached input
-		// tokens so TotalTokens = input + output + cc + cr and CacheHitRate match Claude Code.
-		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok) && turnCR > 0 && turnIn >= turnCR {
+		// Normalize Codex, Grok and Agy input_tokens (which include cached_tokens) to non-cached
+		// input tokens so TotalTokens = input + output + cc + cr and CacheHitRate match Claude Code.
+		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok || prov == provider.ProviderAgy) && turnCR > 0 && turnIn >= turnCR {
 			turnIn -= turnCR
 		}
 		r.Header.Del("X-Apiary-Session-Id")

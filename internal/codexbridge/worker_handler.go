@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
-	"github.com/gorilla/websocket"
 )
 
 // WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
@@ -28,11 +27,6 @@ type WorkerHandler struct {
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
 	basePrompts   map[string]string
-
-	wsMu      sync.Mutex
-	wsClosing bool
-	wsConns   map[*websocket.Conn]struct{}
-	wsWG      sync.WaitGroup
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -52,28 +46,7 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/_internal/models", h.handleModels)
 }
 
-func (h *WorkerHandler) Close() {
-	h.wsMu.Lock()
-	h.wsClosing = true
-	conns := make([]*websocket.Conn, 0, len(h.wsConns))
-	for c := range h.wsConns {
-		conns = append(conns, c)
-	}
-	h.wsConns = nil
-	h.wsMu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	done := make(chan struct{})
-	go func() {
-		h.wsWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
-}
+func (h *WorkerHandler) Close() {}
 
 func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -222,10 +195,6 @@ func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) s
 }
 
 func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
-		h.handleResponsesWS(w, r)
-		return
-	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -409,9 +378,10 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		combined = append(combined, inputSlice...)
 		inputSlice = combined
 	}
+	inputSlice = sanitizeCodexInputCalls(inputSlice)
 	m["input"] = inputSlice
 	if tools, ok := m["tools"].([]any); ok {
-		if filtered := filterCodexTools(tools); len(filtered) == 0 {
+		if filtered := sanitizeCodexTools(tools); len(filtered) == 0 {
 			delete(m, "tools")
 			delete(m, "tool_choice")
 		} else {

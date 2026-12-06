@@ -369,10 +369,11 @@ type parkedAgyTurn struct {
 	baseKnown bool
 	sentText  string
 	sentThink string
-	inTok     int64
-	outTok    int64
-	ccTok     int64
-	crTok     int64
+	inTok       int64
+	outTok      int64
+	ccTok       int64
+	crTok       int64
+	onCompleted func(convUUID, replyText string)
 
 	mu           sync.Mutex
 	pendingCalls map[string]*agyPendingCall

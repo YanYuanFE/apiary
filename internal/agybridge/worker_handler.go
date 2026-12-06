@@ -69,6 +69,8 @@ type WorkerHandler struct {
 	parkedMu sync.Mutex
 	closing  bool
 	parked   map[string]*parkedAgyTurn // sessionID -> live parked turn
+
+	sessions agySessionCache
 }
 
 type agyEffortRoute struct {
@@ -283,6 +285,10 @@ func closestAgyEffort(asked string, available []string) string {
 
 func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasoningEffort string) string {
 	m := strings.TrimSpace(model)
+	_, stripped := provider.InferProvider(m)
+	if stripped != "" {
+		m = stripped
+	}
 	h.modelsMu.Lock()
 	route, ok := h.modelRoutes[m]
 	empty := h.modelsFetched.IsZero()
@@ -291,6 +297,13 @@ func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasonin
 		_, _ = h.fetchModels(ctx, false)
 		h.modelsMu.Lock()
 		route, ok = h.modelRoutes[m]
+		h.modelsMu.Unlock()
+	}
+	if !ok {
+		// Legacy model ID aliases (e.g. claude-sonnet-4-6 -> latest claude-sonnet-* in live catalog,
+		// claude-opus-4-6 -> claude-opus-*, gemini-2.5-pro / gemini-3-pro -> gemini-4-neon).
+		h.modelsMu.Lock()
+		route, ok = matchLegacyAgyModelRoute(m, h.modelRoutes)
 		h.modelsMu.Unlock()
 	}
 	if ok {
@@ -302,7 +315,48 @@ func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasonin
 			return target
 		}
 	}
-	return ResolveAgyModel(model, reasoningEffort)
+	return ResolveAgyModel(m, reasoningEffort)
+}
+
+func matchLegacyAgyModelRoute(asked string, routes map[string]agyEffortRoute) (agyEffortRoute, bool) {
+	if len(routes) == 0 {
+		return agyEffortRoute{}, false
+	}
+	low := strings.ToLower(strings.TrimSpace(asked))
+	var prefix string
+	switch {
+	case strings.HasPrefix(low, "claude-opus"):
+		prefix = "claude-opus-"
+	case strings.HasPrefix(low, "claude-sonnet"):
+		prefix = "claude-sonnet-"
+	case strings.Contains(low, "gemini") && strings.Contains(low, "flash"):
+		for _, cand := range []string{"gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash"} {
+			if r, ok := routes[cand]; ok {
+				return r, true
+			}
+		}
+		prefix = "gemini-"
+	case strings.Contains(low, "gemini"):
+		for _, cand := range []string{"gemini-4-neon", "gemini-4-carbon"} {
+			if r, ok := routes[cand]; ok {
+				return r, true
+			}
+		}
+		prefix = "gemini-"
+	default:
+		return agyEffortRoute{}, false
+	}
+	// Deterministic highest-lexicographic match for family prefix (e.g. claude-sonnet-5-5 > 4-6).
+	bestID := ""
+	for id := range routes {
+		if strings.HasPrefix(strings.ToLower(id), prefix) && id > bestID {
+			bestID = id
+		}
+	}
+	if bestID != "" {
+		return routes[bestID], true
+	}
+	return agyEffortRoute{}, false
 }
 
 func parseAgyModelsOutput(stdout string) []provider.ModelOption {
@@ -521,7 +575,61 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
 
-	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream, mcpSrv)
+	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey.
+	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
+	var resumePrompt string
+	var saveSessionKey func(convUUID, replyText string)
+	if scopeKey != "" {
+		saveSessionKey = func(convUUID, replyText string) {
+			if convUUID == "" || strings.TrimSpace(replyText) == "" {
+				return
+			}
+			nextKey := fingerprintChatPrefix(scopeKey, agyModel, req, false, replyText)
+			h.sessions.Put(nextKey, convUUID, time.Now())
+		}
+		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
+			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
+			if reusedUUID, ok := h.sessions.Take(prefixKey, h.cfg.HomeDir, time.Now()); ok {
+				lastText := strings.TrimSpace(extractMsgText(req.Messages[len(req.Messages)-1].Content))
+				if lastText != "" {
+					convID = reusedUUID
+					resumePrompt = lastText
+				}
+			}
+		}
+	}
+
+	if convID != "" && resumePrompt != "" {
+		// Attempt native resume first; if agy rejects/exits early before prompt, transparently
+		// rebuild a fresh conversation from the full transcript (matching Magpie agy-tui).
+		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, resumePrompt, req.Stream, mcpSrv, true, saveSessionKey); ok {
+			return
+		}
+		// Rebuild fresh workDir + MCP server for cold replay.
+		workDir, err = os.MkdirTemp("", "apiary-agy-turn-*")
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
+			return
+		}
+		settingsJSON, err = WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
+		if err != nil {
+			_ = os.RemoveAll(workDir)
+			writeErr(w, http.StatusInternalServerError, "api_error", "workspace_setup_error", err.Error())
+			return
+		}
+		mcpSrv = nil
+		if len(parsedTools) > 0 {
+			mcpSrv, err = newAgyMCPServer(parsedTools)
+			if err != nil {
+				_ = os.RemoveAll(workDir)
+				writeErr(w, http.StatusInternalServerError, "api_error", "mcp_bridge_error", err.Error())
+				return
+			}
+		}
+		convID = ""
+	}
+
+	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream, mcpSrv, false, saveSessionKey)
 }
 
 func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
@@ -627,7 +735,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 	clientModel, agyModel, workDir, settingsJSON, convID, prompt string,
 	stream bool,
 	mcpSrv *agyMCPServer,
-) {
+	allowResumeFallback bool,
+	onCompleted func(convUUID, replyText string),
+) bool {
 	// Bind this turn strictly to its own conversation DB and starting step cursor so concurrent
 	// turns on the same Hive Pod can never read another caller's conversation or reply.
 	var dbPath string
@@ -656,7 +766,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 		}
 		_ = os.RemoveAll(workDir)
 		writeErr(w, http.StatusInternalServerError, "api_error", "mcp_config_error", isoErr.Error())
-		return
+		return true
 	}
 
 	args := []string{
@@ -681,7 +791,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 		}
 		_ = os.RemoveAll(workDir)
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_pty_start_error", err.Error())
-		return
+		return true
 	}
 
 	screenMu := &sync.Mutex{}
@@ -748,20 +858,26 @@ func (h *WorkerHandler) runInteractiveTurn(
 		snippet := summarizePTYOutput(screenBuf.String())
 		screenMu.Unlock()
 		turn.cleanup()
+		if allowResumeFallback {
+			return false
+		}
 		msg := "agy exited before showing prompt"
 		if snippet != "" {
 			msg += ": " + snippet
 		}
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", msg)
-		return
+		return true
 	case <-startTimer.C:
 		turn.cleanup()
+		if allowResumeFallback {
+			return false
+		}
 		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", "timed out waiting for agy TUI prompt")
-		return
+		return true
 	case <-ctx.Done():
 		startTimer.Stop()
 		turn.cleanup()
-		return
+		return true
 	}
 
 	// Inject sanitized prompt via bracketed paste and press Enter.
@@ -770,7 +886,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 	time.Sleep(150 * time.Millisecond)
 	_, _ = ptmx.Write([]byte("\r"))
 
+	turn.onCompleted = onCompleted
 	h.driveTurnLoop(ctx, w, clientModel, stream, turn)
+	return true
 }
 
 func (h *WorkerHandler) driveTurnLoop(
@@ -792,6 +910,11 @@ func (h *WorkerHandler) driveTurnLoop(
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	flusher, _ := w.(http.Flusher)
+	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
+		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
+			turn.onCompleted(uuid, turn.sentText)
+		}
+	}
 	if stream {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -868,7 +991,12 @@ func (h *WorkerHandler) driveTurnLoop(
 			turn.sentThink = ""
 
 			if !h.parkTurn(turn, calls) {
-				if stream {
+				if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
+		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
+			turn.onCompleted(uuid, turn.sentText)
+		}
+	}
+	if stream {
 					errPayload, _ := json.Marshal(map[string]any{
 						"type": "error",
 						"error": map[string]any{
@@ -888,7 +1016,12 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			keptParked = true
 
-			if stream {
+			if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
+		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
+			turn.onCompleted(uuid, turn.sentText)
+		}
+	}
+	if stream {
 				for i, c := range calls {
 					emitChunk(map[string]any{
 						"role": "assistant",
@@ -1009,7 +1142,12 @@ done:
 		if snippet != "" {
 			msg += ": " + snippet
 		}
-		if stream {
+		if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
+		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
+			turn.onCompleted(uuid, turn.sentText)
+		}
+	}
+	if stream {
 			errPayload, _ := json.Marshal(map[string]any{
 				"type": "error",
 				"error": map[string]any{
@@ -1026,6 +1164,11 @@ done:
 		}
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_empty", msg)
 		return
+	}
+	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
+		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
+			turn.onCompleted(uuid, turn.sentText)
+		}
 	}
 	if stream {
 		emitChunk(map[string]any{}, "stop")

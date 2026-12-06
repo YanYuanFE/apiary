@@ -28,6 +28,12 @@ type prevResponseStore struct {
 
 var sharedPrevResponses = newPrevResponseStore()
 
+// SaveWarmupResponse records a locally-answered WebSocket warmup turn (generate: false)
+// under scope so the client's next turn referencing previous_response_id restores full context.
+func SaveWarmupResponse(scope, responseID, instructions string, inputItems []any) {
+	sharedPrevResponses.Save(scope, responseID, instructions, inputItems, nil, time.Now())
+}
+
 func newPrevResponseStore() *prevResponseStore {
 	return &prevResponseStore{
 		entries: make(map[string]prevResponseEntry),
