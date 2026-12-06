@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
 import {
   Activity,
+  BarChart3,
   Box,
   Check,
   Copy,
@@ -52,10 +53,12 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
+import { UsageView } from "./components/UsageView";
 
 type Section =
   | "overview"
   | "hives"
+  | "usage"
   | "egress"
   | "gateway"
   | "guard"
@@ -431,6 +434,7 @@ function auditActionLabel(targetType: string, action: string): string {
 const NAV_ITEMS: { id: Section; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "总览", icon: Activity },
   { id: "hives", label: "已接入订阅", icon: Box },
+  { id: "usage", label: "用量统计", icon: BarChart3 },
   { id: "egress", label: "出口代理池", icon: Globe },
   { id: "gateway", label: "网关与密钥", icon: KeyRound },
   { id: "guard", label: "安全护栏", icon: ShieldAlert },
@@ -3594,6 +3598,9 @@ export function App() {
               </div>
             </div>
           )}
+
+          {/* USAGE ANALYTICS */}
+          {section === "usage" && <UsageView />}
 
           {/* GUARD */}
           {section === "guard" && (

@@ -150,9 +150,32 @@ CREATE TABLE IF NOT EXISTS usage_rollups (
 	error_401             INTEGER NOT NULL DEFAULT 0,
 	error_429             INTEGER NOT NULL DEFAULT 0,
 	error_529             INTEGER NOT NULL DEFAULT 0,
+	error_other           INTEGER NOT NULL DEFAULT 0,
 	avg_ttft_ms           REAL NOT NULL DEFAULT 0,
 	PRIMARY KEY (bucket_hour, account_id, gateway_key_id, provider, model)
 );
+
+CREATE TABLE IF NOT EXISTS request_logs (
+	id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+	request_id            TEXT NOT NULL,
+	account_id            TEXT NOT NULL DEFAULT '',
+	gateway_key_id        TEXT NOT NULL DEFAULT '',
+	provider              TEXT NOT NULL DEFAULT '',
+	model                 TEXT NOT NULL DEFAULT '',
+	status_code           INTEGER NOT NULL DEFAULT 0,
+	input_tokens          INTEGER NOT NULL DEFAULT 0,
+	output_tokens         INTEGER NOT NULL DEFAULT 0,
+	cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+	latency_ms            INTEGER NOT NULL DEFAULT 0,
+	ttft_ms               INTEGER NOT NULL DEFAULT 0,
+	error_code            TEXT NOT NULL DEFAULT '',
+	error_message         TEXT NOT NULL DEFAULT '',
+	created_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_request_logs_provider_created ON request_logs(provider, created_at);
+CREATE INDEX IF NOT EXISTS idx_request_logs_account_created ON request_logs(account_id, created_at);
 
 CREATE TABLE IF NOT EXISTS system_settings (
 	key        TEXT PRIMARY KEY,

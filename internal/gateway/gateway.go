@@ -1108,7 +1108,13 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			r.Header.Del("X-Apiary-Session-Id")
 		}
 
-		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, w)
+		turnStart := time.Now()
+		tw := &telemetryResponseWriter{ResponseWriter: w, startedAt: turnStart}
+		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, tw)
+		latencyMs := time.Since(turnStart).Milliseconds()
+		ttftMs := tw.ttftMs
+		errCode, errMsg := tw.extractError(code)
+		isErr := code >= 400 || errCode != ""
 		r.Header.Del("X-Apiary-Session-Id")
 		release()
 		// Only consume parked call records once the Worker actually accepted the turn (!retryable && code != 499)
@@ -1142,7 +1148,23 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
 		acctCtx, acctCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		if gw.Store != nil {
-			_ = gw.Store.RecordUsageRollup(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, code)
+			_ = gw.Store.RecordUsageRollupWithTiming(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, ttftMs, code, isErr)
+			_ = gw.Store.RecordRequestLog(acctCtx, store.RequestLogRecord{
+				RequestID:           reqID,
+				AccountID:           seat.AccountID,
+				GatewayKeyID:        keyRec.ID,
+				Provider:            string(prov),
+				Model:               meta.Model,
+				StatusCode:          code,
+				InputTokens:         turnIn,
+				OutputTokens:        turnOut,
+				CacheCreationTokens: turnCC,
+				CacheReadTokens:     turnCR,
+				LatencyMs:           latencyMs,
+				TTFTMs:              ttftMs,
+				ErrorCode:           errCode,
+				ErrorMessage:        errMsg,
+			})
 		}
 		if gw.OnUpstreamStatus != nil && code >= 400 {
 			gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, code)

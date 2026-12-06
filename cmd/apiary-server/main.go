@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -2372,6 +2373,55 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
+
+	mux.HandleFunc("/api/v1/usage/summary", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		summary, err := st.QueryUsageSummary(r.Context(), store.UsageQueryFilter{
+			Period:       q.Get("period"),
+			Provider:     q.Get("provider"),
+			AccountID:    q.Get("account_id"),
+			GatewayKeyID: q.Get("gateway_key_id"),
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	})
+
+	mux.HandleFunc("/api/v1/usage/requests", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		onlyErrors := q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true")
+		items, total, err := st.QueryRequestLogs(r.Context(), store.RequestLogsFilter{
+			Provider:     q.Get("provider"),
+			AccountID:    q.Get("account_id"),
+			GatewayKeyID: q.Get("gateway_key_id"),
+			Model:        q.Get("model"),
+			OnlyErrors:   onlyErrors,
+			Limit:        limit,
+			Offset:       offset,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":  items,
+			"total":  total,
+			"limit":  limit,
+			"offset": offset,
+		})
 	})
 
 	mux.HandleFunc("/api/v1/guard/events", func(w http.ResponseWriter, r *http.Request) {

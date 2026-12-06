@@ -141,6 +141,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("alter hive_accounts add allowed_models_json: %w", err)
 		}
 	}
+	var hasErrorOther int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('usage_rollups') WHERE name = 'error_other'`).Scan(&hasErrorOther); err == nil && hasErrorOther == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_rollups ADD COLUMN error_other INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("alter usage_rollups add error_other: %w", err)
+		}
+	}
 	var hasGroupID int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('hive_accounts') WHERE name = 'group_id'`).Scan(&hasGroupID); err == nil && hasGroupID == 0 {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE hive_accounts ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`); err != nil {

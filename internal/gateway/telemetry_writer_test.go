@@ -1,0 +1,41 @@
+package gateway
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestTelemetryResponseWriterExtractsSSEError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tw := &telemetryResponseWriter{
+		ResponseWriter: rec,
+		startedAt:      time.Now().Add(-15 * time.Millisecond),
+	}
+	tw.WriteHeader(http.StatusOK)
+	_, _ = tw.Write([]byte("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded.\"}}}\n\n"))
+
+	if tw.ttftMs < 1 {
+		t.Fatalf("expected positive ttftMs, got %d", tw.ttftMs)
+	}
+	code, msg := tw.extractError(http.StatusOK)
+	if code != "server_is_overloaded" || msg != "Our servers are currently overloaded." {
+		t.Fatalf("unexpected extracted SSE error: code=%q msg=%q", code, msg)
+	}
+}
+
+func TestTelemetryResponseWriterExtractsHTTPJSONError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tw := &telemetryResponseWriter{
+		ResponseWriter: rec,
+		startedAt:      time.Now().Add(-5 * time.Millisecond),
+	}
+	tw.WriteHeader(http.StatusTooManyRequests)
+	_, _ = tw.Write([]byte(`{"error":{"type":"rate_limit_error","message":"Too many requests"}}`))
+
+	code, msg := tw.extractError(http.StatusTooManyRequests)
+	if code != "rate_limit_error" || msg != "Too many requests" {
+		t.Fatalf("unexpected extracted HTTP error: code=%q msg=%q", code, msg)
+	}
+}
