@@ -54,6 +54,19 @@ func TestAccountServesModelVariantsAndGatedEntitlement(t *testing.T) {
 	if !AccountServesClaudeModel(nil, []string{"claude-mythos-5-1"}, nil, knownGated, "claude-mythos-5-1-high") {
 		t.Fatal("entitled account with ExtraModels must serve claude-mythos-5-1-high")
 	}
+
+	// 5. Non-Claude providers (grok/codex/agy/gemini) with empty allowedModels must allow their own models.
+	for _, m := range []string{"grok-4.7", "grok-4.6", "gpt-5.4", "gemini-2.5-pro"} {
+		if !AccountServesModel(nil, nil, m) {
+			t.Fatalf("unrestricted non-Claude account must serve %q", m)
+		}
+	}
+	if AccountServesModel(nil, []string{"grok-4.7"}, "grok-4.7") {
+		t.Fatal("denied non-Claude model must be rejected")
+	}
+	if !AccountServesModel([]string{"grok-4.7"}, nil, "grok-4.7") || AccountServesModel([]string{"grok-4.7"}, nil, "grok-4.6") {
+		t.Fatal("explicit allowedModels must restrict non-Claude accounts to matching rules")
+	}
 }
 
 func TestNormalizeModelListValidation(t *testing.T) {

@@ -347,9 +347,28 @@ func MatchModelRule(rule, requestedModel string) bool {
 	return BaseModelID(r) == BaseModelID(req)
 }
 
-// AccountServesModel is a convenience wrapper around AccountServesClaudeModel when no gated pool context is needed.
+// AccountServesModel reports whether a non-Claude account (codex/grok/agy/gemini) can serve requestedModel.
+// An empty allowedModels slice permits all non-denied models for that provider; a non-empty allowedModels slice
+// requires matching at least one rule.
 func AccountServesModel(allowedModels, deniedModels []string, requestedModel string) bool {
-	return AccountServesClaudeModel(allowedModels, nil, deniedModels, nil, requestedModel)
+	req := NormalizeModelID(requestedModel)
+	if req == "" {
+		return true
+	}
+	for _, denied := range deniedModels {
+		if MatchModelRule(denied, req) {
+			return false
+		}
+	}
+	if len(allowedModels) == 0 {
+		return true
+	}
+	for _, allow := range allowedModels {
+		if MatchModelRule(allow, req) {
+			return true
+		}
+	}
+	return false
 }
 
 // AccountServesClaudeModel reports whether a Claude Code account can serve requestedModel, modeled after Magpie's
