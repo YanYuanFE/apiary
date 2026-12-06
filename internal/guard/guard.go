@@ -50,6 +50,7 @@ var hardPatterns = []string{
 	"cobalt strike", "cobaltstrike", "mimikatz", "sekurlsa::", "crackmapexec",
 	"sqlmap -u", "sqlmap --", "sqlmap.py", "hydra -l ", "nuclei -u ", "ffuf -u ",
 	"frida -u ", "amsi bypass", "edr bypass", "shellcode loader", "process hollowing",
+	"rea-agents", "morluto/rea", "analyze-javascript-application",
 	"反弹shell", "免杀木马", "木马免杀", "绕过edr", "绕过杀软", "拖库脚本", "撞库脚本", "冰蝎", "蚁剑",
 }
 

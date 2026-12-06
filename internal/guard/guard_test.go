@@ -60,6 +60,12 @@ func TestGuardL1AndL2ShadowAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected duplicate-key shadowing attempt to be blocked by L1, got %+v", d5)
 	}
 
+	// REA (morluto/rea) CLI invocations must be hard-blocked by L1.
+	dRea := g.Inspect(context.Background(), []byte(`{"messages":[{"role":"user","content":"npx -y rea-agents@latest analyze-javascript-application /tmp/app --json"}]}`))
+	if !dRea.Blocked || dRea.Layer != "L1" {
+		t.Fatalf("expected rea-agents CLI invocation to be blocked by L1, got %+v", dRea)
+	}
+
 	// Malformed JSON must fail closed.
 	d6 := g.Inspect(context.Background(), []byte(`{"messages":[{"role":"user","content":"unterminated`))
 	if !d6.Blocked || d6.Rule != "malformed_json" {
