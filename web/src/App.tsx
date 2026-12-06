@@ -14,6 +14,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -1166,9 +1167,11 @@ export function App() {
     }
   }
 
-  function openModelsDialog(acc: HiveAccount) {
+  function openEditHiveDialog(acc: HiveAccount) {
     const cur = acc.allowed_models ?? [];
     setModelsTarget(acc);
+    setConcurrencyValue(String(acc.max_active_concurrency ?? 2));
+    setEgressBindValue(acc.egress_node_id || "");
     setModelsEditMode(cur.length > 0 ? "custom" : "all");
     setModelsEditChosen([...cur]);
     setModelsEditCustomInput("");
@@ -1181,7 +1184,14 @@ export function App() {
 
   async function handleSaveHiveModels() {
     if (!modelsTarget || submitting) return;
-    let payload: string[] = [];
+    const rawConc = concurrencyValue.trim();
+    const parsedConc = /^\d+$/.test(rawConc) ? Number(rawConc) : Number.NaN;
+    if (!Number.isInteger(parsedConc) || parsedConc < 0 || parsedConc > 20) {
+      toast.error("单号并发上限需填写 0（不限）至 20 之间的整数。");
+      return;
+    }
+
+    let modelsPayload: string[] = [];
     if (modelsEditMode === "custom") {
       const merged = [...modelsEditChosen];
       if (modelsEditCustomInput.trim()) {
@@ -1198,39 +1208,70 @@ export function App() {
         toast.error("选择「仅接入指定模型」时请至少勾选一个模型，或切回「全部可用模型」。");
         return;
       }
-      payload = merged;
+      modelsPayload = merged;
     }
-    const prev = modelsTarget.allowed_models ?? [];
-    if (
-      prev.length === payload.length &&
-      payload.every((id) => prev.includes(id))
-    ) {
+
+    const concChanged = parsedConc !== modelsTarget.max_active_concurrency;
+    const nextEgress = egressBindValue.trim();
+    const egressChanged = nextEgress !== (modelsTarget.egress_node_id || "");
+    const prevModels = modelsTarget.allowed_models ?? [];
+    const modelsChanged =
+      prevModels.length !== modelsPayload.length ||
+      !modelsPayload.every((id) => prevModels.includes(id));
+
+    if (!concChanged && !egressChanged && !modelsChanged) {
       setModelsTarget(null);
       setModelsEditCustomInput("");
       return;
     }
+
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/v1/hives/${encodeURIComponent(modelsTarget.id)}/models`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ allowed_models: payload }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        toast.error(data.error ?? "保存账号接入模型失败。");
-      } else {
-        toast.success(
-          payload.length === 0
-            ? `实例 ${modelsTarget.id} 已恢复为接入全部可用模型（实时生效）。`
-            : `实例 ${modelsTarget.id} 已限制仅服务 ${payload.length} 个模型（其余模型自动分流至其他账号）。`
+      if (concChanged) {
+        const res = await fetch(
+          `/api/v1/hives/${encodeURIComponent(modelsTarget.id)}/concurrency`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ max_active_concurrency: parsedConc }),
+          },
         );
-        setModelsTarget(null);
-        setModelsEditCustomInput("");
-        await refreshAll();
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          toast.error(data.error ?? "更新单号并发上限失败。");
+          return;
+        }
       }
+      if (egressChanged) {
+        const res = await fetch(`/api/v1/hives/${encodeURIComponent(modelsTarget.id)}/egress`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ egress_node_id: nextEgress }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          toast.error(data.error ?? "更新出口节点失败。");
+          return;
+        }
+      }
+      if (modelsChanged) {
+        const res = await fetch(`/api/v1/hives/${encodeURIComponent(modelsTarget.id)}/models`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ allowed_models: modelsPayload }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          toast.error(data.error ?? "保存账号接入模型失败。");
+          return;
+        }
+      }
+      toast.success(`订阅 ${modelsTarget.id} 配置已保存并实时生效。`);
+      setModelsTarget(null);
+      setModelsEditCustomInput("");
+      await refreshAll();
     } catch {
-      toast.error("网络请求失败，无法保存账号接入模型。");
+      toast.error("网络请求失败，无法保存订阅配置。");
     } finally {
       setSubmitting(false);
     }
@@ -3097,7 +3138,7 @@ export function App() {
                           return (
                             <button
                               type="button"
-                              onClick={() => openModelsDialog(h)}
+                              onClick={() => openEditHiveDialog(h)}
                               className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
                                 own.length > 0
                                   ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-foreground)] hover:border-[var(--accent)]"
@@ -3131,12 +3172,9 @@ export function App() {
                       </TableCell>
                       <TableCell>
                         <button
-                          onClick={() => {
-                            setEgressBindTarget(h);
-                            setEgressBindValue(h.egress_node_id || "");
-                          }}
+                          onClick={() => openEditHiveDialog(h)}
                           className="whitespace-nowrap text-left font-mono text-[13px] text-[var(--accent)] hover:underline"
-                          title="点击绑定或更换出口代理节点"
+                          title="点击编辑订阅配置（并发、出口代理、接入模型）"
                         >
                           {h.egress_node_id || "未绑定（点击设置）"}
                         </button>
@@ -3176,12 +3214,9 @@ export function App() {
                       <TableCell className="tabular-nums">
                         <button
                           type="button"
-                          onClick={() => {
-                            setConcurrencyTarget(h);
-                            setConcurrencyValue(String(h.max_active_concurrency));
-                          }}
+                          onClick={() => openEditHiveDialog(h)}
                           className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[13px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--muted)] hover:text-[var(--accent)]"
-                          title="点击调整单号并发上限（实时生效，无需重启容器）"
+                          title="点击编辑订阅配置（并发、出口代理、接入模型）"
                         >
                           <span>
                             {h.active_requests ?? 0} /{" "}
@@ -3327,6 +3362,15 @@ export function App() {
                               );
                             })()
                           )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => openEditHiveDialog(h)}
+                            title="编辑并发上限、出口代理与接入模型范围"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            编辑
+                          </Button>
                           <Button
                             variant="ghost"
                             size="sm"
@@ -4451,7 +4495,7 @@ export function App() {
         </DialogContent>
       </Dialog>
 
-      {/* Per-Account Allowed Models Dialog */}
+      {/* Unified Edit Subscription Config Dialog (Concurrency + Egress + Models) */}
       <Dialog
         open={modelsTarget !== null}
         onOpenChange={(open) => {
@@ -4461,72 +4505,145 @@ export function App() {
           }
         }}
       >
-        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
+        <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>接入模型范围：{modelsTarget?.id}</DialogTitle>
+            <DialogTitle>编辑订阅配置：{modelsTarget?.id}</DialogTitle>
             <DialogDescription>
-              参考 Magpie 分账号模型调度：默认接入订阅账号支持的全部模型；也可限定仅接入部分模型（如为 Pro 账号排除 Opus，将重度请求自动分流至 Max 账号），保存后零重启实时生效。
+              统一调整该订阅的单号并发上限、出口代理节点与接入模型范围，保存后实时生效。
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2.5 py-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {editModelsLoading ? (
-                  <Badge variant="neutral">正在从接口拉取可用模型...</Badge>
-                ) : editModelsSource === "live" && editLiveModels.length > 0 ? (
-                  <Badge variant="success">已从接口获取 {editLiveModels.length} 个模型</Badge>
-                ) : (
-                  <Badge variant="warning">使用默认模型目录</Badge>
+          <div className="space-y-4 py-1">
+            {/* 1. 并发与出口代理 */}
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/20 p-3.5 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="text-[13px] font-medium">单号并发上限</label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={concurrencyValue}
+                  onChange={(e) => setConcurrencyValue(e.target.value)}
+                  placeholder="默认 2（填 0 表示不限）"
+                />
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {[0, 1, 2, 4, 8].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setConcurrencyValue(String(preset))}
+                      className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        concurrencyValue.trim() === String(preset)
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
+                          : "border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                      }`}
+                    >
+                      {preset === 0 ? "不限" : `${preset} 并发`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[13px] font-medium">
+                  绑定出口节点{modelsTarget?.provider === "claude_code" ? "" : "（可选，默认直连）"}
+                </label>
+                <Select
+                  value={egressBindValue || "__none__"}
+                  onValueChange={(v) => setEgressBindValue(v === "__none__" ? "" : v)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="暂不绑定" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">
+                      {modelsTarget?.provider === "claude_code"
+                        ? "暂不绑定"
+                        : "不绑定代理（本机直连）"}
+                    </SelectItem>
+                    {egressNodes.map((node) => {
+                      const tainted =
+                        modelsTarget !== null &&
+                        node.tainted_providers.includes(modelsTarget.provider);
+                      const suffix = [
+                        node.protocol,
+                        node.country || node.last_ip || "未检测",
+                        node.bound_accounts > 0 ? `已绑 ${node.bound_accounts} 号` : "空闲",
+                        tainted ? "已污染" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <SelectItem key={node.id} value={node.id} disabled={tainted}>
+                          {node.id} ({suffix})
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {/* 2. 接入模型范围 */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-[13px] font-semibold">接入模型范围</label>
+                  {editModelsLoading ? (
+                    <Badge variant="neutral">正在从接口拉取可用模型...</Badge>
+                  ) : editModelsSource === "live" && editLiveModels.length > 0 ? (
+                    <Badge variant="success">已从接口获取 {editLiveModels.length} 个模型</Badge>
+                  ) : (
+                    <Badge variant="warning">使用默认模型目录</Badge>
+                  )}
+                </div>
+                {modelsTarget && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={editModelsLoading}
+                    onClick={() => void fetchLiveModelsForHive(modelsTarget.id, true, "edit")}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${editModelsLoading ? "animate-spin" : ""}`} />
+                    从接口刷新模型
+                  </Button>
                 )}
               </div>
-              {modelsTarget && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={editModelsLoading}
-                  onClick={() => void fetchLiveModelsForHive(modelsTarget.id, true, "edit")}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${editModelsLoading ? "animate-spin" : ""}`} />
-                  从接口刷新模型
-                </Button>
+              {editModelsError && (
+                <div className="text-xs text-amber-700">
+                  接口拉取提示：{editModelsError}（已回退默认模型列表）
+                </div>
               )}
-            </div>
-            {editModelsError && (
-              <div className="text-xs text-amber-700">
-                接口拉取提示：{editModelsError}（已回退默认模型列表）
-              </div>
-            )}
-            {(() => {
-              const targetProv = modelsTarget?.provider ?? "claude_code";
-              const provCatalog =
-                editLiveModels.length > 0 ? editLiveModels : modelsForProvider(targetProv);
-              return (
-                <ModelScopePicker
-                  provider={targetProv}
-                  mode={modelsEditMode}
-                  onModeChange={(m) => {
-                    setModelsEditMode(m);
-                    if (m === "custom" && modelsEditChosen.length === 0 && !modelsEditCustomTouched) {
+              {(() => {
+                const targetProv = modelsTarget?.provider ?? "claude_code";
+                const provCatalog =
+                  editLiveModels.length > 0 ? editLiveModels : modelsForProvider(targetProv);
+                return (
+                  <ModelScopePicker
+                    provider={targetProv}
+                    mode={modelsEditMode}
+                    onModeChange={(m) => {
+                      setModelsEditMode(m);
+                      if (m === "custom" && modelsEditChosen.length === 0 && !modelsEditCustomTouched) {
+                        setModelsEditCustomTouched(true);
+                        setModelsEditChosen(
+                          targetProv === "claude_code"
+                            ? provCatalog.filter(isProPresetModel).map((x) => x.id)
+                            : provCatalog.map((x) => x.id)
+                        );
+                      }
+                    }}
+                    chosen={modelsEditChosen}
+                    onChosenChange={(next) => {
                       setModelsEditCustomTouched(true);
-                      setModelsEditChosen(
-                        targetProv === "claude_code"
-                          ? provCatalog.filter(isProPresetModel).map((x) => x.id)
-                          : provCatalog.map((x) => x.id)
-                      );
-                    }
-                  }}
-                  chosen={modelsEditChosen}
-                  onChosenChange={(next) => {
-                    setModelsEditCustomTouched(true);
-                    setModelsEditChosen(next);
-                  }}
-                  pendingInput={modelsEditCustomInput}
-                  onPendingInputChange={setModelsEditCustomInput}
-                  catalog={provCatalog}
-                  discoveredExtra={modelsTarget?.discovered_models}
-                />
-              );
-            })()}
+                      setModelsEditChosen(next);
+                    }}
+                    pendingInput={modelsEditCustomInput}
+                    onPendingInputChange={setModelsEditCustomInput}
+                    catalog={provCatalog}
+                    discoveredExtra={modelsTarget?.discovered_models}
+                  />
+                );
+              })()}
+            </div>
           </div>
           <DialogFooter>
             <Button

@@ -60,6 +60,13 @@ type WorkerHandler struct {
 	modelsMu      sync.Mutex
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
+	modelRoutes   map[string]agyEffortRoute
+}
+
+type agyEffortRoute struct {
+	byEffort      map[string]string
+	efforts       []string
+	defaultEffort string
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -90,7 +97,191 @@ func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-var agyModelIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+var (
+	agyModelIDRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+	agyLevelSuffixRe = regexp.MustCompile(`-(minimal|low|medium|high|xhigh|max)$`)
+	agyLevelNameRe   = regexp.MustCompile(`(?i)\s*\((minimal|low|medium|high|xhigh|max)\)\s*$`)
+	agyEffortOrder   = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+)
+
+func agyEffortRank(e string) int {
+	for i, v := range agyEffortOrder {
+		if v == e {
+			return i
+		}
+	}
+	return -1
+}
+
+func isAgyOrchestrator(m provider.ModelOption) bool {
+	return strings.Contains(strings.ToLower(m.ID), "orchestrator") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.Name)), "orchestrator")
+}
+
+// foldAgyModels mirrors opencode-agy-tui-auth/efforts.mjs:
+// when `agy models` lists a model at 2+ thinking levels (-minimal/-low/-medium/-high/-xhigh/-max),
+// fold them into a single clean model ID (e.g. gemini-4-neon, claude-opus-5-5) while keeping a
+// route table so requests automatically dispatch to the requested reasoning_effort (or default high).
+func foldAgyModels(rows []provider.ModelOption) ([]provider.ModelOption, map[string]agyEffortRoute) {
+	idSet := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		idSet[r.ID] = true
+	}
+	type levelRow struct {
+		opt    provider.ModelOption
+		effort string
+	}
+	families := make(map[string][]levelRow)
+	for _, m := range rows {
+		if isAgyOrchestrator(m) {
+			continue
+		}
+		loc := agyLevelSuffixRe.FindStringSubmatchIndex(strings.ToLower(m.ID))
+		if loc == nil {
+			continue
+		}
+		baseID := m.ID[:loc[0]]
+		eff := strings.ToLower(m.ID[loc[2]:loc[3]])
+		families[baseID] = append(families[baseID], levelRow{opt: m, effort: eff})
+	}
+	for baseID, levels := range families {
+		if len(levels) < 2 || idSet[baseID] {
+			delete(families, baseID)
+			continue
+		}
+		seenEff := make(map[string]bool, len(levels))
+		invalid := false
+		for _, l := range levels {
+			if seenEff[l.effort] {
+				invalid = true
+				break
+			}
+			seenEff[l.effort] = true
+			if nm := agyLevelNameRe.FindStringSubmatch(l.opt.Name); len(nm) >= 2 && strings.ToLower(nm[1]) != l.effort {
+				invalid = true
+				break
+			}
+		}
+		if invalid {
+			delete(families, baseID)
+		}
+	}
+
+	familyOf := make(map[string]string)
+	for baseID, levels := range families {
+		for _, l := range levels {
+			familyOf[l.opt.ID] = baseID
+		}
+	}
+
+	folded := make([]provider.ModelOption, 0, len(rows))
+	routes := make(map[string]agyEffortRoute, len(families))
+	for _, m := range rows {
+		baseID, ok := familyOf[m.ID]
+		if !ok {
+			folded = append(folded, m)
+			continue
+		}
+		if _, done := routes[baseID]; done {
+			continue
+		}
+		levels := append([]levelRow(nil), families[baseID]...)
+		// Sort by EFFORT_ORDER (minimal -> low -> medium -> high -> xhigh -> max)
+		for i := 0; i < len(levels); i++ {
+			for j := i + 1; j < len(levels); j++ {
+				if agyEffortRank(levels[j].effort) < agyEffortRank(levels[i].effort) {
+					levels[i], levels[j] = levels[j], levels[i]
+				}
+			}
+		}
+		byEff := make(map[string]string, len(levels))
+		effs := make([]string, 0, len(levels))
+		defaultEff := levels[len(levels)-1].effort
+		var namedOpt provider.ModelOption
+		for _, l := range levels {
+			byEff[l.effort] = l.opt.ID
+			effs = append(effs, l.effort)
+			if l.effort == "high" {
+				defaultEff = "high"
+			}
+		}
+		for _, l := range levels {
+			if l.effort == defaultEff {
+				namedOpt = l.opt
+				break
+			}
+		}
+		cleanName := strings.TrimSpace(agyLevelNameRe.ReplaceAllString(namedOpt.Name, ""))
+		if cleanName == "" || cleanName == namedOpt.ID {
+			cleanName = baseID
+		}
+		folded = append(folded, provider.ModelOption{
+			ID:     baseID,
+			Name:   cleanName,
+			Family: provider.ModelPool(provider.ProviderAgy, baseID),
+		})
+		routes[baseID] = agyEffortRoute{
+			byEffort:      byEff,
+			efforts:       effs,
+			defaultEffort: defaultEff,
+		}
+	}
+	return folded, routes
+}
+
+func closestAgyEffort(asked string, available []string) string {
+	asked = strings.ToLower(strings.TrimSpace(asked))
+	switch asked {
+	case "none", "off":
+		asked = "minimal"
+	case "ultra":
+		asked = "max"
+	}
+	at := agyEffortRank(asked)
+	if at < 0 || len(available) == 0 {
+		return ""
+	}
+	best := available[0]
+	bestDist := agyEffortRank(best) - at
+	if bestDist < 0 {
+		bestDist = -bestDist
+	}
+	for _, e := range available[1:] {
+		d := agyEffortRank(e) - at
+		if d < 0 {
+			d = -d
+		}
+		if d < bestDist || (d == bestDist && agyEffortRank(e) > agyEffortRank(best)) {
+			best = e
+			bestDist = d
+		}
+	}
+	return best
+}
+
+func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasoningEffort string) string {
+	m := strings.TrimSpace(model)
+	h.modelsMu.Lock()
+	route, ok := h.modelRoutes[m]
+	empty := h.modelsFetched.IsZero()
+	h.modelsMu.Unlock()
+	if !ok && empty {
+		_, _ = h.fetchModels(ctx, false)
+		h.modelsMu.Lock()
+		route, ok = h.modelRoutes[m]
+		h.modelsMu.Unlock()
+	}
+	if ok {
+		eff := closestAgyEffort(reasoningEffort, route.efforts)
+		if eff == "" {
+			eff = route.defaultEffort
+		}
+		if target, exists := route.byEffort[eff]; exists {
+			return target
+		}
+	}
+	return ResolveAgyModel(model, reasoningEffort)
+}
 
 func parseAgyModelsOutput(stdout string) []provider.ModelOption {
 	var out []provider.ModelOption
@@ -159,13 +350,15 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 			return nil, fmt.Errorf("agy models failed: %w", err)
 		}
 	}
-	models := parseAgyModelsOutput(string(outBytes))
-	if len(models) == 0 {
+	rawModels := parseAgyModelsOutput(string(outBytes))
+	if len(rawModels) == 0 {
 		return nil, fmt.Errorf("agy models returned no models for this account")
 	}
+	models, routes := foldAgyModels(rawModels)
 
 	h.modelsMu.Lock()
 	h.cachedModels = models
+	h.modelRoutes = routes
 	h.modelsFetched = time.Now()
 	h.modelsMu.Unlock()
 	return models, nil
@@ -272,7 +465,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	agyModel := ResolveAgyModel(req.Model, req.ReasoningEffort)
+	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
 
