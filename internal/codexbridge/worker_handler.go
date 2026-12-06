@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -244,6 +245,27 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	h.aggregateSSEToJSON(w, resp)
 }
 
+// Fields rejected by ChatGPT Codex backend (/backend-api/codex/responses).
+var codexDroppedFields = []string{
+	"background", "conversation", "max_output_tokens", "max_tool_calls", "metadata",
+	"moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier",
+	"temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id",
+}
+
+// OpenAI hosted tools refused for ChatGPT subscription tokens.
+var codexHostedTools = []string{
+	"image_generation", "file_search", "code_interpreter", "computer_use",
+	"computer_use_preview", "computer", "mcp", "tool_search",
+}
+
+func filterCodexTools(tools []any) []any {
+	return slices.DeleteFunc(tools, func(t any) bool {
+		tm, _ := t.(map[string]any)
+		typ, _ := tm["type"].(string)
+		return slices.Contains(codexHostedTools, typ)
+	})
+}
+
 func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (out []byte, clientStream bool, cacheKey string, err error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -256,6 +278,49 @@ func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (o
 	}
 	if k, ok := m["prompt_cache_key"].(string); ok {
 		cacheKey = strings.TrimSpace(k)
+	}
+	for _, k := range codexDroppedFields {
+		delete(m, k)
+	}
+	switch in := m["input"].(type) {
+	case string:
+		m["input"] = []any{
+			map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": in},
+				},
+			},
+		}
+	case []any:
+		for _, it := range in {
+			item, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if item["role"] == "system" {
+				item["role"] = "developer"
+			}
+			if tools, ok := item["tools"].([]any); ok && item["type"] == "additional_tools" {
+				item["tools"] = filterCodexTools(tools)
+			}
+		}
+	case map[string]any:
+		if in["role"] == "system" {
+			in["role"] = "developer"
+		}
+		m["input"] = []any{in}
+	case nil:
+		m["input"] = []any{}
+	}
+	if tools, ok := m["tools"].([]any); ok {
+		if filtered := filterCodexTools(tools); len(filtered) == 0 {
+			delete(m, "tools")
+			delete(m, "tool_choice")
+		} else {
+			m["tools"] = filtered
+		}
 	}
 	model, _ := m["model"].(string)
 	if inst, _ := m["instructions"].(string); strings.TrimSpace(inst) == "" {

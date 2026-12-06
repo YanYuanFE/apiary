@@ -203,3 +203,46 @@ func TestWorkerHandlerResponsesSSEAndQuota(t *testing.T) {
 		t.Fatalf("unexpected usage response: %d %s", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestPrepareResponsesBodyNormalizesInputAndDropsUnsupportedFields(t *testing.T) {
+	h := NewWorkerHandler(Config{VolumeDir: t.TempDir()})
+	h.basePrompts["gpt-6-luna"] = "base"
+
+	// 1. String input -> message list, unsupported fields & hosted tools stripped.
+	raw := []byte(`{"model":"gpt-6-luna","input":"hello","temperature":0.2,"max_output_tokens":1024,"previous_response_id":"resp_1","metadata":{"k":"v"},"tools":[{"type":"file_search"},{"type":"function","name":"get_weather"}]}`)
+	out, _, _, err := h.prepareResponsesBody(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("prepareResponsesBody string: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, dropped := range []string{"temperature", "max_output_tokens", "previous_response_id", "metadata"} {
+		if _, exists := m[dropped]; exists {
+			t.Fatalf("expected %q to be dropped, got %s", dropped, string(out))
+		}
+	}
+	inp, ok := m["input"].([]any)
+	if !ok || len(inp) != 1 {
+		t.Fatalf("expected input to be a 1-item list, got %T %v", m["input"], m["input"])
+	}
+	msg, _ := inp[0].(map[string]any)
+	if msg["type"] != "message" || msg["role"] != "user" {
+		t.Fatalf("unexpected normalized message: %v", msg)
+	}
+	tools, _ := m["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("expected hosted file_search tool to be filtered out, got %v", tools)
+	}
+
+	// 2. List input rewrites role=system -> developer.
+	raw2 := []byte(`{"model":"gpt-6-luna","input":[{"role":"system","content":"be brief"},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+	out2, _, _, err := h.prepareResponsesBody(context.Background(), raw2)
+	if err != nil {
+		t.Fatalf("prepareResponsesBody list: %v", err)
+	}
+	if !strings.Contains(string(out2), `"role":"developer"`) || strings.Contains(string(out2), `"role":"system"`) {
+		t.Fatalf("expected system role to be rewritten to developer: %s", string(out2))
+	}
+}
