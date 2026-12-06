@@ -14,7 +14,38 @@ const (
 	requestLogMaxRows       = 50000
 )
 
-var requestLogWriteCounter atomic.Uint64
+var (
+	requestLogWriteCounter atomic.Uint64
+	requestLogPruneRunning atomic.Bool
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// NormalizeRequestLogsPagination clamps limit/offset consistently for both store queries and HTTP responses.
+func NormalizeRequestLogsPagination(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
 
 // RequestLogRecord represents a single gateway turn for recent-request analytics and debugging.
 type RequestLogRecord struct {
@@ -128,22 +159,24 @@ func (s *Store) RecordUsageRollupWithTiming(ctx context.Context, accountID, gate
 		}
 	}
 	ttftVal := float64(0)
+	ttftCnt := int64(0)
 	if ttftMs > 0 {
 		ttftVal = float64(ttftMs)
+		ttftCnt = 1
 	}
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO usage_rollups (
 			bucket_hour, account_id, gateway_key_id, provider, model,
 			requests, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-			error_400_safety, error_401, error_429, error_529, error_other, avg_ttft_ms
-		) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			error_400_safety, error_401, error_429, error_529, error_other, avg_ttft_ms, ttft_sum_ms, ttft_count
+		) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bucket_hour, account_id, gateway_key_id, provider, model) DO UPDATE SET
+			ttft_sum_ms = usage_rollups.ttft_sum_ms + excluded.ttft_sum_ms,
+			ttft_count = usage_rollups.ttft_count + excluded.ttft_count,
 			avg_ttft_ms = CASE
-				WHEN excluded.avg_ttft_ms > 0 AND usage_rollups.avg_ttft_ms > 0
-					THEN (usage_rollups.avg_ttft_ms * usage_rollups.requests + excluded.avg_ttft_ms) / (usage_rollups.requests + 1)
-				WHEN excluded.avg_ttft_ms > 0
-					THEN excluded.avg_ttft_ms
-				ELSE usage_rollups.avg_ttft_ms
+				WHEN (usage_rollups.ttft_count + excluded.ttft_count) > 0
+					THEN (usage_rollups.ttft_sum_ms + excluded.ttft_sum_ms) / (usage_rollups.ttft_count + excluded.ttft_count)
+				ELSE 0
 			END,
 			requests = usage_rollups.requests + 1,
 			input_tokens = usage_rollups.input_tokens + excluded.input_tokens,
@@ -157,25 +190,19 @@ func (s *Store) RecordUsageRollupWithTiming(ctx context.Context, accountID, gate
 			error_other = usage_rollups.error_other + excluded.error_other`,
 		bucket, accountID, gatewayKeyID, prov, model,
 		inTok, outTok, ccTok, crTok,
-		e400, e401, e429, e529, eOther, ttftVal,
+		e400, e401, e429, e529, eOther, ttftVal, ttftVal, ttftCnt,
 	)
 	return err
 }
 
-// RecordRequestLog inserts a single request log row and periodically prunes old entries.
+// RecordRequestLog inserts a single request log row and periodically triggers non-blocking pruning.
 func (s *Store) RecordRequestLog(ctx context.Context, rec RequestLogRecord) error {
 	now := rec.CreatedAt
 	if now == "" {
 		now = time.Now().UTC().Format(time.RFC3339)
 	}
-	errMsg := strings.TrimSpace(rec.ErrorMessage)
-	if len(errMsg) > 512 {
-		errMsg = errMsg[:512]
-	}
-	errCode := strings.TrimSpace(rec.ErrorCode)
-	if len(errCode) > 96 {
-		errCode = errCode[:96]
-	}
+	errMsg := truncateRunes(strings.TrimSpace(rec.ErrorMessage), 512)
+	errCode := truncateRunes(strings.TrimSpace(rec.ErrorCode), 96)
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO request_logs (
 			request_id, account_id, gateway_key_id, provider, model,
@@ -189,10 +216,15 @@ func (s *Store) RecordRequestLog(ctx context.Context, rec RequestLogRecord) erro
 	if err != nil {
 		return err
 	}
-	if requestLogWriteCounter.Add(1)%200 == 0 {
-		cutoff := time.Now().UTC().AddDate(0, 0, -requestLogRetentionDays).Format(time.RFC3339)
-		_, _ = s.writeDB.ExecContext(ctx, `DELETE FROM request_logs WHERE created_at < ?`, cutoff)
-		_, _ = s.writeDB.ExecContext(ctx, `DELETE FROM request_logs WHERE id <= (SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET ?)`, requestLogMaxRows)
+	if requestLogWriteCounter.Add(1)%200 == 0 && requestLogPruneRunning.CompareAndSwap(false, true) {
+		go func() {
+			defer requestLogPruneRunning.Store(false)
+			pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cutoff := time.Now().UTC().AddDate(0, 0, -requestLogRetentionDays).Format(time.RFC3339)
+			_, _ = s.writeDB.ExecContext(pCtx, `DELETE FROM request_logs WHERE created_at < ?`, cutoff)
+			_, _ = s.writeDB.ExecContext(pCtx, `DELETE FROM request_logs WHERE id <= (SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET ?)`, requestLogMaxRows)
+		}()
 	}
 	return nil
 }
@@ -220,22 +252,41 @@ func finalizeUsageTotals(t *UsageTotals, ttftWeightedSum float64, ttftWeight int
 func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*UsageSummary, error) {
 	period := strings.ToLower(strings.TrimSpace(f.Period))
 	now := time.Now().UTC()
+	nowHour := now.Truncate(time.Hour)
+	nowDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	var since string
+	var expectedBuckets []string
 	bucketUnit := "day"
 	switch period {
 	case "", "24h":
 		period = "24h"
-		since = now.Add(-24 * time.Hour).Format("2006-01-02T15:00:00Z")
+		start := nowHour.Add(-23 * time.Hour)
+		since = start.Format("2006-01-02T15:00:00Z")
 		bucketUnit = "hour"
+		for i := 0; i < 24; i++ {
+			expectedBuckets = append(expectedBuckets, start.Add(time.Duration(i)*time.Hour).Format("2006-01-02T15:00:00Z"))
+		}
 	case "7d":
-		since = now.AddDate(0, 0, -7).Format("2006-01-02T00:00:00Z")
+		start := nowDay.AddDate(0, 0, -6)
+		since = start.Format("2006-01-02T00:00:00Z")
+		for i := 0; i < 7; i++ {
+			expectedBuckets = append(expectedBuckets, start.AddDate(0, 0, i).Format("2006-01-02"))
+		}
 	case "30d":
-		since = now.AddDate(0, 0, -30).Format("2006-01-02T00:00:00Z")
+		start := nowDay.AddDate(0, 0, -29)
+		since = start.Format("2006-01-02T00:00:00Z")
+		for i := 0; i < 30; i++ {
+			expectedBuckets = append(expectedBuckets, start.AddDate(0, 0, i).Format("2006-01-02"))
+		}
 	case "all":
 		since = ""
 	default:
 		period = "7d"
-		since = now.AddDate(0, 0, -7).Format("2006-01-02T00:00:00Z")
+		start := nowDay.AddDate(0, 0, -6)
+		since = start.Format("2006-01-02T00:00:00Z")
+		for i := 0; i < 7; i++ {
+			expectedBuckets = append(expectedBuckets, start.AddDate(0, 0, i).Format("2006-01-02"))
+		}
 	}
 
 	where := []string{"1=1"}
@@ -282,7 +333,7 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT bucket_hour, account_id, gateway_key_id, provider, model,
 		       requests, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-		       error_400_safety, error_401, error_429, error_529, error_other, avg_ttft_ms
+		       error_400_safety, error_401, error_429, error_529, error_other, avg_ttft_ms, ttft_sum_ms, ttft_count
 		FROM usage_rollups
 		WHERE `+strings.Join(where, " AND "), args...)
 	if err != nil {
@@ -295,7 +346,7 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 		ttftSum    float64
 		ttftWeight int64
 	}
-	addTo := func(m map[string]*accum, key, id, name, sub, prov string, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther int64, avgTTFT float64) {
+	addTo := func(m map[string]*accum, key, id, name, sub, prov string, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther int64, ttftSum float64, ttftCount int64) {
 		a, ok := m[key]
 		if !ok {
 			a = &accum{row: UsageGroupRow{ID: id, Name: name, Sub: sub, Provider: prov}}
@@ -311,9 +362,9 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 		a.row.Error429 += e429
 		a.row.Error529 += e529
 		a.row.ErrorOther += eOther
-		if avgTTFT > 0 && reqs > 0 {
-			a.ttftSum += avgTTFT * float64(reqs)
-			a.ttftWeight += reqs
+		if ttftCount > 0 && ttftSum > 0 {
+			a.ttftSum += ttftSum
+			a.ttftWeight += ttftCount
 		}
 	}
 
@@ -321,6 +372,9 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 	var totTTFTSum float64
 	var totTTFTWeight int64
 	seriesMap := map[string]*UsageSeriesPoint{}
+	for _, b := range expectedBuckets {
+		seriesMap[b] = &UsageSeriesPoint{Bucket: b}
+	}
 	byAcc := map[string]*accum{}
 	byMod := map[string]*accum{}
 	byProv := map[string]*accum{}
@@ -328,10 +382,14 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 
 	for rows.Next() {
 		var bucketHour, accID, keyID, prov, model string
-		var reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther int64
-		var avgTTFT float64
-		if err := rows.Scan(&bucketHour, &accID, &keyID, &prov, &model, &reqs, &inTok, &outTok, &ccTok, &crTok, &e400, &e401, &e429, &e529, &eOther, &avgTTFT); err != nil {
+		var reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftCount int64
+		var avgTTFT, ttftSum float64
+		if err := rows.Scan(&bucketHour, &accID, &keyID, &prov, &model, &reqs, &inTok, &outTok, &ccTok, &crTok, &e400, &e401, &e429, &e529, &eOther, &avgTTFT, &ttftSum, &ttftCount); err != nil {
 			return nil, err
+		}
+		if ttftCount == 0 && avgTTFT > 0 && reqs > 0 {
+			ttftSum = avgTTFT * float64(reqs)
+			ttftCount = reqs
 		}
 		errCount := e400 + e401 + e429 + e529 + eOther
 
@@ -345,9 +403,9 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 		totals.Error429 += e429
 		totals.Error529 += e529
 		totals.ErrorOther += eOther
-		if avgTTFT > 0 && reqs > 0 {
-			totTTFTSum += avgTTFT * float64(reqs)
-			totTTFTWeight += reqs
+		if ttftCount > 0 && ttftSum > 0 {
+			totTTFTSum += ttftSum
+			totTTFTWeight += ttftCount
 		}
 
 		bucketKey := bucketHour
@@ -377,15 +435,15 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 				accSub = meta[1]
 			}
 		}
-		addTo(byAcc, accID, accID, accLabel, accSub, prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, avgTTFT)
-		addTo(byMod, prov+":"+model, model, model, prov, prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, avgTTFT)
-		addTo(byProv, prov, prov, prov, "", prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, avgTTFT)
+		addTo(byAcc, accID, accID, accLabel, accSub, prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftSum, ttftCount)
+		addTo(byMod, prov+":"+model, model, model, prov, prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftSum, ttftCount)
+		addTo(byProv, prov, prov, prov, "", prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftSum, ttftCount)
 
 		kName := keyNames[keyID]
 		if kName == "" {
 			kName = keyID
 		}
-		addTo(byKey, keyID, keyID, kName, keyID, "", reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, avgTTFT)
+		addTo(byKey, keyID, keyID, kName, keyID, "", reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftSum, ttftCount)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -432,17 +490,7 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 
 // QueryRequestLogs returns paginated recent request logs filtered by provider/account/key/model/error status.
 func (s *Store) QueryRequestLogs(ctx context.Context, f RequestLogsFilter) ([]RequestLogRecord, int64, error) {
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 200 {
-		limit = 200
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	limit, offset := NormalizeRequestLogsPagination(f.Limit, f.Offset)
 
 	where := []string{"1=1"}
 	args := []any{}

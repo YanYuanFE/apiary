@@ -39,3 +39,30 @@ func TestTelemetryResponseWriterExtractsHTTPJSONError(t *testing.T) {
 		t.Fatalf("unexpected extracted HTTP error: code=%q msg=%q", code, msg)
 	}
 }
+
+func TestTelemetryResponseWriterSplitChunkSSEAndNonSSESafety(t *testing.T) {
+	// Split SSE error line across two Write calls.
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Type", "text/event-stream")
+	tw := &telemetryResponseWriter{
+		ResponseWriter: rec,
+		startedAt:      time.Now().Add(-10 * time.Millisecond),
+	}
+	tw.WriteHeader(http.StatusOK)
+	_, _ = tw.Write([]byte("event: response.failed\ndata: {\"type\":\"response.fai"))
+	_, _ = tw.Write([]byte("led\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Overloaded\"}}}\n\n"))
+	code, msg := tw.extractError(http.StatusOK)
+	if code != "server_is_overloaded" || msg != "Overloaded" {
+		t.Fatalf("expected split-chunk SSE error, got code=%q msg=%q", code, msg)
+	}
+
+	// Normal JSON response mentioning error strings should NOT trigger SSE error.
+	rec2 := httptest.NewRecorder()
+	rec2.Header().Set("Content-Type", "application/json")
+	tw2 := &telemetryResponseWriter{ResponseWriter: rec2, startedAt: time.Now()}
+	tw2.WriteHeader(http.StatusOK)
+	_, _ = tw2.Write([]byte(`{"text":"data: {\"type\":\"error\",\"error\":{\"code\":\"fake\",\"message\":\"docs example\"}}"}`))
+	if c, m := tw2.extractError(http.StatusOK); c != "" || m != "" {
+		t.Fatalf("expected no error for non-SSE JSON response, got code=%q msg=%q", c, m)
+	}
+}

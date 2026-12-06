@@ -138,6 +138,8 @@ function providerBadgeLabel(p?: string): string {
       return "Grok";
     case "agy":
       return "Antigravity";
+    case "gemini":
+      return "Gemini";
     default:
       return p || "—";
   }
@@ -156,6 +158,7 @@ const PROVIDERS = [
   { id: "codex", label: "Codex" },
   { id: "grok", label: "Grok" },
   { id: "agy", label: "Antigravity" },
+  { id: "gemini", label: "Gemini" },
 ] as const;
 
 export function UsageView() {
@@ -170,44 +173,72 @@ export function UsageView() {
   const [summary, setSummary] = useState<UsageSummaryData | null>(null);
   const [logs, setLogs] = useState<RequestLogItem[]>([]);
   const [logsTotal, setLogsTotal] = useState<number>(0);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [summaryLoading, setSummaryLoading] = useState<boolean>(false);
+  const [logsLoading, setLogsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
+  const [refreshTick, setRefreshTick] = useState<number>(0);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const sParams = new URLSearchParams({ period });
-      if (providerFilter !== "all") sParams.set("provider", providerFilter);
-
-      const lParams = new URLSearchParams({
-        limit: String(pageLimit),
-        offset: String(pageOffset),
-      });
-      if (providerFilter !== "all") lParams.set("provider", providerFilter);
-      if (onlyErrors) lParams.set("only_errors", "1");
-
-      const [sRes, lRes] = await Promise.all([
-        fetch(`/api/v1/usage/summary?${sParams.toString()}`, { credentials: "same-origin" }),
-        fetch(`/api/v1/usage/requests?${lParams.toString()}`, { credentials: "same-origin" }),
-      ]);
-      if (!sRes.ok) throw new Error(`加载汇总失败 (${sRes.status})`);
-      if (!lRes.ok) throw new Error(`加载明细失败 (${lRes.status})`);
-      const sJson: UsageSummaryData = await sRes.json();
-      const lJson: { items: RequestLogItem[]; total: number } = await lRes.json();
-      setSummary(sJson);
-      setLogs(Array.isArray(lJson.items) ? lJson.items : []);
-      setLogsTotal(lJson.total ?? 0);
-    } catch (e: any) {
-      setError(e?.message || "加载用量数据失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [period, providerFilter, onlyErrors, pageOffset]);
+  const loading = summaryLoading || logsLoading;
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    const ctrl = new AbortController();
+    const run = async () => {
+      setSummaryLoading(true);
+      setError("");
+      try {
+        const sParams = new URLSearchParams({ period });
+        if (providerFilter !== "all") sParams.set("provider", providerFilter);
+        const sRes = await fetch(`/api/v1/usage/summary?${sParams.toString()}`, {
+          credentials: "same-origin",
+          signal: ctrl.signal,
+        });
+        if (!sRes.ok) throw new Error(`加载汇总失败 (${sRes.status})`);
+        const sJson: UsageSummaryData = await sRes.json();
+        setSummary(sJson);
+      } catch (e: unknown) {
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        setError(e instanceof Error ? e.message : "加载用量汇总失败");
+      } finally {
+        if (!ctrl.signal.aborted) setSummaryLoading(false);
+      }
+    };
+    void run();
+    return () => ctrl.abort();
+  }, [period, providerFilter, refreshTick]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const run = async () => {
+      setLogsLoading(true);
+      try {
+        const lParams = new URLSearchParams({
+          limit: String(pageLimit),
+          offset: String(pageOffset),
+        });
+        if (providerFilter !== "all") lParams.set("provider", providerFilter);
+        if (onlyErrors) lParams.set("only_errors", "1");
+        const lRes = await fetch(`/api/v1/usage/requests?${lParams.toString()}`, {
+          credentials: "same-origin",
+          signal: ctrl.signal,
+        });
+        if (!lRes.ok) throw new Error(`加载明细失败 (${lRes.status})`);
+        const lJson: { items: RequestLogItem[]; total: number } = await lRes.json();
+        setLogs(Array.isArray(lJson.items) ? lJson.items : []);
+        setLogsTotal(lJson.total ?? 0);
+      } catch (e: unknown) {
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        setError(e instanceof Error ? e.message : "加载请求明细失败");
+      } finally {
+        if (!ctrl.signal.aborted) setLogsLoading(false);
+      }
+    };
+    void run();
+    return () => ctrl.abort();
+  }, [providerFilter, onlyErrors, pageOffset, refreshTick]);
+
+  const handleRefresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+  }, []);
 
   const totals = summary?.totals;
   const series = summary?.series ?? [];
@@ -268,7 +299,7 @@ export function UsageView() {
           </div>
         </div>
 
-        <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
+        <Button variant="outline" size="sm" onClick={handleRefresh} disabled={loading}>
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           刷新
         </Button>
@@ -394,21 +425,24 @@ export function UsageView() {
           <div className="flex h-40 items-end gap-1.5 overflow-x-auto pt-4">
             {series.map((pt) => {
               const val = chartMetric === "tokens" ? pt.total_tokens : pt.requests;
-              const pct = Math.max(4, Math.round((val / maxVal) * 100));
+              const isEmpty = val <= 0;
+              const pct = isEmpty ? 0 : Math.max(4, Math.round((val / maxVal) * 100));
               const hasErr = pt.error_requests > 0;
               return (
                 <div
                   key={pt.bucket}
-                  className="group flex min-w-[24px] flex-1 flex-col items-center gap-1.5"
+                  className="group flex min-w-[20px] flex-1 flex-col items-center gap-1.5"
                   title={`${pt.bucket}\n请求: ${fmtNum(pt.requests)} (失败 ${fmtNum(pt.error_requests)})\n总 Token: ${fmtTokens(pt.total_tokens)} (入 ${fmtTokens(pt.input_tokens)} / 出 ${fmtTokens(pt.output_tokens)} / 缓存读 ${fmtTokens(pt.cache_read_tokens)})`}
                 >
                   <div className="flex h-28 w-full items-end justify-center">
                     <div
-                      style={{ height: `${pct}%` }}
+                      style={{ height: isEmpty ? "2px" : `${pct}%` }}
                       className={`w-full max-w-[32px] rounded-t-md transition-opacity group-hover:opacity-85 ${
-                        hasErr && chartMetric === "requests"
-                          ? "bg-amber-500/80"
-                          : "bg-[var(--accent)]/80"
+                        isEmpty
+                          ? "bg-black/10"
+                          : hasErr && chartMetric === "requests"
+                            ? "bg-amber-500/80"
+                            : "bg-[var(--accent)]/80"
                       }`}
                     />
                   </div>

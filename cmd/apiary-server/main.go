@@ -2402,6 +2402,7 @@ func main() {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
+		limit, offset = store.NormalizeRequestLogsPagination(limit, offset)
 		onlyErrors := q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true")
 		items, total, err := st.QueryRequestLogs(r.Context(), store.RequestLogsFilter{
 			Provider:     q.Get("provider"),

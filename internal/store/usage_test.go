@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestUsageRollupAndSummaryAndRequestLogs(t *testing.T) {
@@ -109,5 +111,59 @@ func TestUsageRollupAndSummaryAndRequestLogs(t *testing.T) {
 	}
 	if errTotal != 1 || len(errLogs) != 1 || errLogs[0].RequestID != "req-err" || errLogs[0].ErrorCode != "server_is_overloaded" {
 		t.Fatalf("unexpected error logs: total=%d logs=%+v", errTotal, errLogs)
+	}
+}
+
+func TestUsageTTFTExactAverageWithZeroSamplesAndBucketPadding(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "usage_ttft.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// 10 requests with 0 TTFT (pre-header failure) followed by 500ms and 100ms.
+	for i := 0; i < 10; i++ {
+		if err := st.RecordUsageRollupWithTiming(ctx, "acct-1", "key-1", "codex", "gpt-5.4", 0, 0, 0, 0, 0, 502, true); err != nil {
+			t.Fatalf("zero ttft %d: %v", i, err)
+		}
+	}
+	if err := st.RecordUsageRollupWithTiming(ctx, "acct-1", "key-1", "codex", "gpt-5.4", 100, 50, 0, 0, 500, 200, false); err != nil {
+		t.Fatalf("ttft 500: %v", err)
+	}
+	if err := st.RecordUsageRollupWithTiming(ctx, "acct-1", "key-1", "codex", "gpt-5.4", 100, 50, 0, 0, 100, 200, false); err != nil {
+		t.Fatalf("ttft 100: %v", err)
+	}
+
+	summary, err := st.QueryUsageSummary(ctx, UsageQueryFilter{Period: "24h"})
+	if err != nil {
+		t.Fatalf("QueryUsageSummary: %v", err)
+	}
+	if summary.Totals.AvgTTFTMs != 300 {
+		t.Fatalf("expected exact AvgTTFTMs 300.0 (ignoring zero-TTFT rows), got %v", summary.Totals.AvgTTFTMs)
+	}
+	if len(summary.Series) != 24 {
+		t.Fatalf("expected 24 padded hourly buckets for 24h period, got %d", len(summary.Series))
+	}
+
+	// Verify UTF-8 safe truncation on long Chinese error messages.
+	longCN := strings.Repeat("上游服务器过载请稍后重试", 60)
+	if err := st.RecordRequestLog(ctx, RequestLogRecord{
+		RequestID:    "req-cn",
+		Provider:     "codex",
+		Model:        "gpt-5.4",
+		StatusCode:   503,
+		ErrorCode:    "overloaded",
+		ErrorMessage: longCN,
+	}); err != nil {
+		t.Fatalf("RecordRequestLog cn: %v", err)
+	}
+	logs, _, err := st.QueryRequestLogs(ctx, RequestLogsFilter{Limit: 5})
+	if err != nil {
+		t.Fatalf("QueryRequestLogs cn: %v", err)
+	}
+	if len(logs) != 1 || !utf8.ValidString(logs[0].ErrorMessage) || len([]rune(logs[0].ErrorMessage)) != 512 {
+		t.Fatalf("expected valid UTF-8 truncated to 512 runes, got valid=%v runes=%d", utf8.ValidString(logs[0].ErrorMessage), len([]rune(logs[0].ErrorMessage)))
 	}
 }

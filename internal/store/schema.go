@@ -152,6 +152,8 @@ CREATE TABLE IF NOT EXISTS usage_rollups (
 	error_529             INTEGER NOT NULL DEFAULT 0,
 	error_other           INTEGER NOT NULL DEFAULT 0,
 	avg_ttft_ms           REAL NOT NULL DEFAULT 0,
+	ttft_sum_ms           REAL NOT NULL DEFAULT 0,
+	ttft_count            INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (bucket_hour, account_id, gateway_key_id, provider, model)
 );
 
@@ -174,8 +176,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
 	created_at            TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at);
-CREATE INDEX IF NOT EXISTS idx_request_logs_provider_created ON request_logs(provider, created_at);
-CREATE INDEX IF NOT EXISTS idx_request_logs_account_created ON request_logs(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_request_logs_provider_id ON request_logs(provider, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_account_id ON request_logs(account_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS system_settings (
 	key        TEXT PRIMARY KEY,

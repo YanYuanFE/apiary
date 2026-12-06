@@ -147,6 +147,22 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("alter usage_rollups add error_other: %w", err)
 		}
 	}
+	var hasTTFTSum int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('usage_rollups') WHERE name = 'ttft_sum_ms'`).Scan(&hasTTFTSum); err == nil && hasTTFTSum == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_rollups ADD COLUMN ttft_sum_ms REAL NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("alter usage_rollups add ttft_sum_ms: %w", err)
+		}
+	}
+	var hasTTFTCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('usage_rollups') WHERE name = 'ttft_count'`).Scan(&hasTTFTCount); err == nil && hasTTFTCount == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_rollups ADD COLUMN ttft_count INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("alter usage_rollups add ttft_count: %w", err)
+		}
+		// Backfill existing rows that only had avg_ttft_ms.
+		_, _ = tx.ExecContext(ctx, `UPDATE usage_rollups SET ttft_sum_ms = avg_ttft_ms * requests, ttft_count = requests WHERE avg_ttft_ms > 0 AND requests > 0 AND ttft_count = 0`)
+	}
+	_, _ = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_request_logs_provider_id ON request_logs(provider, id DESC)`)
+	_, _ = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_request_logs_account_id ON request_logs(account_id, id DESC)`)
 	var hasGroupID int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('hive_accounts') WHERE name = 'group_id'`).Scan(&hasGroupID); err == nil && hasGroupID == 0 {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE hive_accounts ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`); err != nil {
