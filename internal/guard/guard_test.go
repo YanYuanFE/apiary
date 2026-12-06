@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -106,5 +107,67 @@ func TestGuardL1AndL2ShadowAndCircuitBreaker(t *testing.T) {
 	}
 	if ep, respAPI := ResolveSemanticEndpoint("https://api.openai.com/v1/responses"); ep != "https://api.openai.com/v1/responses" || !respAPI {
 		t.Fatalf("unexpected responses endpoint: %s %v", ep, respAPI)
+	}
+}
+
+func TestSemanticAdaptiveFallbackAndErrorDetail(t *testing.T) {
+	// 1. Reject temperature=0 first, then accept without temperature using max_completion_tokens.
+	calls := 0
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, hasMCT := body["max_completion_tokens"]; !hasMCT {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"expected max_completion_tokens"}}`))
+			return
+		}
+		if _, hasTemp := body["temperature"]; hasTemp {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unsupported value: 'temperature' does not support 0 with this model."}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ALLOW"}}]}`))
+	}))
+	defer srv1.Close()
+
+	verdict, _, _, err := ProbeEndpoint(context.Background(), Config{
+		SemanticAPIURL: srv1.URL + "/v1/chat/completions",
+		SemanticAPIKey: "test-key",
+		SemanticModel:  "gpt-5-nano",
+	})
+	if err != nil || verdict != "ALLOW" || calls != 2 {
+		t.Fatalf("expected adaptive retry to succeed on 2nd call, got verdict=%q calls=%d err=%v", verdict, calls, err)
+	}
+
+	// 2. Legacy provider rejecting max_completion_tokens falls back to max_tokens.
+	legacyCalls := 0
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		legacyCalls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, hasMCT := body["max_completion_tokens"]; hasMCT {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unknown parameter: max_completion_tokens"}}`))
+			return
+		}
+		if _, hasMT := body["max_tokens"]; !hasMT {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"missing max_tokens"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ALLOW"}}]}`))
+	}))
+	defer srv2.Close()
+
+	verdict, _, _, err = ProbeEndpoint(context.Background(), Config{
+		SemanticAPIURL: srv2.URL + "/v1/chat/completions",
+		SemanticAPIKey: "test-key",
+		SemanticModel:  "legacy-model",
+	})
+	if err != nil || verdict != "ALLOW" || legacyCalls != 2 {
+		t.Fatalf("expected legacy max_tokens fallback to succeed, got verdict=%q calls=%d err=%v", verdict, legacyCalls, err)
 	}
 }

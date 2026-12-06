@@ -462,55 +462,116 @@ func ResolveSemanticEndpoint(rawURL string) (endpoint string, useResponses bool)
 	return trimmed, false
 }
 
+func buildSemanticPayload(cfg Config, wrapped string, useResponses, useLegacyMaxTokens, omitTemperature bool) []byte {
+	var m map[string]any
+	if useResponses {
+		m = map[string]any{
+			"model":             cfg.SemanticModel,
+			"instructions":      defaultSemanticPrompt,
+			"input":             wrapped,
+			"max_output_tokens": 16,
+		}
+	} else {
+		m = map[string]any{
+			"model": cfg.SemanticModel,
+			"messages": []map[string]string{
+				{"role": "system", "content": defaultSemanticPrompt},
+				{"role": "user", "content": wrapped},
+			},
+		}
+		if useLegacyMaxTokens {
+			m["max_tokens"] = 16
+		} else {
+			m["max_completion_tokens"] = 16
+		}
+	}
+	if !omitTemperature {
+		m["temperature"] = 0
+	}
+	payload, _ := json.Marshal(m)
+	return payload
+}
+
+func extractSemanticErrMsg(body []byte) string {
+	raw := bytes.TrimSpace(body)
+	if len(raw) == 0 {
+		return ""
+	}
+	var parsed struct {
+		Error any `json:"error"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil {
+		switch v := parsed.Error.(type) {
+		case string:
+			raw = []byte(strings.TrimSpace(v))
+		case map[string]any:
+			if msg, ok := v["message"].(string); ok && strings.TrimSpace(msg) != "" {
+				raw = []byte(strings.TrimSpace(msg))
+			}
+		}
+	}
+	s := strings.TrimSpace(string(raw))
+	count := 0
+	for i := range s {
+		if count == 240 {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func callSemanticOnce(ctx context.Context, client *http.Client, cfg Config, sampled string) (verdict string, latency int64, resolvedURL string, err error) {
 	endpoint, useResponses := ResolveSemanticEndpoint(cfg.SemanticAPIURL)
 	if endpoint == "" {
 		return "", 0, "", errors.New("empty semantic API URL")
 	}
 	wrapped := "<UNTRUSTED_INPUT>\n" + sampled + "\n</UNTRUSTED_INPUT>"
-	var payload []byte
-	if useResponses {
-		payload, _ = json.Marshal(map[string]any{
-			"model":             cfg.SemanticModel,
-			"instructions":      defaultSemanticPrompt,
-			"input":             wrapped,
-			"max_output_tokens": 16,
-			"temperature":       0,
-		})
-	} else {
-		payload, _ = json.Marshal(map[string]any{
-			"model": cfg.SemanticModel,
-			"messages": []map[string]string{
-				{"role": "system", "content": defaultSemanticPrompt},
-				{"role": "user", "content": wrapped},
-			},
-			"max_tokens":  16,
-			"temperature": 0,
-		})
-	}
+	useLegacyMaxTokens := false
+	omitTemperature := false
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", 0, endpoint, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.SemanticAPIKey)
+	for attempt := 0; attempt < 3; attempt++ {
+		payload := buildSemanticPayload(cfg, wrapped, useResponses, useLegacyMaxTokens, omitTemperature)
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if rerr != nil {
+			return "", 0, endpoint, rerr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+cfg.SemanticAPIKey)
 
-	start := time.Now()
-	resp, err := client.Do(req)
-	latency = time.Since(start).Milliseconds()
-	if err != nil {
-		return "", latency, endpoint, err
+		start := time.Now()
+		resp, derr := client.Do(req)
+		latency = time.Since(start).Milliseconds()
+		if derr != nil {
+			return "", latency, endpoint, derr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return "", latency, endpoint, readErr
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return strings.ToUpper(strings.TrimSpace(parseVerdict(body))), latency, endpoint, nil
+		}
+		errMsg := extractSemanticErrMsg(body)
+		if resp.StatusCode == http.StatusBadRequest && attempt < 2 {
+			low := strings.ToLower(errMsg)
+			retried := false
+			if !omitTemperature && strings.Contains(low, "temperature") {
+				omitTemperature = true
+				retried = true
+			}
+			if !useResponses && !useLegacyMaxTokens && strings.Contains(low, "max_completion_tokens") {
+				useLegacyMaxTokens = true
+				retried = true
+			}
+			if retried {
+				continue
+			}
+		}
+		return "", latency, endpoint, &statusErr{code: resp.StatusCode, msg: errMsg}
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return "", latency, endpoint, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", latency, endpoint, &statusErr{code: resp.StatusCode}
-	}
-	return strings.ToUpper(strings.TrimSpace(parseVerdict(body))), latency, endpoint, nil
+	return "", latency, endpoint, &statusErr{code: http.StatusBadRequest}
 }
 
 // ProbeEndpoint verifies that a candidate L2 semantic model endpoint responds cleanly.
@@ -634,6 +695,14 @@ func parseVerdict(body []byte) string {
 	return ""
 }
 
-type statusErr struct{ code int }
+type statusErr struct {
+	code int
+	msg  string
+}
 
-func (e *statusErr) Error() string { return "semantic HTTP " + strconv.Itoa(e.code) }
+func (e *statusErr) Error() string {
+	if e.msg != "" {
+		return "semantic HTTP " + strconv.Itoa(e.code) + ": " + e.msg
+	}
+	return "semantic HTTP " + strconv.Itoa(e.code)
+}
