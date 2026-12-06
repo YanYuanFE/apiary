@@ -91,6 +91,14 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 		t.Fatalf("unexpected turn 1 body: %s", rec1.Body.String())
 	}
 
+	// Late/mismatched callback ID must NOT hijack or evict the parked session.
+	if stale := h.claimParkedTurn(sessID, []struct {
+		CallID  string
+		Content string
+	}{{CallID: "call_stale_from_prev_turn", Content: "old"}}); stale != nil {
+		t.Fatal("stale tool_call_id should not claim active parked turn")
+	}
+
 	// Turn 2: caller resumes with tool result -> MCP tools/call unblocks with result.
 	claimed := h.claimParkedTurn(sessID, []struct {
 		CallID  string
@@ -149,8 +157,8 @@ func TestDecodeStepUsageProtobuf(t *testing.T) {
 	}
 	usageInner = appendVarint(usageInner, 2, 43091)
 	usageInner = appendVarint(usageInner, 3, 2899)
+	usageInner = appendVarint(usageInner, 4, 26)
 	usageInner = appendVarint(usageInner, 5, 8749)
-	usageInner = appendVarint(usageInner, 6, 26)
 	meta := appendProtoBytes(nil, 9, usageInner)
 
 	inTok, outTok, ccTok, crTok := decodeStepUsage(meta)

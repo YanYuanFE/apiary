@@ -176,13 +176,13 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 
 	hasMeta := true
 	rows, err := db.Query(
-		`SELECT idx, status, step_payload, metadata FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
+		`SELECT idx, status, step_payload, metadata FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx ASC`,
 		stepTypePlannerResponse, minStepIndex,
 	)
 	if err != nil {
 		hasMeta = false
 		rows, err = db.Query(
-			`SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
+			`SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx ASC`,
 			stepTypePlannerResponse, minStepIndex,
 		)
 		if err != nil {
@@ -191,33 +191,52 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 	}
 	defer rows.Close()
 
-	if !rows.Next() {
+	var (
+		found                            bool
+		lastIdx                          int64
+		lastStatus                       int
+		lastPayload                      []byte
+		totalIn, totalOut, totalCC, totalCR int64
+	)
+	for rows.Next() {
+		var idx int64
+		var status int
+		var payload, meta []byte
+		if hasMeta {
+			if err := rows.Scan(&idx, &status, &payload, &meta); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := rows.Scan(&idx, &status, &payload); err != nil {
+				return nil, err
+			}
+		}
+		found = true
+		lastIdx = idx
+		lastStatus = status
+		lastPayload = payload
+		if len(meta) > 0 {
+			inTok, outTok, ccTok, crTok := decodeStepUsage(meta)
+			totalIn += inTok
+			totalOut += outTok
+			totalCC += ccTok
+			totalCR += crTok
+		}
+	}
+	if !found {
 		return nil, nil
 	}
-	var idx int64
-	var status int
-	var payload, meta []byte
-	if hasMeta {
-		if err := rows.Scan(&idx, &status, &payload, &meta); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := rows.Scan(&idx, &status, &payload); err != nil {
-			return nil, err
-		}
-	}
-	text, thinking := decodePlannerPayload(payload)
-	inTok, outTok, ccTok, crTok := decodeStepUsage(meta)
+	text, thinking := decodePlannerPayload(lastPayload)
 	return &LiveStep{
-		StepIndex:           idx,
-		Status:              status,
+		StepIndex:           lastIdx,
+		Status:              lastStatus,
 		Text:                text,
 		Thinking:            thinking,
-		InputTokens:         inTok,
-		OutputTokens:        outTok,
-		CacheCreationTokens: ccTok,
-		CacheReadTokens:     crTok,
-		Done:                status == stepStatusCompleted,
+		InputTokens:         totalIn,
+		OutputTokens:        totalOut,
+		CacheCreationTokens: totalCC,
+		CacheReadTokens:     totalCR,
+		Done:                lastStatus == stepStatusCompleted,
 	}, nil
 }
 
@@ -253,13 +272,15 @@ func decodePlannerPayload(raw []byte) (text string, thinking string) {
 }
 
 // decodeStepUsage extracts per-turn token counts from agy's steps.metadata protobuf
-// (field 9 model_usage -> subfields 2: input, 3: output, 5: cache_read, 6: cache_creation).
+// (field 9 model_usage -> subfields 2: input, 3: output, 4: cache_creation [agy-tui 0.1.40],
+// 5: cache_read, with fallback to subfield 6 if 4 is absent).
 func decodeStepUsage(meta []byte) (inTok, outTok, ccTok, crTok int64) {
 	if len(meta) == 0 {
 		return 0, 0, 0, 0
 	}
 	for _, f := range parseProtoFields(meta) {
 		if f.num == 9 && f.wire == 2 {
+			var cc4, cc6 int64
 			for _, sub := range parseProtoFields(f.bytes) {
 				if sub.wire != 0 {
 					continue
@@ -269,11 +290,18 @@ func decodeStepUsage(meta []byte) (inTok, outTok, ccTok, crTok int64) {
 					inTok = int64(sub.varint)
 				case 3:
 					outTok = int64(sub.varint)
+				case 4:
+					cc4 = int64(sub.varint)
 				case 5:
 					crTok = int64(sub.varint)
 				case 6:
-					ccTok = int64(sub.varint)
+					cc6 = int64(sub.varint)
 				}
+			}
+			if cc4 > 0 {
+				ccTok = cc4
+			} else {
+				ccTok = cc6
 			}
 			break
 		}

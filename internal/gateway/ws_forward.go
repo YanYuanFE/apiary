@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -47,7 +48,11 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	clientConn.SetReadLimit(16 << 20)
 	defer clientConn.Close()
+
+	connCtx, connCancel := context.WithCancel(r.Context())
+	defer connCancel()
 
 	var writeMu sync.Mutex
 	writeText := func(payload []byte) error {
@@ -79,8 +84,18 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		for {
 			mt, msg, rerr := clientConn.ReadMessage()
-			readCh <- wsReadItem{mt: mt, msg: msg, err: rerr}
 			if rerr != nil {
+				// Immediately cancel any in-flight handleTurn when the client disconnects.
+				connCancel()
+				select {
+				case readCh <- wsReadItem{err: rerr}:
+				default:
+				}
+				return
+			}
+			select {
+			case readCh <- wsReadItem{mt: mt, msg: msg}:
+			case <-connCtx.Done():
 				return
 			}
 		}
@@ -88,7 +103,7 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-connCtx.Done():
 			return
 		case item := <-readCh:
 			if item.err != nil {
@@ -147,7 +162,8 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Synthesize an internal POST /v1/responses request carrying the original client headers.
-			turnReq := r.Clone(r.Context())
+			turnCtx, turnCancel := context.WithCancel(connCtx)
+			turnReq := r.Clone(turnCtx)
 			turnReq.Method = http.MethodPost
 			turnReq.URL.Path = "/v1/responses"
 			turnReq.Header = r.Header.Clone()
@@ -161,14 +177,21 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			turnReq.ContentLength = int64(len(postBody))
 
 			bridge := &wsSSEBridgeWriter{
-				hdr:       make(http.Header),
-				writeText: writeText,
+				hdr: make(http.Header),
+				writeText: func(b []byte) error {
+					werr := writeText(b)
+					if werr != nil {
+						turnCancel()
+					}
+					return werr
+				},
 			}
 			gw.handleTurn(bridge, turnReq)
 			bridge.finish()
+			turnCancel()
 
 			// If key was revoked (401) or write to client failed, terminate the WebSocket immediately.
-			if bridge.writeErr != nil || bridge.statusCode == http.StatusUnauthorized {
+			if bridge.writeErr != nil || bridge.statusCode == http.StatusUnauthorized || connCtx.Err() != nil {
 				return
 			}
 		}
@@ -240,13 +263,14 @@ func (b *bytesReadCloser) Close() error { return nil }
 
 // wsSSEBridgeWriter adapts Gateway's HTTP/SSE response output into WebSocket text frames.
 type wsSSEBridgeWriter struct {
-	hdr        http.Header
-	statusCode int
-	writeText  func([]byte) error
-	writeErr   error
-	errBuf     bytes.Buffer
-	lineBuf    bytes.Buffer
-	dataBuf    bytes.Buffer
+	hdr          http.Header
+	statusCode   int
+	writeText    func([]byte) error
+	writeErr     error
+	sawTerminal  bool
+	errBuf       bytes.Buffer
+	lineBuf      bytes.Buffer
+	dataBuf      bytes.Buffer
 }
 
 func (w *wsSSEBridgeWriter) Header() http.Header {
@@ -307,6 +331,15 @@ func (w *wsSSEBridgeWriter) flushEvent() {
 	if data == "" || data == "[DONE]" || w.writeErr != nil {
 		return
 	}
+	var ev struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal([]byte(data), &ev) == nil {
+		switch ev.Type {
+		case "response.completed", "response.failed", "response.incomplete", "error":
+			w.sawTerminal = true
+		}
+	}
 	w.writeErr = w.writeText([]byte(data))
 }
 
@@ -332,6 +365,7 @@ func (w *wsSSEBridgeWriter) finish() {
 				},
 			})
 		}
+		w.sawTerminal = true
 		w.writeErr = w.writeText(frame)
 		return
 	}
@@ -340,4 +374,21 @@ func (w *wsSSEBridgeWriter) finish() {
 		w.lineBuf.Reset()
 	}
 	w.flushEvent()
+	// If upstream ended prematurely after HTTP 200 without a terminal event, emit response.failed
+	// so the WebSocket client does not hang indefinitely waiting for turn completion.
+	if !w.sawTerminal && w.writeErr == nil {
+		failFrame, _ := json.Marshal(map[string]any{
+			"type": "response.failed",
+			"response": map[string]any{
+				"status": "failed",
+				"error": map[string]any{
+					"type":    "api_error",
+					"code":    "upstream_stream_incomplete",
+					"message": "upstream stream ended before sending a terminal event",
+				},
+			},
+		})
+		w.sawTerminal = true
+		w.writeErr = w.writeText(failFrame)
+	}
 }

@@ -50,6 +50,23 @@ func TranslateRequestBody(from, to provider.Protocol, body []byte, strippedModel
 		return body, hdr.Stream, nil
 	}
 
+	if from == provider.ProtocolResponses {
+		var statefulCheck struct {
+			PreviousResponseID string `json:"previous_response_id"`
+			Conversation       any    `json:"conversation"`
+		}
+		if json.Unmarshal(body, &statefulCheck) == nil {
+			if strings.TrimSpace(statefulCheck.PreviousResponseID) != "" {
+				return nil, hdr.Stream, fmt.Errorf("previous_response_id is not supported when translating to non-Responses providers; resend full conversation input")
+			}
+			if statefulCheck.Conversation != nil {
+				if s, ok := statefulCheck.Conversation.(string); !ok || strings.TrimSpace(s) != "" {
+					return nil, hdr.Stream, fmt.Errorf("stateful conversation is not supported when translating to non-Responses providers; resend full conversation input")
+				}
+			}
+		}
+	}
+
 	ir, err := ParseIRRequest(from, body)
 	if err != nil {
 		return nil, hdr.Stream, err

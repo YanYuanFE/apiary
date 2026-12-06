@@ -688,25 +688,37 @@ func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
 	CallID  string
 	Content string
 }) *parkedAgyTurn {
-	// Strictly require the Gateway-verified X-Apiary-Session-Id; never fall back to unverified
-	// tool_call_id lookups across callers.
+	// Strictly require the Gateway-verified X-Apiary-Session-Id AND atomically verify that at
+	// least one incoming tool_call_id matches the session's current pendingCalls BEFORE removing
+	// it from h.parked (preventing late duplicate callbacks from hijacking a newer tool batch).
 	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
+	if sid == "" || len(results) == 0 {
 		return nil
 	}
 	h.parkedMu.Lock()
 	p := h.parked[sid]
-	if p != nil {
-		delete(h.parked, sid)
-	}
-	h.parkedMu.Unlock()
 	if p == nil {
+		h.parkedMu.Unlock()
 		return nil
 	}
 	p.mu.Lock()
+	matched := false
+	for _, res := range results {
+		if _, ok := p.pendingCalls[res.CallID]; ok {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		p.mu.Unlock()
+		h.parkedMu.Unlock()
+		return nil
+	}
 	pending := p.pendingCalls
 	p.pendingCalls = nil
 	p.mu.Unlock()
+	delete(h.parked, sid)
+	h.parkedMu.Unlock()
 	delivered := make(map[string]bool, len(results))
 	for _, res := range results {
 		if c, ok := pending[res.CallID]; ok {
@@ -910,11 +922,6 @@ func (h *WorkerHandler) driveTurnLoop(
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	flusher, _ := w.(http.Flusher)
-	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
-		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
-			turn.onCompleted(uuid, turn.sentText)
-		}
-	}
 	if stream {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -979,24 +986,27 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			batchTimer.Stop()
 
-			// Advance stepBase past the current turn's completed PLANNER_RESPONSE step before
-			// parking so the resumed turn only reads new steps written after tool_result delivery.
+			// Capture and settle pre-park token usage, then advance stepBase & reset per-turn
+			// accumulators so parked usage is neither lost nor double-counted on resume.
 			if p := resolveOwnDB(); p != "" {
+				if step, _ := ReadLiveReply(p, turn.stepBase); step != nil {
+					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
+						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
+					}
+				}
 				if curIdx, ok := LastStepIndex(p); ok && curIdx > turn.stepBase {
 					turn.stepBase = curIdx
 					turn.baseKnown = true
 				}
 			}
+			parkIn, parkOut, parkCC, parkCR := turn.inTok, turn.outTok, turn.ccTok, turn.crTok
+			parkText, parkThink := turn.sentText, turn.sentThink
+			turn.inTok, turn.outTok, turn.ccTok, turn.crTok = 0, 0, 0, 0
 			turn.sentText = ""
 			turn.sentThink = ""
 
 			if !h.parkTurn(turn, calls) {
-				if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
-		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
-			turn.onCompleted(uuid, turn.sentText)
-		}
-	}
-	if stream {
+				if stream {
 					errPayload, _ := json.Marshal(map[string]any{
 						"type": "error",
 						"error": map[string]any{
@@ -1016,12 +1026,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			keptParked = true
 
-			if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
-		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
-			turn.onCompleted(uuid, turn.sentText)
-		}
-	}
-	if stream {
+			if stream {
 				for i, c := range calls {
 					emitChunk(map[string]any{
 						"role": "assistant",
@@ -1038,6 +1043,9 @@ func (h *WorkerHandler) driveTurnLoop(
 					_, _ = fmt.Fprintf(w, ": apiary-parked call_id=%s session_id=%s\n\n", c.CallID, turn.sessionID)
 				}
 				emitChunk(map[string]any{}, "tool_calls")
+				if parkIn > 0 || parkOut > 0 || parkCC > 0 || parkCR > 0 {
+					_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n", parkIn, parkOut, parkCC, parkCR)
+				}
 				_, _ = w.Write([]byte("data: [DONE]\n\n"))
 				if flusher != nil {
 					flusher.Flush()
@@ -1060,17 +1068,20 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			w.Header().Set("X-Apiary-Tool-Call-Id", strings.Join(callIDs, ","))
 			w.Header().Set("X-Apiary-Session-Id", turn.sessionID)
+			if parkIn > 0 || parkOut > 0 || parkCC > 0 || parkCR > 0 {
+				w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", parkIn, parkOut, parkCC, parkCR))
+			}
 			w.Header().Set("Content-Type", "application/json")
 			msg := map[string]any{
 				"role":       "assistant",
 				"content":    nil,
 				"tool_calls": toolCallsPayload,
 			}
-			if turn.sentText != "" {
-				msg["content"] = turn.sentText
+			if parkText != "" {
+				msg["content"] = parkText
 			}
-			if turn.sentThink != "" {
-				msg["reasoning_content"] = turn.sentThink
+			if parkThink != "" {
+				msg["reasoning_content"] = parkThink
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":      chatID,
