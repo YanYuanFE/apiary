@@ -810,3 +810,102 @@ func TestGatewayBoundGroupIsolationAndSessionAffinity(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayBareModelProviderResolution(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "gw-bare.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, agyGroupKey, err := st.CreateGatewayKeyWithGroup(ctx, "gk-agy-group", "subrouter-agy", nil, 120, 20, "shared:agy_only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mixedKey, err := st.CreateGatewayKey(ctx, "gk-mixed", "subrouter-mixed", nil, 120, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var routed []string
+	gw := &Gateway{
+		Store:      st,
+		Guard:      guard.New(guard.Config{}),
+		Strategy:   scheduler.StrategySmart,
+		QueueLimit: -1,
+		SeatsFunc: func(ctx context.Context) ([]scheduler.Seat, error) {
+			return []scheduler.Seat{
+				{
+					AccountID:     "agy-group-pod",
+					Provider:      provider.ProviderAgy,
+					GroupID:       "shared:agy_only",
+					Status:        hive.StatusReady,
+					MaxActive:     2,
+					AllowedModels: []string{"gemini-4-neon", "claude-sonnet-5-5", "claude-opus-5-5"},
+				},
+				{
+					AccountID:     "claude-pool-pod",
+					Provider:      provider.ProviderClaudeCode,
+					Status:        hive.StatusReady,
+					MaxActive:     2,
+					AllowedModels: []string{"claude-sonnet-5-5"},
+				},
+				{
+					AccountID:     "agy-pool-pod",
+					Provider:      provider.ProviderAgy,
+					Status:        hive.StatusReady,
+					MaxActive:     2,
+					AllowedModels: []string{"claude-sonnet-5-5"},
+				},
+			}, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			mu.Lock()
+			routed = append(routed, seat.AccountID+":"+string(seat.Provider))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return http.StatusOK, false
+		},
+	}
+
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	// 1. Bare claude-sonnet-5-5 on an agy-only bound group resolves to the agy seat.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+agyGroupKey)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for bare claude-sonnet-5-5 in agy group, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Explicit claude_code/claude-sonnet-5-5 on the same agy-only group must NOT fall back to agy.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude_code/claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+agyGroupKey)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for explicit claude_code/ prefix in agy-only group, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Bare claude-sonnet-5-5 in a mixed pool keeps the heuristic preference (claude_code over agy).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+mixedKey)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for bare claude-sonnet-5-5 in mixed pool, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	got := append([]string(nil), routed...)
+	mu.Unlock()
+	want := []string{"agy-group-pod:agy", "claude-pool-pod:claude_code"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("routed = %v, want %v", got, want)
+	}
+}

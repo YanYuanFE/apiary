@@ -108,6 +108,13 @@ func BuiltinModels(prov ProviderName) []ModelOption {
 // Explicit prefixes ("codex/", "grok/", "agy/", "agy-tui/", "claude/", "claude_code/", "gemini/")
 // take precedence over heuristic matching.
 func InferProvider(raw string) (ProviderName, string) {
+	prov, model, _ := InferProviderExplicit(raw)
+	return prov, model
+}
+
+// InferProviderExplicit resolves the target provider and stripped model ID from an incoming model
+// string, also reporting whether the caller specified an explicit provider prefix.
+func InferProviderExplicit(raw string) (ProviderName, string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	low := strings.ToLower(trimmed)
 	for _, entry := range []struct {
@@ -129,20 +136,20 @@ func InferProvider(raw string) (ProviderName, string) {
 		{"google/", ProviderGemini},
 	} {
 		if strings.HasPrefix(low, entry.prefix) {
-			return entry.prov, strings.TrimSpace(trimmed[len(entry.prefix):])
+			return entry.prov, strings.TrimSpace(trimmed[len(entry.prefix):]), true
 		}
 	}
 	switch {
 	case strings.HasPrefix(low, "grok-") || low == "grok":
-		return ProviderGrok, trimmed
+		return ProviderGrok, trimmed, false
 	case strings.HasPrefix(low, "gpt-oss") || strings.HasPrefix(low, "gemini-4-"):
-		return ProviderAgy, trimmed
+		return ProviderAgy, trimmed, false
 	case strings.Contains(low, "codex") || strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
-		return ProviderCodex, trimmed
+		return ProviderCodex, trimmed, false
 	case strings.Contains(low, "gemini"):
-		return ProviderGemini, trimmed
+		return ProviderGemini, trimmed, false
 	default:
-		return ProviderClaudeCode, trimmed
+		return ProviderClaudeCode, trimmed, false
 	}
 }
 

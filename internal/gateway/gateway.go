@@ -926,26 +926,18 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	prov, strippedModel := provider.InferProvider(meta.Model)
+	prov, strippedModel, explicitProv := provider.InferProviderExplicit(meta.Model)
 	if strippedModel != "" {
 		meta.Model = strippedModel
 	}
 	if strings.TrimSpace(meta.Model) == "" && prov == provider.ProviderClaudeCode {
 		meta.Model = "claude-sonnet-4-5"
 	}
-	if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
+	if explicitProv && len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
 		writeErr(w, http.StatusForbidden, "permission_error", "provider_not_allowed",
 			"Gateway key is not authorized for provider "+string(prov)+".")
 		return
 	}
-
-	if ok, retryAfter := gw.acquireKeyConcurrency(keyRec); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_key_rate_limited",
-			"Gateway key RPM or concurrency limit exceeded.")
-		return
-	}
-	defer gw.releaseKeyConcurrency(keyRec.ID)
 
 	// Strip all untrusted internal routing headers from external clients before server-authoritative assignment.
 	r.Header.Del("X-Apiary-Sticky-Pod")
@@ -965,13 +957,31 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
+	if !explicitProv {
+		prov = resolveBareProvider(prov, meta.Model, keyRec.BoundGroupID, keyRec.AllowedProviders, stickyPod, isToolWakeup, seats, now)
+		if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
+			writeErr(w, http.StatusForbidden, "permission_error", "provider_not_allowed",
+				"Gateway key is not authorized for provider "+string(prov)+".")
+			return
+		}
+	}
+
+	if ok, retryAfter := gw.acquireKeyConcurrency(keyRec); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_key_rate_limited",
+			"Gateway key RPM or concurrency limit exceeded.")
+		return
+	}
+	defer gw.releaseKeyConcurrency(keyRec.ID)
+
 	reqCtx := scheduler.RequestContext{
 		Provider:        prov,
 		RequiredGroupID: keyRec.BoundGroupID,
 		Model:           meta.Model,
 		StickyPodID:     stickyPod,
 		IsToolWakeup:    isToolWakeup,
-		Now:             time.Now(),
+		Now:             now,
 	}
 
 	tr := gw.tracker()
@@ -1329,6 +1339,71 @@ func extractIncomingToolUseIDs(body []byte) []string {
 func inferProvider(model string) provider.ProviderName {
 	prov, _ := provider.InferProvider(model)
 	return prov
+}
+
+// resolveBareProvider resolves the target provider for a bare (non-prefixed) model name.
+// It preserves the heuristic preferred provider whenever that provider is authorized and has
+// at least one eligible or waitable seat for the model in the caller's group. Otherwise it
+// falls back to another authorized provider in the caller's group that can serve the model
+// (preferring an immediately eligible seat over a temporarily busy waitable seat).
+func resolveBareProvider(
+	preferred provider.ProviderName,
+	model string,
+	groupID string,
+	allowedProviders []string,
+	stickyPod string,
+	isToolWakeup bool,
+	seats []scheduler.Seat,
+	now time.Time,
+) provider.ProviderName {
+	allowed := func(p provider.ProviderName) bool {
+		return len(allowedProviders) == 0 || slices.Contains(allowedProviders, string(p))
+	}
+	probeFor := func(p provider.ProviderName) scheduler.RequestContext {
+		return scheduler.RequestContext{
+			Provider:        p,
+			RequiredGroupID: groupID,
+			Model:           model,
+			StickyPodID:     stickyPod,
+			IsToolWakeup:    isToolWakeup,
+			Now:             now,
+		}
+	}
+
+	// 1. Preserve heuristic preference when authorized and backed by an eligible/waitable seat.
+	if allowed(preferred) {
+		prefProbe := probeFor(preferred)
+		for _, s := range seats {
+			if s.Provider == preferred && (s.Eligible(prefProbe) || s.Waitable(prefProbe)) {
+				return preferred
+			}
+		}
+	}
+
+	// 2. Fall back to another authorized provider in the caller's group that serves the model.
+	var eligibleFallback, waitableFallback provider.ProviderName
+	for _, s := range seats {
+		if s.Provider == "" || s.Provider == preferred || !allowed(s.Provider) {
+			continue
+		}
+		probe := probeFor(s.Provider)
+		if s.Eligible(probe) {
+			if eligibleFallback == "" || string(s.Provider) < string(eligibleFallback) {
+				eligibleFallback = s.Provider
+			}
+		} else if s.Waitable(probe) {
+			if waitableFallback == "" || string(s.Provider) < string(waitableFallback) {
+				waitableFallback = s.Provider
+			}
+		}
+	}
+	if eligibleFallback != "" {
+		return eligibleFallback
+	}
+	if waitableFallback != "" {
+		return waitableFallback
+	}
+	return preferred
 }
 
 func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {
