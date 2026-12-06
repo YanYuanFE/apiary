@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, BarChart3, Clock, Database, RefreshCw, Zap } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import {
+  ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
+  ChartTooltip,
+  ChartTooltipContent,
+  type ChartConfig,
+} from "./ui/chart";
 import { Switch } from "./ui/switch";
 import {
   Table,
@@ -161,6 +170,35 @@ const PROVIDERS = [
   { id: "gemini", label: "Gemini" },
 ] as const;
 
+const TOKEN_CHART_CONFIG = {
+  input_tokens: { label: "输入 Token", color: "var(--chart-1)" },
+  output_tokens: { label: "输出 Token", color: "var(--chart-2)" },
+  cache_read_tokens: { label: "缓存读取", color: "var(--chart-3)" },
+  cache_creation_tokens: { label: "缓存写入", color: "var(--chart-4)" },
+} satisfies ChartConfig;
+
+const REQUEST_CHART_CONFIG = {
+  ok_requests: { label: "成功请求", color: "var(--chart-1)" },
+  error_requests: { label: "失败请求", color: "var(--chart-5)" },
+} satisfies ChartConfig;
+
+function fmtBucketTooltipLabel(bucket: string, unit: "hour" | "day"): string {
+  if (!bucket) return "";
+  if (unit === "hour") {
+    const d = new Date(bucket);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+    }
+  }
+  return bucket;
+}
+
 export function UsageView() {
   const [period, setPeriod] = useState<string>("24h");
   const [providerFilter, setProviderFilter] = useState<string>("all");
@@ -242,9 +280,15 @@ export function UsageView() {
 
   const totals = summary?.totals;
   const series = summary?.series ?? [];
-  const maxVal = Math.max(
-    1,
-    ...series.map((p) => (chartMetric === "tokens" ? p.total_tokens : p.requests)),
+  const bucketUnit = summary?.bucket_unit ?? "day";
+  const chartData = useMemo(
+    () =>
+      series.map((pt) => ({
+        ...pt,
+        label: fmtBucket(pt.bucket, bucketUnit),
+        ok_requests: Math.max(0, pt.requests - pt.error_requests),
+      })),
+    [series, bucketUnit],
   );
 
   const groupRows: UsageGroupRow[] =
@@ -417,42 +461,119 @@ export function UsageView() {
           </div>
         </div>
 
-        {series.length === 0 ? (
+        {chartData.length === 0 ? (
           <div className="py-10 text-center text-sm text-[var(--muted-foreground)]">
             当前时间窗口暂无用量记录
           </div>
+        ) : chartMetric === "tokens" ? (
+          <ChartContainer config={TOKEN_CHART_CONFIG} className="aspect-auto h-64 w-full">
+            <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+              <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--border)" />
+              <XAxis
+                dataKey="label"
+                tickLine={false}
+                axisLine={false}
+                tickMargin={8}
+                minTickGap={16}
+              />
+              <YAxis
+                tickLine={false}
+                axisLine={false}
+                width={52}
+                tickFormatter={(v: number) => fmtTokens(v)}
+              />
+              <ChartTooltip
+                cursor={{ fill: "rgba(0,0,0,0.04)" }}
+                content={
+                  <ChartTooltipContent
+                    labelFormatter={(_, payload) => {
+                      const raw = payload?.[0]?.payload?.bucket;
+                      return typeof raw === "string"
+                        ? fmtBucketTooltipLabel(raw, bucketUnit)
+                        : "";
+                    }}
+                    valueFormatter={(v) => fmtTokens(v)}
+                  />
+                }
+              />
+              <ChartLegend content={<ChartLegendContent />} />
+              <Bar
+                dataKey="input_tokens"
+                stackId="tokens"
+                fill="var(--color-input_tokens)"
+                radius={[0, 0, 2, 2]}
+                maxBarSize={28}
+              />
+              <Bar
+                dataKey="output_tokens"
+                stackId="tokens"
+                fill="var(--color-output_tokens)"
+                maxBarSize={28}
+              />
+              <Bar
+                dataKey="cache_read_tokens"
+                stackId="tokens"
+                fill="var(--color-cache_read_tokens)"
+                maxBarSize={28}
+              />
+              <Bar
+                dataKey="cache_creation_tokens"
+                stackId="tokens"
+                fill="var(--color-cache_creation_tokens)"
+                radius={[3, 3, 0, 0]}
+                maxBarSize={28}
+              />
+            </BarChart>
+          </ChartContainer>
         ) : (
-          <div className="flex h-40 items-end gap-1.5 overflow-x-auto pt-4">
-            {series.map((pt) => {
-              const val = chartMetric === "tokens" ? pt.total_tokens : pt.requests;
-              const isEmpty = val <= 0;
-              const pct = isEmpty ? 0 : Math.max(4, Math.round((val / maxVal) * 100));
-              const hasErr = pt.error_requests > 0;
-              return (
-                <div
-                  key={pt.bucket}
-                  className="group flex min-w-[20px] flex-1 flex-col items-center gap-1.5"
-                  title={`${pt.bucket}\n请求: ${fmtNum(pt.requests)} (失败 ${fmtNum(pt.error_requests)})\n总 Token: ${fmtTokens(pt.total_tokens)} (入 ${fmtTokens(pt.input_tokens)} / 出 ${fmtTokens(pt.output_tokens)} / 缓存读 ${fmtTokens(pt.cache_read_tokens)})`}
-                >
-                  <div className="flex h-28 w-full items-end justify-center">
-                    <div
-                      style={{ height: isEmpty ? "2px" : `${pct}%` }}
-                      className={`w-full max-w-[32px] rounded-t-md transition-opacity group-hover:opacity-85 ${
-                        isEmpty
-                          ? "bg-black/10"
-                          : hasErr && chartMetric === "requests"
-                            ? "bg-amber-500/80"
-                            : "bg-[var(--accent)]/80"
-                      }`}
-                    />
-                  </div>
-                  <span className="truncate font-mono text-[10px] text-[var(--muted-foreground)]">
-                    {fmtBucket(pt.bucket, summary?.bucket_unit ?? "day")}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+          <ChartContainer config={REQUEST_CHART_CONFIG} className="aspect-auto h-64 w-full">
+            <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+              <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--border)" />
+              <XAxis
+                dataKey="label"
+                tickLine={false}
+                axisLine={false}
+                tickMargin={8}
+                minTickGap={16}
+              />
+              <YAxis
+                tickLine={false}
+                axisLine={false}
+                width={44}
+                allowDecimals={false}
+                tickFormatter={(v: number) => fmtNum(v)}
+              />
+              <ChartTooltip
+                cursor={{ fill: "rgba(0,0,0,0.04)" }}
+                content={
+                  <ChartTooltipContent
+                    labelFormatter={(_, payload) => {
+                      const raw = payload?.[0]?.payload?.bucket;
+                      return typeof raw === "string"
+                        ? fmtBucketTooltipLabel(raw, bucketUnit)
+                        : "";
+                    }}
+                    valueFormatter={(v) => fmtNum(v)}
+                  />
+                }
+              />
+              <ChartLegend content={<ChartLegendContent />} />
+              <Bar
+                dataKey="ok_requests"
+                stackId="reqs"
+                fill="var(--color-ok_requests)"
+                radius={[0, 0, 2, 2]}
+                maxBarSize={28}
+              />
+              <Bar
+                dataKey="error_requests"
+                stackId="reqs"
+                fill="var(--color-error_requests)"
+                radius={[3, 3, 0, 0]}
+                maxBarSize={28}
+              />
+            </BarChart>
+          </ChartContainer>
         )}
       </div>
 

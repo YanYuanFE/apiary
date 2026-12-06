@@ -18,6 +18,11 @@
   --destructive-foreground: #ffffff;
   --ring: #b45309;
   --radius: 0.5rem;
+  --chart-1: #b45309;
+  --chart-2: #0f766e;
+  --chart-3: #d97706;
+  --chart-4: #6366f1;
+  --chart-5: #dc2626;
 }
 
 @layer base {
