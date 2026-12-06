@@ -1970,19 +1970,19 @@ export function App() {
       <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[var(--background)] px-4 py-12 text-[var(--foreground)]">
         <Toaster position="top-right" richColors closeButton />
 
-        {/* Subtle architectural drafting hairlines matching Cellular Containment */}
+        {/* Crisp architectural drafting grid with cobalt highlight */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 opacity-[0.35]"
+          className="pointer-events-none absolute inset-0 opacity-[0.45]"
           style={{
             backgroundImage:
-              "radial-gradient(circle at 50% 42%, rgba(180,83,9,0.08) 0%, transparent 52%), linear-gradient(to right, rgba(20,20,19,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(20,20,19,0.04) 1px, transparent 1px)",
-            backgroundSize: "100% 100%, 48px 48px, 48px 48px",
+              "radial-gradient(circle at 50% 38%, rgba(37,99,235,0.10) 0%, transparent 55%), linear-gradient(to right, rgba(15,23,42,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(15,23,42,0.04) 1px, transparent 1px)",
+            backgroundSize: "100% 100%, 40px 40px, 40px 40px",
           }}
         />
 
         <div className="relative z-10 w-full max-w-[400px]">
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-8 shadow-[0_12px_40px_-16px_rgba(20,20,19,0.12)]">
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-8 shadow-[0_20px_50px_-20px_rgba(15,23,42,0.14)]">
             <div className="flex flex-col items-center text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--background)] p-2.5 shadow-2xs">
                 <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
@@ -2055,20 +2055,22 @@ export function App() {
   return (
     <div className="flex min-h-screen flex-col bg-[var(--background)] text-[var(--foreground)] md:flex-row">
       <Toaster position="top-right" richColors closeButton />
-      {/* Desktop Sidebar: sticky viewport height + independently scrollable nav */}
-      <aside className="hidden w-60 shrink-0 flex-col overflow-hidden border-r border-[var(--border)] bg-[var(--card)] md:sticky md:top-0 md:flex md:h-screen md:max-h-screen">
+      {/* Desktop Sidebar: dark architectural slate navigation */}
+      <aside className="hidden w-60 shrink-0 flex-col overflow-hidden border-r border-[var(--sidebar-border)] bg-[var(--sidebar-bg)] text-[var(--sidebar-foreground)] md:sticky md:top-0 md:flex md:h-screen md:max-h-screen">
         <div className="flex h-16 shrink-0 items-center gap-3 px-5">
-          <img src="/favicon.svg" alt="Apiary Logo" className="h-8 w-8 shrink-0" />
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] p-1.5 ring-1 ring-white/10">
+            <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
+          </div>
           <div className="min-w-0">
-            <div className="text-base font-bold tracking-[-0.03em] text-[var(--foreground)]">
+            <div className="font-display text-base font-bold tracking-[-0.03em] text-white">
               Apiary
             </div>
-            <div className="text-[13px] text-[var(--muted-foreground)]">
-              订阅隔离控制台
+            <div className="text-xs text-[var(--sidebar-muted)]">
+              Control Plane
             </div>
           </div>
         </div>
-        <Separator />
+        <div className="h-px w-full bg-[var(--sidebar-border)]" />
         <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -2077,31 +2079,56 @@ export function App() {
               <button
                 key={item.id}
                 onClick={() => setSection(item.id)}
-                className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors duration-150 ${
+                className={`group relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-[background-color,color] duration-150 ${
                   active
-                    ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-foreground)]"
-                    : "text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
+                    ? "bg-[var(--sidebar-active-bg)] font-semibold text-white"
+                    : "text-[var(--sidebar-muted)] hover:bg-white/[0.05] hover:text-[var(--sidebar-foreground)]"
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                {active && (
+                  <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[#3b82f6]" />
+                )}
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${
+                    active ? "text-[#60a5fa]" : "text-[var(--sidebar-muted)] group-hover:text-[var(--sidebar-foreground)]"
+                  }`}
+                />
                 <span>{item.label}</span>
               </button>
             );
           })}
         </nav>
-        <Separator />
-        <div className="shrink-0 space-y-2.5 px-5 py-3.5 text-[13px] text-[var(--muted-foreground)]">
-          <div>
-            <div>事件通道：{sseConnected ? "已连接" : "重连中"}</div>
-            <div className="mt-0.5">
-              网络平面：{overview?.netd_connected ? "在线" : "离线"}
+        <div className="h-px w-full bg-[var(--sidebar-border)]" />
+        <div className="shrink-0 space-y-2.5 bg-[var(--sidebar-surface)]/70 px-5 py-3.5 text-xs text-[var(--sidebar-muted)]">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span>事件通道</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--sidebar-foreground)]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    sseConnected ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                {sseConnected ? "已连接" : "重连中"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>网络平面</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--sidebar-foreground)]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    overview?.netd_connected ? "bg-emerald-400" : "bg-slate-500"
+                  }`}
+                />
+                {overview?.netd_connected ? "在线" : "离线"}
+              </span>
             </div>
           </div>
           {authRequired && (
             <button
               type="button"
               onClick={() => void handleAdminLogout()}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
+              className="inline-flex items-center gap-1.5 pt-1 text-xs font-medium text-[var(--sidebar-muted)] transition-colors hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
               退出登录
@@ -2111,19 +2138,32 @@ export function App() {
       </aside>
 
       {/* Mobile Top Bar */}
-      <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-3 md:hidden">
+      <div className="border-b border-[var(--sidebar-border)] bg-[var(--sidebar-bg)] px-4 py-3 text-[var(--sidebar-foreground)] md:hidden">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <img src="/favicon.svg" alt="Apiary Logo" className="h-7 w-7 shrink-0" />
-            <span className="text-base font-bold tracking-[-0.03em]">Apiary</span>
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] p-1">
+              <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
+            </div>
+            <span className="font-display text-base font-bold tracking-[-0.03em] text-white">Apiary</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <Button variant="outline" size="sm" onClick={() => void refreshAll()}>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="border border-white/15 bg-white/[0.06] text-white hover:bg-white/[0.12] hover:text-white"
+              onClick={() => void refreshAll()}
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
               刷新
             </Button>
             {authRequired && (
-              <Button variant="ghost" size="sm" onClick={() => void handleAdminLogout()} aria-label="退出登录">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-[var(--sidebar-muted)] hover:bg-white/[0.08] hover:text-white"
+                onClick={() => void handleAdminLogout()}
+                aria-label="退出登录"
+              >
                 <LogOut className="h-3.5 w-3.5" />
               </Button>
             )}
@@ -2134,10 +2174,10 @@ export function App() {
             <button
               key={item.id}
               onClick={() => setSection(item.id)}
-              className={`shrink-0 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 ${
+              className={`shrink-0 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 ${
                 section === item.id
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
-                  : "text-[var(--muted-foreground)] hover:bg-[var(--muted)]"
+                  ? "bg-[var(--sidebar-active-bg)] text-white"
+                  : "text-[var(--sidebar-muted)] hover:bg-white/[0.06] hover:text-white"
               }`}
             >
               {item.label}

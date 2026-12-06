@@ -1,28 +1,40 @@
 @import "tailwindcss";
 
 :root {
-  --background: #faf9f6;
-  --foreground: #141413;
+  --background: #f4f6f9;
+  --foreground: #0f172a;
   --card: #ffffff;
-  --card-foreground: #141413;
-  --muted: #f2f0ea;
-  --muted-foreground: #5c5952;
-  --border: #e5e2d9;
-  --input: #dcd8cd;
-  --primary: #141413;
-  --primary-foreground: #faf9f6;
-  --accent: #b45309;
-  --accent-soft: #fef3c7;
-  --accent-foreground: #78350f;
-  --destructive: #b91c1c;
+  --card-foreground: #0f172a;
+  --muted: #eef2f6;
+  --muted-foreground: #475569;
+  --border: #e2e8f0;
+  --input: #cbd5e1;
+  --primary: #0f172a;
+  --primary-foreground: #f8fafc;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-foreground: #1d4ed8;
+  --destructive: #dc2626;
   --destructive-foreground: #ffffff;
-  --ring: #b45309;
-  --radius: 0.5rem;
-  --chart-1: #b45309;
-  --chart-2: #0f766e;
-  --chart-3: #d97706;
-  --chart-4: #6366f1;
-  --chart-5: #dc2626;
+  --ring: #2563eb;
+  --radius: 0.625rem;
+
+  /* Dark architectural sidebar tokens */
+  --sidebar-bg: #0b1220;
+  --sidebar-surface: #131c31;
+  --sidebar-border: rgba(148, 163, 184, 0.14);
+  --sidebar-foreground: #f1f5f9;
+  --sidebar-muted: #94a3b8;
+  --sidebar-active-bg: rgba(37, 99, 235, 0.18);
+  --sidebar-active-fg: #93c5fd;
+
+  /* Crisp cool-spectrum chart palette */
+  --chart-1: #2563eb;
+  --chart-2: #0d9488;
+  --chart-3: #6366f1;
+  --chart-4: #0284c7;
+  --chart-5: #e11d48;
 }
 
 @layer base {
@@ -32,6 +44,13 @@
     line-height: 1.5;
     background-color: var(--background);
     color: var(--foreground);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  h1,
+  h2,
+  .font-display {
+    font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
   }
 
   button:not(:disabled),
@@ -51,6 +70,12 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.apiary-grid-bg {
+  background-color: var(--background);
+  background-image: radial-gradient(rgba(15, 23, 42, 0.08) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 
 @media (prefers-reduced-motion: reduce) {

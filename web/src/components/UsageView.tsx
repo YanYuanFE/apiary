@@ -358,12 +358,14 @@ export function UsageView() {
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-          <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--muted-foreground)]">
             <span>总请求数</span>
-            <BarChart3 className="h-4 w-4 text-[var(--accent)]" />
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <BarChart3 className="h-3.5 w-3.5" />
+            </span>
           </div>
-          <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
+          <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
             {fmtNum(totals?.requests)}
           </div>
           <div className="mt-1.5 flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
@@ -378,12 +380,14 @@ export function UsageView() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-          <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--muted-foreground)]">
             <span>总 Token 消耗</span>
-            <Zap className="h-4 w-4 text-[var(--accent)]" />
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Zap className="h-3.5 w-3.5" />
+            </span>
           </div>
-          <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
+          <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
             {fmtTokens(totals?.total_tokens)}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--muted-foreground)]">
@@ -395,12 +399,14 @@ export function UsageView() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-          <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--muted-foreground)]">
             <span>缓存命中率</span>
-            <Database className="h-4 w-4 text-[var(--accent)]" />
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Database className="h-3.5 w-3.5" />
+            </span>
           </div>
-          <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
+          <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
             {(totals?.cache_hit_rate ?? 0).toFixed(1)}%
           </div>
           <div className="mt-1.5 text-xs text-[var(--muted-foreground)]">
@@ -408,12 +414,14 @@ export function UsageView() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4">
-          <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--muted-foreground)]">
             <span>平均首字延迟 (TTFT)</span>
-            <Clock className="h-4 w-4 text-[var(--accent)]" />
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Clock className="h-3.5 w-3.5" />
+            </span>
           </div>
-          <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
+          <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
             {fmtMs(totals?.avg_ttft_ms)}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--muted-foreground)]">
@@ -427,7 +435,7 @@ export function UsageView() {
       </div>
 
       {/* Time-series chart */}
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5">
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-sm font-semibold">用量趋势</div>
@@ -655,7 +663,7 @@ export function UsageView() {
                         <div className="font-mono text-xs font-medium tabular-nums">
                           {fmtTokens(row.total_tokens)}
                         </div>
-                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-black/5">
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--muted)]">
                           <div
                             className="h-full rounded-full bg-[var(--accent)]"
                             style={{ width: `${share}%` }}
