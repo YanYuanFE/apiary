@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,11 +62,141 @@ func FetchUsage(ctx context.Context, agyBin, homeDir string) (*provider.UsageRep
 	return ParseUsageJSON([]byte(rawOut))
 }
 
-// ParseUsageJSON parses `agy usage --output-format json` (both raw windows and wrapped status=SUCCESS).
+var (
+	agyPoolModelsSuffixRe = regexp.MustCompile(`(?i)\s+models$`)
+	agyPoolAndRe          = regexp.MustCompile(`(?i)\s+and\s+`)
+	agy5hExactRe          = regexp.MustCompile(`(?i)^(?:5h|five[_ -]?hours?|five_hour|session)$`)
+	agy5hLooseRe          = regexp.MustCompile(`(?i)(?:5h|five[ _-]hour|session)`)
+	agy7dExactRe          = regexp.MustCompile(`(?i)^(?:weekly|week|7d|seven[_ -]?days?)$`)
+	agy7dLooseRe          = regexp.MustCompile(`(?i)(?:weekly|week|7d)`)
+)
+
+type agyRawBucketRemaining struct {
+	Case                   string   `json:"case"`
+	Value                  *float64 `json:"value"`
+	RemainingFraction      *float64 `json:"remainingFraction"`
+	RemainingFractionSnake *float64 `json:"remaining_fraction"`
+}
+
+type agyRawBucket struct {
+	BucketID               string                 `json:"bucketId"`
+	BucketIDSnake          string                 `json:"bucket_id"`
+	ID                     string                 `json:"id"`
+	DisplayName            string                 `json:"displayName"`
+	DisplayNameSnake       string                 `json:"display_name"`
+	Name                   string                 `json:"name"`
+	Window                 string                 `json:"window"`
+	Disabled               bool                   `json:"disabled"`
+	RemainingFraction      *float64               `json:"remainingFraction"`
+	RemainingFractionSnake *float64               `json:"remaining_fraction"`
+	Remaining              *agyRawBucketRemaining `json:"remaining"`
+	ResetTime              any                    `json:"resetTime"`
+	ResetTimeSnake         any                    `json:"reset_time"`
+}
+
+type agyRawGroup struct {
+	DisplayName      string         `json:"displayName"`
+	DisplayNameSnake string         `json:"display_name"`
+	Name             string         `json:"name"`
+	Buckets          []agyRawBucket `json:"buckets"`
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func parseAgyResetTime(val any) string {
+	if val == nil {
+		return ""
+	}
+	switch v := val.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return ""
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+			return parseAgyResetUnix(f)
+		}
+	case float64:
+		if v > 0 {
+			return parseAgyResetUnix(v)
+		}
+	case json.Number:
+		if f, err := v.Float64(); err == nil && f > 0 {
+			return parseAgyResetUnix(f)
+		}
+	}
+	return ""
+}
+
+func parseAgyResetUnix(n float64) string {
+	if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+		return ""
+	}
+	ms := n
+	if n < 1e11 {
+		ms = n * 1000
+	}
+	if ms > 253402300799999 {
+		return ""
+	}
+	return time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339)
+}
+
+func agyBucketRemainingFraction(b agyRawBucket) (float64, bool) {
+	candidates := []*float64{b.RemainingFraction, b.RemainingFractionSnake}
+	if b.Remaining != nil {
+		candidates = append(candidates, b.Remaining.RemainingFraction, b.Remaining.RemainingFractionSnake)
+		if b.Remaining.Case == "remainingFraction" {
+			candidates = append(candidates, b.Remaining.Value)
+		}
+	}
+	for _, c := range candidates {
+		if c != nil && !math.IsNaN(*c) && !math.IsInf(*c, 0) && *c >= 0 && *c <= 1 {
+			return *c, true
+		}
+	}
+	return 0, false
+}
+
+func agyBucketCadence(window, id, label string) (name string, key string, span int64) {
+	win := strings.TrimSpace(window)
+	combined := win
+	if combined == "" {
+		combined = strings.TrimSpace(id + " " + label)
+	}
+	if agy5hExactRe.MatchString(combined) || (win == "" && agy5hLooseRe.MatchString(combined)) {
+		return "5 hours", "5h", 5 * 3600
+	}
+	if agy7dExactRe.MatchString(combined) || (win == "" && agy7dLooseRe.MatchString(combined)) {
+		return "7 days", "7d", 7 * 24 * 3600
+	}
+	return firstNonEmpty(label, id, "Quota"), "7d", 0
+}
+
+// ParseUsageJSON parses `agy usage --output-format json`:
+// - Official agy >= 1.5.22 format: {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[...]}}}
+// - Legacy / flat format: {"status":"SUCCESS","windows":[...]}
 func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 	var parsed struct {
-		Status  string `json:"status"`
-		Error   string `json:"error"`
+		Status   string `json:"status"`
+		Error    string `json:"error"`
+		Response string `json:"response"`
+		Command  *struct {
+			Name string `json:"name"`
+			Data struct {
+				Groups []agyRawGroup `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
 		Windows []struct {
 			Name     string   `json:"name"`
 			Model    string   `json:"model"`
@@ -80,13 +213,75 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 		return nil, fmt.Errorf("decode agy usage json: %w", err)
 	}
 	if parsed.Status != "" && !strings.EqualFold(parsed.Status, "SUCCESS") {
-		return nil, fmt.Errorf("agy usage status=%s: %s", parsed.Status, parsed.Error)
+		msg := firstNonEmpty(parsed.Error, parsed.Response)
+		return nil, fmt.Errorf("agy usage status=%s: %s", parsed.Status, msg)
 	}
 
 	rep := &provider.UsageReport{
 		UsageScope: "full",
-		Windows:    make([]provider.UsageWindow, 0, len(parsed.Windows)),
+		Windows:    make([]provider.UsageWindow, 0),
 	}
+
+	trackSummary := func(key string, used float64, resetsAt string) {
+		if key == "5h" && used >= rep.Quota5hUsedPct {
+			rep.Quota5hUsedPct = used
+			if resetsAt != "" {
+				rep.Reset5hAt = resetsAt
+			}
+		}
+		if key == "7d" && used >= rep.Quota7dUsedPct {
+			rep.Quota7dUsedPct = used
+			if resetsAt != "" {
+				rep.Reset7dAt = resetsAt
+			}
+		}
+	}
+
+	// Official `agy usage --output-format json` format: command.data.groups[].buckets[].
+	if parsed.Command != nil && len(parsed.Command.Data.Groups) > 0 {
+		for _, g := range parsed.Command.Data.Groups {
+			pool := firstNonEmpty(g.DisplayName, g.DisplayNameSnake, g.Name, "Quota")
+			pool = agyPoolModelsSuffixRe.ReplaceAllString(pool, "")
+			pool = agyPoolAndRe.ReplaceAllString(pool, " & ")
+			pool = strings.TrimSpace(pool)
+			for _, b := range g.Buckets {
+				id := firstNonEmpty(b.BucketID, b.BucketIDSnake, b.ID)
+				if id == "" || b.Disabled {
+					continue
+				}
+				frac, ok := agyBucketRemainingFraction(b)
+				if !ok {
+					continue
+				}
+				used := math.Round((1-frac)*1e8) / 1e6
+				if used < 0 {
+					used = 0
+				}
+				if used > 100 {
+					used = 100
+				}
+				label := firstNonEmpty(b.DisplayName, b.DisplayNameSnake, b.Name)
+				periodName, key, span := agyBucketCadence(b.Window, id, label)
+				resetsAt := parseAgyResetTime(b.ResetTime)
+				if resetsAt == "" {
+					resetsAt = parseAgyResetTime(b.ResetTimeSnake)
+				}
+				uw := provider.UsageWindow{
+					Name:        pool + " · " + periodName,
+					Key:         key,
+					Pool:        pool,
+					Utilization: used,
+					SpanSeconds: span,
+					ResetsAt:    resetsAt,
+				}
+				rep.Windows = append(rep.Windows, uw)
+				trackSummary(key, used, resetsAt)
+			}
+		}
+		return rep, nil
+	}
+
+	// Fallback: flat windows format.
 	for _, w := range parsed.Windows {
 		key := "7d"
 		if w.Span > 0 && w.Span < 24*3600 {
@@ -104,19 +299,7 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 			ResetsAt:    w.ResetsAt,
 		}
 		rep.Windows = append(rep.Windows, uw)
-		// Track worst-case top-level 5h/7d for quick overview cards while keeping per-pool windows intact.
-		if key == "5h" && w.Used >= rep.Quota5hUsedPct {
-			rep.Quota5hUsedPct = w.Used
-			if w.ResetsAt != "" {
-				rep.Reset5hAt = w.ResetsAt
-			}
-		}
-		if key == "7d" && w.Used >= rep.Quota7dUsedPct {
-			rep.Quota7dUsedPct = w.Used
-			if w.ResetsAt != "" {
-				rep.Reset7dAt = w.ResetsAt
-			}
-		}
+		trackSummary(key, w.Used, w.ResetsAt)
 	}
 	return rep, nil
 }

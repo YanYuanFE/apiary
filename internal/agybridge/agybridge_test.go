@@ -279,3 +279,71 @@ sleep 0.4
 		t.Fatalf("unexpected usage output: %d %s", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestParseUsageJSONCommandGroups(t *testing.T) {
+	raw := []byte(`{
+		"status": "SUCCESS",
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [
+					{
+						"displayName": "Gemini models",
+						"buckets": [
+							{
+								"bucketId": "gemini_5h",
+								"window": "5h",
+								"remainingFraction": 0.82,
+								"resetTime": "2026-12-06T08:00:00Z"
+							},
+							{
+								"bucketId": "gemini_weekly",
+								"window": "weekly",
+								"remaining": {"case": "remainingFraction", "value": 0.65},
+								"reset_time": "2026-12-12T00:00:00Z"
+							}
+						]
+					},
+					{
+						"display_name": "Claude and GPT models",
+						"buckets": [
+							{
+								"bucket_id": "claude_7d",
+								"display_name": "7 days",
+								"remaining_fraction": 0.34,
+								"resetTime": "2026-12-11T12:00:00Z"
+							},
+							{
+								"bucket_id": "disabled_bucket",
+								"disabled": true,
+								"remaining_fraction": 0.0
+							}
+						]
+					}
+				]
+			}
+		}
+	}`)
+	rep, err := ParseUsageJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseUsageJSON failed: %v", err)
+	}
+	if rep.UsageScope != "full" {
+		t.Fatalf("UsageScope = %q, want full", rep.UsageScope)
+	}
+	if len(rep.Windows) != 3 {
+		t.Fatalf("len(Windows) = %d, want 3: %+v", len(rep.Windows), rep.Windows)
+	}
+	if rep.Windows[0].Name != "Gemini · 5 hours" || rep.Windows[0].Key != "5h" || rep.Windows[0].Utilization != 18 {
+		t.Fatalf("unexpected window[0]: %+v", rep.Windows[0])
+	}
+	if rep.Windows[1].Name != "Gemini · 7 days" || rep.Windows[1].Key != "7d" || rep.Windows[1].Utilization != 35 {
+		t.Fatalf("unexpected window[1]: %+v", rep.Windows[1])
+	}
+	if rep.Windows[2].Name != "Claude & GPT · 7 days" || rep.Windows[2].Key != "7d" || rep.Windows[2].Utilization != 66 {
+		t.Fatalf("unexpected window[2]: %+v", rep.Windows[2])
+	}
+	if rep.Quota5hUsedPct != 18 || rep.Quota7dUsedPct != 66 {
+		t.Fatalf("unexpected summary pcts: 5h=%v 7d=%v", rep.Quota5hUsedPct, rep.Quota7dUsedPct)
+	}
+}

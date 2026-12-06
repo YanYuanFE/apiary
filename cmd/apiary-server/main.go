@@ -1394,7 +1394,7 @@ func main() {
 				writeJSON(w, uResp.StatusCode, map[string]any{"error": msg})
 				return
 			}
-			var rep claudebridge.UsageReport
+			var rep provider.UsageReport
 			if err := json.Unmarshal(uBody, &rep); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "解析 /usage 结果失败: " + err.Error()})
 				return
