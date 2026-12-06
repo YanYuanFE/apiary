@@ -398,7 +398,7 @@ function auditActionLabel(targetType: string, action: string): string {
   const key = `${targetType}:${action}`.toLowerCase();
   switch (key) {
     case "hive_account:create":
-      return "新建账号实例";
+      return "接入新订阅";
     case "hive_account:transition":
       return "实例状态变更";
     case "hive_account:update_egress":
@@ -410,7 +410,7 @@ function auditActionLabel(targetType: string, action: string): string {
     case "hive_account:reset_identity":
       return "一键换机重置指纹";
     case "hive_account:delete":
-      return "删除账号实例";
+      return "移除订阅";
     case "egress_node:upsert":
       return "录入 / 更新代理节点";
     case "egress_node:delete":
@@ -428,7 +428,7 @@ function auditActionLabel(targetType: string, action: string): string {
 
 const NAV_ITEMS: { id: Section; label: string; icon: typeof Activity }[] = [
   { id: "overview", label: "总览", icon: Activity },
-  { id: "hives", label: "账号与实例", icon: Box },
+  { id: "hives", label: "已接入订阅", icon: Box },
   { id: "egress", label: "出口代理池", icon: Globe },
   { id: "gateway", label: "网关与密钥", icon: KeyRound },
   { id: "guard", label: "安全护栏", icon: ShieldAlert },
@@ -978,7 +978,7 @@ export function App() {
       error?: string;
     };
     if (!res.ok || !data.account?.id) {
-      setCreateAuthError(data.error ?? "创建账号实例失败。");
+      setCreateAuthError(data.error ?? "创建订阅失败。");
       return null;
     }
     setDraftHiveId(data.account.id);
@@ -1146,14 +1146,14 @@ export function App() {
         const createdId = created.account?.id ?? "";
         resetCreateHiveForm();
         setHiveDialogOpen(false);
-        toast.success(`已创建账号实例 ${createdId}，后续可在列表中点击授权登录。`);
+        toast.success(`已保存订阅 ${createdId}，后续可在列表中点击授权登录。`);
         await refreshAll();
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        toast.error(err.error ?? "创建账号实例失败。");
+        toast.error(err.error ?? "接入订阅失败。");
       }
     } catch {
-      toast.error("网络请求失败，无法保存账号实例。");
+      toast.error("网络请求失败，无法保存订阅。");
     } finally {
       setSubmitting(false);
     }
@@ -1262,17 +1262,17 @@ export function App() {
           toast.info("该实例已被移除。");
           await refreshAll();
         } else {
-          toast.error(data.error ?? "删除账号实例失败。");
+          toast.error(data.error ?? "移除订阅失败。");
         }
         return;
       }
       const deletedId = deleteTarget.id;
       setDeleteTarget(null);
       setDeleteForce(false);
-      toast.success(`已彻底删除账号实例 ${deletedId} 并清理本地隔离容器与凭据目录。`);
+      toast.success(`已彻底移除订阅 ${deletedId} 并清理本地运行时与凭据目录。`);
       await refreshAll();
     } catch {
-      toast.error("网络请求失败，无法删除账号实例。");
+      toast.error("网络请求失败，无法移除订阅。");
     } finally {
       setSubmitting(false);
     }
@@ -2115,62 +2115,117 @@ export function App() {
                   <DialogTrigger asChild>
                     <Button variant="accent">
                       <Plus className="h-4 w-4" />
-                      新建实例
+                      接入订阅
                     </Button>
                   </DialogTrigger>
                   <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
                     <DialogHeader>
-                      <DialogTitle>新建账号实例</DialogTitle>
+                      <DialogTitle>接入新订阅</DialogTitle>
                       <DialogDescription>
                         在一个页面完成平台选择、账号登录授权与模型范围配置。
                       </DialogDescription>
                     </DialogHeader>
                     <div className="space-y-4 py-1">
-                      {/* 1. 基本配置 */}
+                      {/* 1. 选择平台与基本配置 */}
                       <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/20 p-3.5">
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div className="space-y-1.5">
-                            <label className="text-[13px] font-medium">接入平台</label>
-                            <Select
-                              value={newHiveProvider}
-                              disabled={Boolean(draftHiveId)}
-                              onValueChange={(v) => {
-                                setNewHiveProvider(v);
-                                setNewHiveModelMode("all");
-                                setNewHiveModels([]);
-                                setNewHiveCustomInput("");
-                                setNewHiveCustomTouched(false);
-                                setCreateAuthError("");
-                              }}
-                            >
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="claude_code">
-                                  Claude Code（Anthropic Pro / Max 订阅）
-                                </SelectItem>
-                                <SelectItem value="codex">
-                                  OpenAI Codex（ChatGPT Plus / Pro 订阅）
-                                </SelectItem>
-                                <SelectItem value="grok">
-                                  Grok Build（SuperGrok / X Premium+ 订阅）
-                                </SelectItem>
-                                <SelectItem value="agy">
-                                  Antigravity TUI（Google agy 交互订阅）
-                                </SelectItem>
-                              </SelectContent>
-                            </Select>
+                        <div className="space-y-2">
+                          <label className="text-[13px] font-medium">选择平台</label>
+                          <div
+                            className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+                            role="radiogroup"
+                            aria-label="选择平台"
+                          >
+                            {[
+                              {
+                                value: "claude_code",
+                                label: "Claude Code",
+                                sub: "Anthropic 订阅",
+                                badge: "C",
+                                badgeClass: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+                              },
+                              {
+                                value: "codex",
+                                label: "OpenAI Codex",
+                                sub: "ChatGPT 订阅",
+                                badge: "O",
+                                badgeClass: "bg-emerald-500/15 text-emerald-800 border-emerald-500/30",
+                              },
+                              {
+                                value: "grok",
+                                label: "Grok Build",
+                                sub: "SuperGrok",
+                                badge: "G",
+                                badgeClass: "bg-zinc-500/15 text-zinc-800 border-zinc-500/30",
+                              },
+                              {
+                                value: "agy",
+                                label: "Antigravity",
+                                sub: "Google agy",
+                                badge: "A",
+                                badgeClass: "bg-blue-500/15 text-blue-800 border-blue-500/30",
+                              },
+                            ].map((opt) => {
+                              const selected = newHiveProvider === opt.value;
+                              const locked = Boolean(draftHiveId);
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  disabled={locked}
+                                  onClick={() => {
+                                    setNewHiveProvider(opt.value);
+                                    setNewHiveModelMode("all");
+                                    setNewHiveModels([]);
+                                    setNewHiveCustomInput("");
+                                    setNewHiveCustomTouched(false);
+                                    setCreateAuthError("");
+                                  }}
+                                  className={`relative flex min-h-[82px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-lg border px-2 py-2.5 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+                                    selected
+                                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/55 shadow-xs"
+                                      : "border-[var(--border)] bg-[var(--card)] hover:border-[var(--accent)]/40 hover:bg-[var(--muted)]/40"
+                                  } ${locked && !selected ? "opacity-50" : ""}`}
+                                >
+                                  <span
+                                    className={`absolute right-2 top-2 flex h-3.5 w-3.5 items-center justify-center rounded-full border ${
+                                      selected
+                                        ? "border-[var(--accent)] bg-[var(--accent)]"
+                                        : "border-[var(--muted-foreground)]/35"
+                                    }`}
+                                  >
+                                    {selected && (
+                                      <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                    )}
+                                  </span>
+                                  <span
+                                    className={`flex h-7 w-7 items-center justify-center rounded-md border text-xs font-bold ${opt.badgeClass}`}
+                                  >
+                                    {opt.badge}
+                                  </span>
+                                  <span className="min-w-0 max-w-full">
+                                    <span className="block truncate text-xs font-semibold text-[var(--foreground)]">
+                                      {opt.label}
+                                    </span>
+                                    <span className="mt-0.5 block truncate text-[10px] text-[var(--muted-foreground)]">
+                                      {opt.sub}
+                                    </span>
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
-                          <div className="space-y-1.5">
-                            <label className="text-[13px] font-medium">备注名称（可选）</label>
-                            <Input
-                              value={newHiveLabel}
-                              disabled={Boolean(draftHiveId)}
-                              onChange={(e) => setNewHiveLabel(e.target.value)}
-                              placeholder="留空自动生成，邮箱授权后自动识别"
-                            />
-                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label className="text-[13px] font-medium">备注名称（可选）</label>
+                          <Input
+                            value={newHiveLabel}
+                            disabled={Boolean(draftHiveId)}
+                            onChange={(e) => setNewHiveLabel(e.target.value)}
+                            placeholder="留空自动生成，邮箱授权后自动识别"
+                          />
                         </div>
 
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2395,74 +2450,74 @@ export function App() {
                         )}
                       </div>
 
-                      {/* 3. 接入模型范围（授权后自动从上游接口拉取，同页可选） */}
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <label className="text-[13px] font-semibold">接入模型范围</label>
-                            {createModelsLoading ? (
-                              <Badge variant="neutral">正在从接口拉取模型...</Badge>
-                            ) : createModelsSource === "live" && createLiveModels.length > 0 ? (
-                              <Badge variant="success">
-                                已从接口获取 {createLiveModels.length} 个模型
-                              </Badge>
-                            ) : createAuthDone || draftHive?.status === "READY" ? (
-                              <Badge variant="warning">使用默认模型目录</Badge>
-                            ) : (
-                              <Badge variant="neutral">授权后自动从接口拉取</Badge>
+                      {/* 3. 接入模型范围（仅授权完成后展示，并自动从上游接口拉取真实模型列表） */}
+                      {(createAuthDone || draftHive?.status === "READY") && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <label className="text-[13px] font-semibold">接入模型范围</label>
+                              {createModelsLoading ? (
+                                <Badge variant="neutral">正在从接口拉取模型...</Badge>
+                              ) : createModelsSource === "live" && createLiveModels.length > 0 ? (
+                                <Badge variant="success">
+                                  已从接口获取 {createLiveModels.length} 个模型
+                                </Badge>
+                              ) : (
+                                <Badge variant="warning">使用默认模型目录</Badge>
+                              )}
+                            </div>
+                            {draftHiveId && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={createModelsLoading}
+                                onClick={() => void fetchLiveModelsForHive(draftHiveId, true, "create")}
+                              >
+                                <RefreshCw
+                                  className={`h-3.5 w-3.5 ${createModelsLoading ? "animate-spin" : ""}`}
+                                />
+                                从接口刷新模型
+                              </Button>
                             )}
                           </div>
-                          {draftHiveId && (createAuthDone || draftHive?.status === "READY") && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={createModelsLoading}
-                              onClick={() => void fetchLiveModelsForHive(draftHiveId, true, "create")}
-                            >
-                              <RefreshCw
-                                className={`h-3.5 w-3.5 ${createModelsLoading ? "animate-spin" : ""}`}
-                              />
-                              从接口刷新模型
-                            </Button>
+                          {createModelsError && (
+                            <div className="text-xs text-amber-700">
+                              接口拉取提示：{createModelsError}（已回退默认模型列表）
+                            </div>
                           )}
+                          {(() => {
+                            const createCatalog =
+                              createLiveModels.length > 0
+                                ? createLiveModels
+                                : modelsForProvider(newHiveProvider);
+                            return (
+                              <ModelScopePicker
+                                provider={newHiveProvider}
+                                mode={newHiveModelMode}
+                                onModeChange={(nextMode) => {
+                                  setNewHiveModelMode(nextMode);
+                                  if (
+                                    nextMode === "custom" &&
+                                    !newHiveCustomTouched &&
+                                    newHiveModels.length === 0
+                                  ) {
+                                    setNewHiveModels(createCatalog.map((m) => m.id));
+                                  }
+                                }}
+                                chosen={newHiveModels}
+                                onChosenChange={(next) => {
+                                  setNewHiveCustomTouched(true);
+                                  setNewHiveModels(next);
+                                }}
+                                pendingInput={newHiveCustomInput}
+                                onPendingInputChange={setNewHiveCustomInput}
+                                catalog={createCatalog}
+                                discoveredExtra={draftHive?.discovered_models}
+                              />
+                            );
+                          })()}
                         </div>
-                        {createModelsError && (createAuthDone || draftHive?.status === "READY") && (
-                          <div className="text-xs text-amber-700">
-                            接口拉取提示：{createModelsError}（已回退默认模型列表）
-                          </div>
-                        )}
-                        {(() => {
-                          const createCatalog =
-                            createLiveModels.length > 0
-                              ? createLiveModels
-                              : modelsForProvider(newHiveProvider);
-                          return (
-                            <ModelScopePicker
-                              provider={newHiveProvider}
-                              mode={newHiveModelMode}
-                              onModeChange={(nextMode) => {
-                                setNewHiveModelMode(nextMode);
-                                if (
-                                  nextMode === "custom" &&
-                                  !newHiveCustomTouched &&
-                                  newHiveModels.length === 0
-                                ) {
-                                  setNewHiveModels(createCatalog.map((m) => m.id));
-                                }
-                              }}
-                              chosen={newHiveModels}
-                              onChosenChange={(next) => {
-                                setNewHiveCustomTouched(true);
-                                setNewHiveModels(next);
-                              }}
-                              pendingInput={newHiveCustomInput}
-                              onPendingInputChange={setNewHiveCustomInput}
-                              catalog={createCatalog}
-                              discoveredExtra={draftHive?.discovered_models}
-                            />
-                          );
-                        })()}
-                      </div>
+                      )}
                     </div>
                     <DialogFooter>
                       <Button
@@ -2486,7 +2541,7 @@ export function App() {
                             ? "保存并完成"
                             : draftHiveId
                               ? "后台等待并保存"
-                              : "仅创建实例（稍后授权）"}
+                              : "先保存（稍后授权）"}
                       </Button>
                     </DialogFooter>
                   </DialogContent>
@@ -2877,7 +2932,7 @@ export function App() {
               <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <h2 className="text-xl font-semibold tracking-[-0.02em]">账号实例概览</h2>
+                    <h2 className="text-xl font-semibold tracking-[-0.02em]">已接入订阅概览</h2>
                     <button
                       onClick={() => setSection("hives")}
                       className="text-[13px] font-medium text-[var(--accent)] hover:underline"
@@ -2909,7 +2964,7 @@ export function App() {
                         {hives.length === 0 && (
                           <TableRow>
                             <TableCell colSpan={3} className="py-8 text-center text-[var(--muted-foreground)]">
-                              尚未创建任何账号实例。
+                              尚未接入任何订阅。
                             </TableCell>
                           </TableRow>
                         )}
@@ -3207,7 +3262,7 @@ export function App() {
                               setDeleteTarget(h);
                               setDeleteForce(false);
                             }}
-                            title="删除该账号实例并清理隔离容器与本地凭据"
+                            title="移除该订阅并清理本地运行时与凭据"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                             删除
@@ -3219,7 +3274,7 @@ export function App() {
                   {hives.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={8} className="py-10 text-center text-[var(--muted-foreground)]">
-                        暂无账号实例，点击右上角「新建实例」开始托管。
+                        暂无已接入订阅，点击右上角「接入订阅」开始添加。
                       </TableCell>
                     </TableRow>
                   )}
@@ -4436,7 +4491,7 @@ export function App() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>确认删除账号实例：{liveDeleteTarget?.id}</DialogTitle>
+            <DialogTitle>确认移除订阅：{liveDeleteTarget?.id}</DialogTitle>
             <DialogDescription>
               此操作将停止并移除该实例的隔离容器、虚拟网卡门控以及宿主机本地保存的 OAuth 登录凭据目录（不会注销或影响您的 Anthropic 官方账号本身，历史用量汇总与审计日志将予保留）。
             </DialogDescription>
