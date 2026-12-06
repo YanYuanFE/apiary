@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, BarChart3, Clock, Database, RefreshCw, Zap } from "lucide-react";
+import { AlertCircle, BarChart3, Check, Clock, Copy, Database, RefreshCw, Zap } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
+import { toast } from "sonner";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import {
@@ -215,6 +216,22 @@ export function UsageView() {
   const [logsLoading, setLogsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [refreshTick, setRefreshTick] = useState<number>(0);
+  const [copiedLogId, setCopiedLogId] = useState<number | null>(null);
+
+  const copyErrorDetail = useCallback(async (item: RequestLogItem) => {
+    const detail = `${item.error_code ? `[${item.error_code}] ` : ""}${item.error_message || "请求失败"}`;
+    const full = `${fmtLocalTime(item.created_at)} | ${providerBadgeLabel(item.provider)} | ${item.model} | HTTP ${item.status_code} | ${detail}`;
+    try {
+      await navigator.clipboard.writeText(full);
+      setCopiedLogId(item.id);
+      toast.success("错误详情已复制");
+      window.setTimeout(() => {
+        setCopiedLogId((cur) => (cur === item.id ? null : cur));
+      }, 1500);
+    } catch {
+      toast.error("复制失败");
+    }
+  }, []);
 
   const loading = summaryLoading || logsLoading;
 
@@ -754,14 +771,29 @@ export function UsageView() {
                       <TableCell className="whitespace-nowrap text-right font-mono text-xs tabular-nums text-[var(--muted-foreground)]">
                         {fmtMs(item.latency_ms)} / {fmtMs(item.ttft_ms)}
                       </TableCell>
-                      <TableCell className="max-w-[260px] text-xs">
+                      <TableCell className="max-w-[300px] text-xs">
                         {failed ? (
-                          <div
-                            className="truncate text-red-600"
-                            title={`${item.error_code || ""} ${item.error_message || ""}`.trim()}
-                          >
-                            {item.error_code ? `[${item.error_code}] ` : ""}
-                            {item.error_message || "请求失败"}
+                          <div className="flex items-center gap-1.5">
+                            <div
+                              className="min-w-0 flex-1 truncate text-red-600"
+                              title={`${item.error_code ? `[${item.error_code}] ` : ""}${item.error_message || "请求失败"}`}
+                            >
+                              {item.error_code ? `[${item.error_code}] ` : ""}
+                              {item.error_message || "请求失败"}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void copyErrorDetail(item)}
+                              title="复制完整错误详情"
+                              aria-label="复制完整错误详情"
+                              className="shrink-0 rounded p-1 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
+                            >
+                              {copiedLogId === item.id ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
                           </div>
                         ) : (
                           <span className="text-[var(--muted-foreground)]">—</span>
