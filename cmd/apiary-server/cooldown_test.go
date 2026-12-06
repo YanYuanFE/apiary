@@ -1,0 +1,49 @@
+package main
+
+import (
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
+	tr := newAccountCooldownTracker()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	// 1. Overload / 429 stays fixed at 30s and never climbs a ladder.
+	for i := 0; i < 4; i++ {
+		dur, ok := tr.RecordFailure("acc-1", "sonnet", http.StatusTooManyRequests, now)
+		if !ok || dur != 30*time.Second {
+			t.Fatalf("attempt %d: expected fixed 30s overload cooldown, got dur=%v ok=%v", i, dur, ok)
+		}
+		now = now.Add(35 * time.Second)
+	}
+
+	// 2. 502 climbs 30s -> 60s -> 120s -> 240s -> 300s, but does NOT climb while still resting.
+	dur, ok := tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, now)
+	if !ok || dur != 30*time.Second {
+		t.Fatalf("first 502: got %v, want 30s", dur)
+	}
+	// Failing again 10s later (inside active 30s rest, e.g. from probe/retry) keeps 30s.
+	dur, ok = tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, now.Add(10*time.Second))
+	if !ok || dur != 30*time.Second {
+		t.Fatalf("in-cooldown 502 should not climb ladder: got %v, want 30s", dur)
+	}
+	// Failing after rest expires climbs to 60s -> 120s -> 240s -> 300s -> 300s.
+	want := []time.Duration{60 * time.Second, 120 * time.Second, 240 * time.Second, 300 * time.Second, 300 * time.Second}
+	cur := now.Add(45 * time.Second)
+	for i, w := range want {
+		dur, ok = tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, cur)
+		if !ok || dur != w {
+			t.Fatalf("step %d: got %v, want %v", i, dur, w)
+		}
+		cur = cur.Add(dur + time.Second)
+	}
+
+	// 3. Success resets ladder back to 30s.
+	tr.RecordSuccess("acc-2", "opus")
+	dur, ok = tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, cur)
+	if !ok || dur != 30*time.Second {
+		t.Fatalf("post-success 502: got %v, want 30s", dur)
+	}
+}

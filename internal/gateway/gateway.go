@@ -400,10 +400,11 @@ type Gateway struct {
 	OnPurgeAccount     func(accountID string)
 	LoadTracker        *PodLoadTracker
 	Traffic            *TrafficMeter
-	QueueLimit         int           // default 64 (< 0 disables bounded wait queue)
-	QueueWait          time.Duration // default 30s
-	OnUpstreamStatus   func(ctx context.Context, accountID, model string, statusCode int)
-	OnQuotaUpdate      func(ctx context.Context, accountID string, report *provider.UsageReport)
+	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
+	QueueWait             time.Duration // default 30s
+	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
+	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
+	OnQuotaUpdate         func(ctx context.Context, accountID string, report *provider.UsageReport)
 
 	trackerOnce    sync.Once
 	defaultTracker *PodLoadTracker
@@ -416,6 +417,9 @@ type Gateway struct {
 
 	rateMu    sync.Mutex
 	keyLimits map[string]*keyRateState
+
+	probeMu           sync.Mutex
+	lastCooldownProbe map[string]time.Time // accountID|pool -> last speculative cooldown probe timestamp
 }
 
 func (gw *Gateway) tracker() *PodLoadTracker {
@@ -1065,6 +1069,17 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 2c. Magpie-style speculative cooldown probe: when every matching seat is sitting in a
+	// speculative cooldown/rest (not hard-offline, auth-expired, or quota-exhausted), let one
+	// probe through per cooldownProbeInterval (default 30s) on the soonest-expiring seat so a
+	// recovered upstream immediately resumes instead of waiting out the full cooldown window.
+	if !haveClaim {
+		reqCtx.Now = time.Now()
+		if pSeat, pRel, pOK := gw.pickCooldownProbeAndAcquire(seats, reqCtx, tr); pOK {
+			claimedSeat, claimedRelease, haveClaim = pSeat, pRel, true
+		}
+	}
+
 	if !haveClaim {
 		w.Header().Set("Retry-After", "2")
 		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "no_available_hive",
@@ -1176,7 +1191,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				ErrorMessage:        errMsg,
 			})
 		}
-		if gw.OnUpstreamStatus != nil && code >= 400 {
+		if gw.OnUpstreamStatus != nil && ((code >= 200 && code < 300) || code >= 400) {
 			gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, code)
 		}
 		acctCancel()
@@ -1381,7 +1396,7 @@ func resolveBareProvider(
 	}
 
 	// 2. Fall back to another authorized provider in the caller's group that serves the model.
-	var eligibleFallback, waitableFallback provider.ProviderName
+	var eligibleFallback, waitableFallback, cooldownFallback provider.ProviderName
 	for _, s := range seats {
 		if s.Provider == "" || s.Provider == preferred || !allowed(s.Provider) {
 			continue
@@ -1395,6 +1410,10 @@ func resolveBareProvider(
 			if waitableFallback == "" || string(s.Provider) < string(waitableFallback) {
 				waitableFallback = s.Provider
 			}
+		} else if _, ok := s.CooldownProbeEligible(probe); ok {
+			if cooldownFallback == "" || string(s.Provider) < string(cooldownFallback) {
+				cooldownFallback = s.Provider
+			}
 		}
 	}
 	if eligibleFallback != "" {
@@ -1403,7 +1422,78 @@ func resolveBareProvider(
 	if waitableFallback != "" {
 		return waitableFallback
 	}
+	if cooldownFallback != "" {
+		return cooldownFallback
+	}
 	return preferred
+}
+
+const defaultCooldownProbeInterval = 30 * time.Second
+
+func (gw *Gateway) pickCooldownProbeAndAcquire(
+	seats []scheduler.Seat,
+	reqCtx scheduler.RequestContext,
+	tr *PodLoadTracker,
+) (scheduler.Seat, func(), bool) {
+	if gw.CooldownProbeInterval < 0 {
+		return scheduler.Seat{}, nil, false
+	}
+	interval := gw.CooldownProbeInterval
+	if interval == 0 {
+		interval = defaultCooldownProbeInterval
+	}
+	now := reqCtx.Now
+	if now.IsZero() {
+		now = time.Now()
+		reqCtx.Now = now
+	}
+	type probeCand struct {
+		seat  scheduler.Seat
+		until time.Time
+	}
+	var cands []probeCand
+	for _, s := range seats {
+		if until, ok := s.CooldownProbeEligible(reqCtx); ok {
+			cands = append(cands, probeCand{seat: s, until: until})
+		}
+	}
+	if len(cands) == 0 {
+		return scheduler.Seat{}, nil, false
+	}
+	slices.SortFunc(cands, func(a, b probeCand) int {
+		if !a.until.Equal(b.until) {
+			if a.until.Before(b.until) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.seat.AccountID, b.seat.AccountID)
+	})
+	pool := provider.ModelPool(reqCtx.Provider, strings.TrimSpace(reqCtx.Model))
+	for _, c := range cands {
+		key := c.seat.AccountID + "|" + pool
+		gw.probeMu.Lock()
+		if gw.lastCooldownProbe == nil {
+			gw.lastCooldownProbe = make(map[string]time.Time)
+		}
+		for k, at := range gw.lastCooldownProbe {
+			if now.Sub(at) >= 10*time.Minute {
+				delete(gw.lastCooldownProbe, k)
+			}
+		}
+		last, seen := gw.lastCooldownProbe[key]
+		if seen && now.Sub(last) < interval {
+			gw.probeMu.Unlock()
+			continue
+		}
+		gw.lastCooldownProbe[key] = now
+		gw.probeMu.Unlock()
+
+		if rel, ok := tr.TryAcquireInGroup(reqCtx.RequiredGroupID, c.seat.AccountID, c.seat.MaxActive, true); ok {
+			return c.seat, rel, true
+		}
+	}
+	return scheduler.Seat{}, nil, false
 }
 
 func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {

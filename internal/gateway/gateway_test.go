@@ -909,3 +909,117 @@ func TestGatewayBareModelProviderResolution(t *testing.T) {
 		t.Fatalf("routed = %v, want %v", got, want)
 	}
 }
+
+func TestGatewaySpeculativeCooldownProbe(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "gw-probe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, apiKey, err := st.CreateGatewayKeyWithGroup(ctx, "gk-probe", "subrouter-probe", nil, 120, 20, "shared:probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	var mu sync.Mutex
+	var probed []string
+	var statusCodes []int
+
+	gw := &Gateway{
+		Store:                 st,
+		Guard:                 guard.New(guard.Config{}),
+		Strategy:              scheduler.StrategySmart,
+		QueueLimit:            -1,
+		CooldownProbeInterval: 150 * time.Millisecond,
+		SeatsFunc: func(ctx context.Context) ([]scheduler.Seat, error) {
+			return []scheduler.Seat{
+				{
+					AccountID:       "pod-late",
+					Provider:        provider.ProviderAgy,
+					GroupID:         "shared:probe",
+					Status:          hive.StatusReady,
+					MaxActive:       2,
+					AllowedModels:   []string{"claude-opus-5-5"},
+					FamilyCooldowns: map[string]time.Time{"Claude & GPT": now.Add(5 * time.Minute)},
+				},
+				{
+					AccountID:       "pod-soon",
+					Provider:        provider.ProviderAgy,
+					GroupID:         "shared:probe",
+					Status:          hive.StatusReady,
+					MaxActive:       2,
+					AllowedModels:   []string{"claude-opus-5-5"},
+					FamilyCooldowns: map[string]time.Time{"Claude & GPT": now.Add(1 * time.Minute)},
+				},
+				{
+					AccountID:       "pod-quota-exhausted",
+					Provider:        provider.ProviderAgy,
+					GroupID:         "shared:probe",
+					Status:          hive.StatusReady,
+					MaxActive:       2,
+					AllowedModels:   []string{"claude-opus-5-5"},
+					Quota5hUsedPct:  100,
+					Reset5hAt:       now.Add(2 * time.Hour),
+					FamilyCooldowns: map[string]time.Time{"Claude & GPT": now.Add(10 * time.Second)},
+				},
+			}, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			mu.Lock()
+			probed = append(probed, seat.AccountID)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return http.StatusOK, false
+		},
+		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+			mu.Lock()
+			statusCodes = append(statusCodes, statusCode)
+			mu.Unlock()
+		},
+	}
+
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	send := func() int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1st probe picks pod-soon (soonest expiring speculative cooldown; skips quota-exhausted pod).
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("1st probe: expected 200, got %d", code)
+	}
+	// 2nd immediate probe picks pod-late (not yet probed in this interval).
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("2nd probe: expected 200, got %d", code)
+	}
+	// 3rd immediate request within interval is rejected with 429 (rate-limited probing).
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Fatalf("3rd request within probe interval: expected 429, got %d", code)
+	}
+	// After CooldownProbeInterval elapses, pod-soon is probed again.
+	time.Sleep(180 * time.Millisecond)
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("post-interval probe: expected 200, got %d", code)
+	}
+
+	mu.Lock()
+	gotProbed := append([]string(nil), probed...)
+	gotCodes := append([]int(nil), statusCodes...)
+	mu.Unlock()
+	wantProbed := []string{"pod-soon", "pod-late", "pod-soon"}
+	if len(gotProbed) != len(wantProbed) || gotProbed[0] != wantProbed[0] || gotProbed[1] != wantProbed[1] || gotProbed[2] != wantProbed[2] {
+		t.Fatalf("probed sequence = %v, want %v", gotProbed, wantProbed)
+	}
+	if len(gotCodes) != 3 || gotCodes[0] != 200 {
+		t.Fatalf("expected OnUpstreamStatus to receive 200 callbacks, got %v", gotCodes)
+	}
+}

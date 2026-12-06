@@ -741,6 +741,65 @@ func (s *Store) RecordFamilyCooldown(ctx context.Context, accountID, family stri
 	return tx.Commit()
 }
 
+// ClearFamilyCooldown removes the cooldown entry for a single model family (and clears any
+// account-level COOLDOWN/RESTING state) after a successful response or probe.
+// Returns true if any persisted cooldown state was actually cleared.
+func (s *Store) ClearFamilyCooldown(ctx context.Context, accountID, family string) (bool, error) {
+	if family == "" {
+		family = "default"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var status, cooldownUntil, raw string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status, cooldown_until, family_limits_json FROM hive_accounts WHERE id = ?`, accountID,
+	).Scan(&status, &cooldownUntil, &raw); err != nil {
+		return false, err
+	}
+	limits := make(map[string]string)
+	_ = json.Unmarshal([]byte(raw), &limits)
+	_, hadFamily := limits[family]
+	hadGlobal := cooldownUntil != "" || status == string(hive.StatusCooldown) || status == string(hive.StatusResting)
+	if !hadFamily && !hadGlobal {
+		return false, nil
+	}
+	delete(limits, family)
+	encoded, _ := json.Marshal(limits)
+	nextStatus := status
+	if status == string(hive.StatusCooldown) || status == string(hive.StatusResting) {
+		nextStatus = string(hive.StatusReady)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE hive_accounts SET status = ?, cooldown_until = '', family_limits_json = ?, updated_at = ? WHERE id = ?`,
+		nextStatus, string(encoded), now, accountID,
+	); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ClearAccountCooldown clears all account-level and model-family cooldowns for accountID
+// and restores COOLDOWN/RESTING accounts back to READY (Magpie-style "Try now" / Unrest).
+func (s *Store) ClearAccountCooldown(ctx context.Context, accountID string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.writeDB.ExecContext(ctx, `
+		UPDATE hive_accounts
+		SET status = CASE WHEN status IN ('COOLDOWN', 'RESTING') THEN 'READY' ELSE status END,
+		    cooldown_until = '',
+		    family_limits_json = '{}',
+		    updated_at = ?
+		WHERE id = ?`,
+		now, accountID,
+	)
+	return err
+}
+
 // RecoverExpiredCooldowns transitions COOLDOWN / RESTING accounts whose cooldown_until has passed back to READY
 // and prunes expired model-family 429 entries from family_limits_json.
 func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {

@@ -166,6 +166,47 @@ func HasWaitableSeat(seats []Seat, req RequestContext) bool {
 	return false
 }
 
+// CooldownProbeEligible reports whether this seat is unavailable for req ONLY because of
+// speculative cooldown/resting (not hard offline, auth error, quota exhaustion, model mismatch,
+// or active concurrency saturation). When true, it returns the seat's effective cooldown expiry
+// so the gateway can probe the soonest-expiring candidate periodically (Magpie-style handOnEvery).
+func (s Seat) CooldownProbeEligible(req RequestContext) (time.Time, bool) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if s.Eligible(req) {
+		return time.Time{}, false
+	}
+	cp := s
+	if cp.Status == hive.StatusCooldown || cp.Status == hive.StatusResting {
+		cp.Status = hive.StatusReady
+	}
+	cp.CooldownUntil = time.Time{}
+	cp.RestingUntil = time.Time{}
+	cp.FamilyCooldowns = nil
+	if !cp.Eligible(req) {
+		return time.Time{}, false
+	}
+	var until time.Time
+	if s.CooldownUntil.After(now) {
+		until = s.CooldownUntil
+	}
+	if s.RestingUntil.After(now) && s.RestingUntil.After(until) {
+		until = s.RestingUntil
+	}
+	pool := provider.ModelPool(req.Provider, strings.TrimSpace(req.Model))
+	if pool != "" && s.FamilyCooldowns != nil {
+		if fu, ok := s.FamilyCooldowns[pool]; ok && fu.After(now) && fu.After(until) {
+			until = fu
+		}
+	}
+	if until.IsZero() {
+		until = now
+	}
+	return until, true
+}
+
 // FindSeat looks up a specific seat by AccountID.
 func FindSeat(seats []Seat, accountID string) (Seat, bool) {
 	for _, s := range seats {

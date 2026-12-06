@@ -404,6 +404,7 @@ func main() {
 	}
 
 	loadTracker := gateway.NewPodLoadTracker()
+	cooldownTracker := newAccountCooldownTracker()
 	trafficMeter := gateway.NewTrafficMeter()
 	eventBus := newSSEHub()
 
@@ -788,21 +789,36 @@ func main() {
 			return seats, nil
 		},
 		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
-			switch statusCode {
-			case http.StatusTooManyRequests:
+			resolvePool := func() string {
 				pool := provider.ModelFamily(model)
 				if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
 					pool = provider.ModelPool(acc.Provider, model)
 				}
-				_ = st.RecordFamilyCooldown(ctx, accountID, pool, 5*time.Minute)
-				eventBus.Broadcast("refresh")
-			case http.StatusUnauthorized:
+				return pool
+			}
+			switch {
+			case statusCode >= 200 && statusCode < 300:
+				pool := resolvePool()
+				cooldownTracker.RecordSuccess(accountID, pool)
+				if cleared, err := st.ClearFamilyCooldown(ctx, accountID, pool); err == nil && cleared {
+					loadTracker.Signal()
+					eventBus.Broadcast("refresh")
+				}
+			case statusCode == http.StatusUnauthorized:
+				cooldownTracker.ClearAccount(accountID)
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
 				eventBus.Broadcast("refresh")
-			case http.StatusForbidden:
+			case statusCode == http.StatusForbidden:
+				cooldownTracker.ClearAccount(accountID)
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusBanned, "gateway", `{"reason":"upstream_403"}`)
 				_ = stopAccountWorker(ctx, accountID, "upstream 403 forbidden")
 				eventBus.Broadcast("refresh")
+			default:
+				pool := resolvePool()
+				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
+					_ = st.RecordFamilyCooldown(ctx, accountID, pool, dur)
+					eventBus.Broadcast("refresh")
+				}
 			}
 		},
 		OnQuotaUpdate: func(ctx context.Context, accountID string, rep *provider.UsageReport) {
@@ -1224,6 +1240,19 @@ func main() {
 				volDir = filepath.Join(dataDir, "volumes", accountID)
 			}
 			switch parts[2] {
+			case "clear-cooldown":
+				cooldownTracker.ClearAccount(accountID)
+				if err := st.ClearAccountCooldown(r.Context(), accountID); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				loadTracker.Signal()
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":      accountID,
+					"cleared": true,
+				})
+				return
 			case "start":
 				var startReq struct {
 					Mode string `json:"mode"`
@@ -1828,6 +1857,19 @@ func main() {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":             accountID,
 					"allowed_models": normalized,
+				})
+				return
+			case "clear-cooldown":
+				cooldownTracker.ClearAccount(accountID)
+				if err := st.ClearAccountCooldown(r.Context(), accountID); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					return
+				}
+				loadTracker.Signal()
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":      accountID,
+					"cleared": true,
 				})
 				return
 			case "start":
