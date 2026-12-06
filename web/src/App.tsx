@@ -578,6 +578,14 @@ export function App() {
   const [copiedCreateAuthUrl, setCopiedCreateAuthUrl] = useState(false);
   const [createAuthDone, setCreateAuthDone] = useState(false);
   const [authDialogDone, setAuthDialogDone] = useState(false);
+  const [createLiveModels, setCreateLiveModels] = useState<ModelOption[]>([]);
+  const [createModelsLoading, setCreateModelsLoading] = useState(false);
+  const [createModelsSource, setCreateModelsSource] = useState<"" | "live" | "fallback">("");
+  const [createModelsError, setCreateModelsError] = useState("");
+  const [editLiveModels, setEditLiveModels] = useState<ModelOption[]>([]);
+  const [editModelsLoading, setEditModelsLoading] = useState(false);
+  const [editModelsSource, setEditModelsSource] = useState<"" | "live" | "fallback">("");
+  const [editModelsError, setEditModelsError] = useState("");
   const [concurrencyTarget, setConcurrencyTarget] = useState<HiveAccount | null>(null);
   const [concurrencyValue, setConcurrencyValue] = useState("2");
   const [modelsTarget, setModelsTarget] = useState<HiveAccount | null>(null);
@@ -796,7 +804,60 @@ export function App() {
     setCreateAuthError("");
     setCopiedCreateAuthUrl(false);
     setCreateAuthDone(false);
+    setCreateLiveModels([]);
+    setCreateModelsLoading(false);
+    setCreateModelsSource("");
+    setCreateModelsError("");
   }
+
+  const fetchLiveModelsForHive = useCallback(
+    async (accountId: string, refresh: boolean, target: "create" | "edit") => {
+      if (target === "create") {
+        setCreateModelsLoading(true);
+        setCreateModelsError("");
+      } else {
+        setEditModelsLoading(true);
+        setEditModelsError("");
+      }
+      try {
+        const res = await fetch(
+          `/api/v1/hives/${encodeURIComponent(accountId)}/models${refresh ? "?refresh=1" : ""}`,
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          models?: ModelOption[];
+          source?: "live" | "fallback";
+          error?: string;
+        };
+        const list = Array.isArray(data.models) ? data.models : [];
+        const src = data.source ?? (list.length > 0 ? "live" : "fallback");
+        const errText = data.error ?? "";
+        if (target === "create") {
+          setCreateLiveModels(list);
+          setCreateModelsSource(src);
+          setCreateModelsError(errText);
+        } else {
+          setEditLiveModels(list);
+          setEditModelsSource(src);
+          setEditModelsError(errText);
+        }
+      } catch {
+        if (target === "create") {
+          setCreateModelsSource("fallback");
+          setCreateModelsError("网络请求失败，无法从接口拉取模型列表");
+        } else {
+          setEditModelsSource("fallback");
+          setEditModelsError("网络请求失败，无法从接口拉取模型列表");
+        }
+      } finally {
+        if (target === "create") {
+          setCreateModelsLoading(false);
+        } else {
+          setEditModelsLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   const draftHive = useMemo<HiveAccount | null>(() => {
     if (!draftHiveId) return null;
@@ -808,16 +869,18 @@ export function App() {
     return hives.find((h) => h.id === authTargetId) ?? null;
   }, [authTargetId, hives]);
 
-  // Reactively mark create-dialog auth complete as soon as SSE/polling observes READY.
+  // Reactively mark create-dialog auth complete as soon as SSE/polling observes READY,
+  // and immediately fetch the account's live model list from upstream (matching Magpie).
   useEffect(() => {
     if (draftHiveId && draftHive?.status === "READY" && !createAuthDone) {
       setCreateAuthDone(true);
       setCreateAuthError("");
       toast.success(
-        `实例 ${draftHiveId}${draftHive.email ? ` (${draftHive.email})` : ""} 授权成功！可在下方按需选择模型后点击保存。`,
+        `实例 ${draftHiveId}${draftHive.email ? ` (${draftHive.email})` : ""} 授权成功！正在从接口拉取可用模型列表...`,
       );
+      void fetchLiveModelsForHive(draftHiveId, true, "create");
     }
-  }, [draftHiveId, draftHive?.status, draftHive?.email, createAuthDone]);
+  }, [draftHiveId, draftHive?.status, draftHive?.email, createAuthDone, fetchLiveModelsForHive]);
 
   // Reactively mark standalone auth dialog complete as soon as SSE/polling observes READY.
   useEffect(() => {
@@ -976,8 +1039,9 @@ export function App() {
       } else {
         setCreateAuthDone(true);
         setCreateAuthCode("");
-        toast.success(`实例 ${draftHiveId} 授权成功，可选择接入模型后保存完成。`);
+        toast.success(`实例 ${draftHiveId} 授权成功，正在从接口拉取可用模型列表...`);
         await refreshAll();
+        void fetchLiveModelsForHive(draftHiveId, true, "create");
       }
     } catch {
       setCreateAuthError("网络请求失败，无法提交授权码。");
@@ -1011,8 +1075,9 @@ export function App() {
         setCreateAuthError(data.error ?? "导入凭据失败。");
       } else {
         setCreateAuthDone(true);
-        toast.success(`实例 ${id} 凭据导入成功，可选择接入模型后保存完成。`);
+        toast.success(`实例 ${id} 凭据导入成功，正在从接口拉取可用模型列表...`);
         await refreshAll();
+        void fetchLiveModelsForHive(id, true, "create");
       }
     } catch {
       setCreateAuthError("网络请求失败，无法导入凭据。");
@@ -1101,6 +1166,10 @@ export function App() {
     setModelsEditChosen([...cur]);
     setModelsEditCustomInput("");
     setModelsEditCustomTouched(cur.length > 0);
+    setEditLiveModels([]);
+    setEditModelsSource("");
+    setEditModelsError("");
+    void fetchLiveModelsForHive(acc.id, false, "edit");
   }
 
   async function handleSaveHiveModels() {
@@ -2326,34 +2395,73 @@ export function App() {
                         )}
                       </div>
 
-                      {/* 3. 接入模型范围（同页可选） */}
+                      {/* 3. 接入模型范围（授权后自动从上游接口拉取，同页可选） */}
                       <div className="space-y-2">
-                        <label className="text-[13px] font-semibold">接入模型范围</label>
-                        <ModelScopePicker
-                          provider={newHiveProvider}
-                          mode={newHiveModelMode}
-                          onModeChange={(nextMode) => {
-                            setNewHiveModelMode(nextMode);
-                            if (
-                              nextMode === "custom" &&
-                              !newHiveCustomTouched &&
-                              newHiveModels.length === 0
-                            ) {
-                              setNewHiveModels(
-                                modelsForProvider(newHiveProvider).map((m) => m.id),
-                              );
-                            }
-                          }}
-                          chosen={newHiveModels}
-                          onChosenChange={(next) => {
-                            setNewHiveCustomTouched(true);
-                            setNewHiveModels(next);
-                          }}
-                          pendingInput={newHiveCustomInput}
-                          onPendingInputChange={setNewHiveCustomInput}
-                          catalog={modelsForProvider(newHiveProvider)}
-                          discoveredExtra={draftHive?.discovered_models}
-                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <label className="text-[13px] font-semibold">接入模型范围</label>
+                            {createModelsLoading ? (
+                              <Badge variant="neutral">正在从接口拉取模型...</Badge>
+                            ) : createModelsSource === "live" && createLiveModels.length > 0 ? (
+                              <Badge variant="success">
+                                已从接口获取 {createLiveModels.length} 个模型
+                              </Badge>
+                            ) : createAuthDone || draftHive?.status === "READY" ? (
+                              <Badge variant="warning">使用默认模型目录</Badge>
+                            ) : (
+                              <Badge variant="neutral">授权后自动从接口拉取</Badge>
+                            )}
+                          </div>
+                          {draftHiveId && (createAuthDone || draftHive?.status === "READY") && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={createModelsLoading}
+                              onClick={() => void fetchLiveModelsForHive(draftHiveId, true, "create")}
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${createModelsLoading ? "animate-spin" : ""}`}
+                              />
+                              从接口刷新模型
+                            </Button>
+                          )}
+                        </div>
+                        {createModelsError && (createAuthDone || draftHive?.status === "READY") && (
+                          <div className="text-xs text-amber-700">
+                            接口拉取提示：{createModelsError}（已回退默认模型列表）
+                          </div>
+                        )}
+                        {(() => {
+                          const createCatalog =
+                            createLiveModels.length > 0
+                              ? createLiveModels
+                              : modelsForProvider(newHiveProvider);
+                          return (
+                            <ModelScopePicker
+                              provider={newHiveProvider}
+                              mode={newHiveModelMode}
+                              onModeChange={(nextMode) => {
+                                setNewHiveModelMode(nextMode);
+                                if (
+                                  nextMode === "custom" &&
+                                  !newHiveCustomTouched &&
+                                  newHiveModels.length === 0
+                                ) {
+                                  setNewHiveModels(createCatalog.map((m) => m.id));
+                                }
+                              }}
+                              chosen={newHiveModels}
+                              onChosenChange={(next) => {
+                                setNewHiveCustomTouched(true);
+                                setNewHiveModels(next);
+                              }}
+                              pendingInput={newHiveCustomInput}
+                              onPendingInputChange={setNewHiveCustomInput}
+                              catalog={createCatalog}
+                              discoveredExtra={draftHive?.discovered_models}
+                            />
+                          );
+                        })()}
                       </div>
                     </div>
                     <DialogFooter>
@@ -4229,10 +4337,38 @@ export function App() {
               参考 Magpie 分账号模型调度：默认接入订阅账号支持的全部模型；也可限定仅接入部分模型（如为 Pro 账号排除 Opus，将重度请求自动分流至 Max 账号），保存后零重启实时生效。
             </DialogDescription>
           </DialogHeader>
-          <div className="py-2">
+          <div className="space-y-2.5 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {editModelsLoading ? (
+                  <Badge variant="neutral">正在从接口拉取可用模型...</Badge>
+                ) : editModelsSource === "live" && editLiveModels.length > 0 ? (
+                  <Badge variant="success">已从接口获取 {editLiveModels.length} 个模型</Badge>
+                ) : (
+                  <Badge variant="warning">使用默认模型目录</Badge>
+                )}
+              </div>
+              {modelsTarget && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={editModelsLoading}
+                  onClick={() => void fetchLiveModelsForHive(modelsTarget.id, true, "edit")}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${editModelsLoading ? "animate-spin" : ""}`} />
+                  从接口刷新模型
+                </Button>
+              )}
+            </div>
+            {editModelsError && (
+              <div className="text-xs text-amber-700">
+                接口拉取提示：{editModelsError}（已回退默认模型列表）
+              </div>
+            )}
             {(() => {
               const targetProv = modelsTarget?.provider ?? "claude_code";
-              const provCatalog = modelsForProvider(targetProv);
+              const provCatalog =
+                editLiveModels.length > 0 ? editLiveModels : modelsForProvider(targetProv);
               return (
                 <ModelScopePicker
                   provider={targetProv}
@@ -4393,6 +4529,9 @@ function ModelScopePicker({
   catalog: ModelOption[];
   discoveredExtra?: string[];
 }) {
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showAllChips, setShowAllChips] = useState(false);
+
   const ownDiscoveredSet = useMemo(
     () => new Set(discoveredExtra ?? []),
     [discoveredExtra]
@@ -4416,7 +4555,27 @@ function ModelScopePicker({
     return Array.from(map.values());
   }, [catalog, discoveredExtra, chosen]);
 
+  const trimmedQuery = filterQuery.trim().toLowerCase();
+  const filteredOptions = useMemo(() => {
+    if (!trimmedQuery) return mergedOptions;
+    return mergedOptions.filter(
+      (m) =>
+        m.id.toLowerCase().includes(trimmedQuery) ||
+        (m.name ?? "").toLowerCase().includes(trimmedQuery)
+    );
+  }, [mergedOptions, trimmedQuery]);
+
+  const maxVisible = 60;
+  const visibleOptions =
+    trimmedQuery || showAllChips ? filteredOptions : filteredOptions.slice(0, maxVisible);
+  const hiddenCount = Math.max(0, filteredOptions.length - visibleOptions.length);
+
   function toggleModel(id: string) {
+    if (mode === "all") {
+      onModeChange("custom");
+      onChosenChange([id]);
+      return;
+    }
     if (chosen.includes(id)) {
       onChosenChange(chosen.filter((x) => x !== id));
     } else {
@@ -4431,7 +4590,10 @@ function ModelScopePicker({
       toast.error(parsed.error);
       return;
     }
-    const next = [...chosen];
+    if (mode === "all") {
+      onModeChange("custom");
+    }
+    const next = mode === "all" ? [] : [...chosen];
     for (const id of parsed.ids) {
       if (!next.includes(id)) {
         next.push(id);
@@ -4442,102 +4604,96 @@ function ModelScopePicker({
   }
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex items-center justify-between">
-        <label className="text-[13px] font-medium">接入模型范围</label>
-        {mode === "custom" && (
-          <span className="text-xs text-[var(--muted-foreground)]">
-            {chosen.length === 0 && !pendingInput.trim()
-              ? "请至少选择 1 个模型"
-              : `已选 ${chosen.length} 个模型`}
-          </span>
-        )}
-      </div>
-
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <button
-          type="button"
-          aria-pressed={mode === "all"}
-          onClick={() => onModeChange("all")}
-          className={`rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
-            mode === "all"
-              ? "border-[var(--accent)] bg-[var(--accent-soft)]/60"
-              : "border-[var(--border)] bg-[var(--card)] hover:bg-[var(--muted)]/40"
-          }`}
-        >
-          <div className="text-[13px] font-medium text-[var(--foreground)]">
-            全部可用模型（推荐）
-          </div>
-          <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-            {provider === "claude_code"
-              ? "跟随订阅自身权限并自动读取 .claude.json 专属模型"
-              : `跟随当前 ${providerLabel(provider)} 订阅支持的全部模型`}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          aria-pressed={mode === "custom"}
-          onClick={() => onModeChange("custom")}
-          className={`rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
-            mode === "custom"
-              ? "border-[var(--accent)] bg-[var(--accent-soft)]/60"
-              : "border-[var(--border)] bg-[var(--card)] hover:bg-[var(--muted)]/40"
-          }`}
-        >
-          <div className="text-[13px] font-medium text-[var(--foreground)]">
-            仅接入指定模型
-          </div>
-          <div className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-            未勾选模型将自动路由至池内其他账号
-          </div>
-        </button>
-      </div>
-
-      {mode === "custom" && (
-        <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 p-3">
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-[var(--muted-foreground)]">快捷操作：</span>
-            {provider === "claude_code" && (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChosenChange(mergedOptions.filter(isProPresetModel).map((m) => m.id))
-                  }
-                  className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
-                >
-                  仅 Sonnet + Haiku（Pro 号推荐）
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChosenChange(
-                      mergedOptions
-                        .filter(
-                          (m) =>
-                            m.family === "opus" ||
-                            m.family === "fable" ||
-                            m.id.includes("opus") ||
-                            m.id.includes("fable") ||
-                            ownDiscoveredSet.has(m.id)
-                        )
-                        .map((m) => m.id)
-                    )
-                  }
-                  className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
-                >
-                  仅 Opus / Fable（Max 重载号）
-                </button>
-              </>
-            )}
+    <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--muted)]/30 p-3">
+      {/* Top bar: Magpie-style compact status + actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-[var(--muted-foreground)]">
+          {mode === "all" ? (
+            <>
+              <strong className="font-medium text-[var(--foreground)]">全部可用模型</strong>
+              {mergedOptions.length > 0
+                ? `（共 ${mergedOptions.length} 个，点击下方模型胶囊可单独指定）`
+                : "（默认跟随订阅全部模型）"}
+            </>
+          ) : chosen.length === 0 && !pendingInput.trim() ? (
+            <span className="text-amber-700">请至少点选 1 个模型，或恢复「全部模型」</span>
+          ) : (
+            <>
+              已选 <strong className="font-medium text-[var(--foreground)]">{chosen.length}</strong> /{" "}
+              {mergedOptions.length} 个模型
+            </>
+          )}
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mode === "custom" && (
             <button
               type="button"
-              onClick={() => onChosenChange(mergedOptions.map((m) => m.id))}
+              onClick={() => {
+                onModeChange("all");
+                onChosenChange([]);
+              }}
+              className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 font-medium text-[var(--accent-foreground)] hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+            >
+              全部模型
+            </button>
+          )}
+          {provider === "claude_code" && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onModeChange("custom");
+                  onChosenChange(mergedOptions.filter(isProPresetModel).map((m) => m.id));
+                }}
+                className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+              >
+                仅 Sonnet + Haiku
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onModeChange("custom");
+                  onChosenChange(
+                    mergedOptions
+                      .filter(
+                        (m) =>
+                          m.family === "opus" ||
+                          m.family === "fable" ||
+                          m.id.includes("opus") ||
+                          m.id.includes("fable") ||
+                          ownDiscoveredSet.has(m.id)
+                      )
+                      .map((m) => m.id)
+                  );
+                }}
+                className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 font-medium text-[var(--foreground)] hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+              >
+                仅 Opus / Fable
+              </button>
+            </>
+          )}
+          {filteredOptions.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onModeChange("custom");
+                const ids = filteredOptions.map((m) => m.id);
+                if (trimmedQuery) {
+                  const merged = [...chosen];
+                  for (const id of ids) {
+                    if (!merged.includes(id)) merged.push(id);
+                  }
+                  onChosenChange(merged);
+                } else {
+                  onChosenChange(ids);
+                }
+              }}
               className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
             >
-              全选
+              {trimmedQuery ? "选筛选结果" : "全选"}
             </button>
+          )}
+          {mode === "custom" && chosen.length > 0 && (
             <button
               type="button"
               onClick={() => onChosenChange([])}
@@ -4545,69 +4701,98 @@ function ModelScopePicker({
             >
               清空
             </button>
-          </div>
-
-          <div className="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto pr-1">
-            {mergedOptions.map((m) => {
-              const active = chosen.includes(m.id);
-              const isOwnGated = ownDiscoveredSet.has(m.id);
-              const hasReadableName = Boolean(m.name && m.name !== m.id);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => toggleModel(m.id)}
-                  title={hasReadableName ? `${m.name} (${m.id})` : m.id}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
-                    active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
-                      : "border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-                  }`}
-                >
-                  {active && <Check className="h-3 w-3 shrink-0" />}
-                  <span className="font-mono">{m.id}</span>
-                  {isOwnGated ? (
-                    <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-800">
-                      专属
-                    </span>
-                  ) : (
-                    m.gated && (
-                      <span className="rounded bg-[var(--muted)] px-1 text-[10px] text-[var(--muted-foreground)]">
-                        灰度
-                      </span>
-                    )
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-2 pt-0.5">
-            <Input
-              value={pendingInput}
-              onChange={(e) => onPendingInputChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addCustomModel();
-                }
-              }}
-              placeholder="补充自定义或灰度模型 ID（可逗号分隔，直接保存也会自动合入）"
-              className="h-8 text-xs font-mono"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="shrink-0"
-              onClick={addCustomModel}
-            >
-              添加
-            </Button>
-          </div>
+          )}
         </div>
+      </div>
+
+      {/* Search bar when model list has > 10 items (matching Magpie's filter input) */}
+      {mergedOptions.length > 10 && (
+        <Input
+          value={filterQuery}
+          onChange={(e) => setFilterQuery(e.target.value)}
+          placeholder={`搜索 ${mergedOptions.length} 个模型（按名称或 ID 过滤）...`}
+          className="h-8 text-xs"
+        />
       )}
+
+      {/* Always-visible interactive model chips */}
+      <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto pr-1">
+        {visibleOptions.map((m) => {
+          const active = mode === "all" || chosen.includes(m.id);
+          const explicitlyPicked = mode === "custom" && chosen.includes(m.id);
+          const isOwnGated = ownDiscoveredSet.has(m.id);
+          const hasReadableName = Boolean(m.name && m.name !== m.id);
+          return (
+            <button
+              key={m.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => toggleModel(m.id)}
+              title={hasReadableName ? `${m.name} (${m.id})` : m.id}
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+                explicitlyPicked
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-foreground)]"
+                  : mode === "all"
+                    ? "border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:border-[var(--accent)]"
+                    : "border-[var(--border)] bg-[var(--card)]/70 text-[var(--muted-foreground)] hover:border-[var(--accent)]/60 hover:text-[var(--foreground)]"
+              }`}
+            >
+              {explicitlyPicked && <Check className="h-3 w-3 shrink-0" />}
+              <span className="font-mono">{m.id}</span>
+              {isOwnGated ? (
+                <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-800">
+                  专属
+                </span>
+              ) : (
+                m.gated && (
+                  <span className="rounded bg-[var(--muted)] px-1 text-[10px] text-[var(--muted-foreground)]">
+                    灰度
+                  </span>
+                )
+              )}
+            </button>
+          );
+        })}
+        {hiddenCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setShowAllChips(true)}
+            className="rounded-full border border-dashed border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted-foreground)] hover:border-[var(--accent)] hover:text-[var(--foreground)]"
+          >
+            展开其余 {hiddenCount} 个模型
+          </button>
+        )}
+        {filteredOptions.length === 0 && (
+          <span className="py-1 text-xs text-[var(--muted-foreground)]">
+            {trimmedQuery ? `没有匹配「${filterQuery.trim()}」的模型。` : "暂无可用模型，完成授权后点击刷新或手动添加。"}
+          </span>
+        )}
+      </div>
+
+      {/* Manual add custom model ID */}
+      <div className="flex items-center gap-2 pt-0.5">
+        <Input
+          value={pendingInput}
+          onChange={(e) => onPendingInputChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addCustomModel();
+            }
+          }}
+          placeholder="手动补充自定义模型 ID（可逗号分隔，按回车添加）"
+          className="h-8 text-xs font-mono"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          onClick={addCustomModel}
+        >
+          添加
+        </Button>
+      </div>
     </div>
   );
 }

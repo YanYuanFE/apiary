@@ -1552,6 +1552,120 @@ func main() {
 			})
 			return
 		}
+		if len(parts) == 2 && parts[1] == "models" && r.Method == http.MethodGet {
+			acc, err := st.GetHiveAccount(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if acc.Provider == provider.ProviderClaudeCode {
+				base := provider.BuiltinModels(provider.ProviderClaudeCode)
+				seen := make(map[string]bool, len(base))
+				out := make([]provider.ModelOption, 0, len(base)+4)
+				for _, m := range base {
+					seen[m.ID] = true
+					out = append(out, m)
+				}
+				vm := provider.DiscoverClaudeVolume(resolveVolumeDir(*acc))
+				for _, xm := range vm.ExtraModels {
+					if !seen[xm.ID] {
+						seen[xm.ID] = true
+						out = append(out, xm)
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "live",
+					"models":   out,
+				})
+				return
+			}
+			if acc.Status == hive.StatusNeedAuth {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "fallback",
+					"error":    "请先完成账号授权后再从接口拉取模型列表",
+					"models":   provider.BuiltinModels(acc.Provider),
+				})
+				return
+			}
+			sockPath := claudebridge.WorkerSocketPath(dataDir, accountID)
+			if !localWorkers.IsRunning(accountID) {
+				if _, _, s, serr := ensureHivePodRunning(r.Context(), accountID); serr != nil {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"id":       accountID,
+						"provider": acc.Provider,
+						"source":   "fallback",
+						"error":    serr.Error(),
+						"models":   provider.BuiltinModels(acc.Provider),
+					})
+					return
+				} else {
+					sockPath = s
+				}
+			}
+			client, cerr := waitForWorkerUnixClient(r.Context(), sockPath, 30*time.Second)
+			if cerr != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "fallback",
+					"error":    cerr.Error(),
+					"models":   provider.BuiltinModels(acc.Provider),
+				})
+				return
+			}
+			q := ""
+			if r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true" {
+				q = "?refresh=1"
+			}
+			mreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://worker/_internal/models"+q, nil)
+			mresp, merr := client.Do(mreq)
+			if merr != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "fallback",
+					"error":    merr.Error(),
+					"models":   provider.BuiltinModels(acc.Provider),
+				})
+				return
+			}
+			defer mresp.Body.Close()
+			var parsed struct {
+				Models []provider.ModelOption `json:"models"`
+				Source string                 `json:"source"`
+				Error  string                 `json:"error"`
+			}
+			if derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed); derr != nil || len(parsed.Models) == 0 {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "fallback",
+					"error":    parsed.Error,
+					"models":   provider.BuiltinModels(acc.Provider),
+				})
+				return
+			}
+			src := parsed.Source
+			if src == "" {
+				src = "live"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":       accountID,
+				"provider": acc.Provider,
+				"source":   src,
+				"error":    parsed.Error,
+				"models":   parsed.Models,
+			})
+			return
+		}
 		if len(parts) == 2 && r.Method == http.MethodPost {
 			switch parts[1] {
 			case "transition":

@@ -68,17 +68,30 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
-	models, err := h.fetchModels(r.Context())
-	if err != nil || len(models) == 0 {
-		models = provider.BuiltinModels(provider.ProviderCodex)
-	}
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	models, err := h.fetchModels(r.Context(), forceRefresh)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
+	if err != nil || len(models) == 0 {
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": provider.BuiltinModels(provider.ProviderCodex),
+			"source": "fallback",
+			"error":  errMsg,
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"models": models,
+		"source": "live",
+	})
 }
 
-func (h *WorkerHandler) fetchModels(ctx context.Context) ([]provider.ModelOption, error) {
+func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, error) {
 	h.modelsMu.Lock()
-	if time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
+	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
 		out := append([]provider.ModelOption(nil), h.cachedModels...)
 		h.modelsMu.Unlock()
 		return out, nil
@@ -166,7 +179,7 @@ func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) s
 	}
 	if empty {
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = h.fetchModels(mctx)
+		_, _ = h.fetchModels(mctx, false)
 		cancel()
 		h.modelsMu.Lock()
 		s = h.basePrompts[model]

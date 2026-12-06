@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,10 @@ type WorkerHandler struct {
 	sem    chan struct{}
 	closed chan struct{}
 	once   sync.Once
+
+	modelsMu      sync.Mutex
+	modelsFetched time.Time
+	cachedModels  []provider.ModelOption
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -85,10 +90,106 @@ func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var agyModelIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+func parseAgyModelsOutput(stdout string) []provider.ModelOption {
+	var out []provider.ModelOption
+	seen := make(map[string]bool)
+	for _, raw := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 1 {
+			continue
+		}
+		id := fields[0]
+		if !agyModelIDRe.MatchString(id) || seen[id] {
+			continue
+		}
+		// Skip table headers such as "ID  NAME" or "MODEL ..."
+		upper := strings.ToUpper(id)
+		if upper == "ID" || upper == "MODEL" || upper == "MODELS" || upper == "AVAILABLE" {
+			continue
+		}
+		name := id
+		if len(fields) >= 2 {
+			name = strings.TrimSpace(strings.TrimPrefix(line, id))
+		}
+		seen[id] = true
+		out = append(out, provider.ModelOption{
+			ID:     id,
+			Name:   name,
+			Family: provider.ModelPool(provider.ProviderAgy, id),
+		})
+	}
+	return out
+}
+
+func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, error) {
+	h.modelsMu.Lock()
+	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
+		out := append([]provider.ModelOption(nil), h.cachedModels...)
+		h.modelsMu.Unlock()
+		return out, nil
+	}
+	h.modelsMu.Unlock()
+
+	if strings.TrimSpace(h.cfg.AgyBin) == "" {
+		return nil, fmt.Errorf("agy binary not configured")
+	}
+	_ = SettleHome(h.cfg.HomeDir)
+	mctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(mctx, h.cfg.AgyBin, "--settings", `{"modelProvider":""}`, "models")
+	env := AgyEnv(h.cfg.HomeDir, os.Environ())
+	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
+		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+	}
+	cmd.Env = env
+	outBytes, err := cmd.Output()
+	if err != nil {
+		// Retry plain `agy models` in case an older build doesn't accept --settings before subcommand.
+		cmd2 := exec.CommandContext(mctx, h.cfg.AgyBin, "models")
+		cmd2.Env = env
+		outBytes, err = cmd2.Output()
+		if err != nil {
+			return nil, fmt.Errorf("agy models failed: %w", err)
+		}
+	}
+	models := parseAgyModelsOutput(string(outBytes))
+	if len(models) == 0 {
+		return nil, fmt.Errorf("agy models returned no models for this account")
+	}
+
+	h.modelsMu.Lock()
+	h.cachedModels = models
+	h.modelsFetched = time.Now()
+	h.modelsMu.Unlock()
+	return models, nil
+}
+
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	models, err := h.fetchModels(r.Context(), forceRefresh)
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil || len(models) == 0 {
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": provider.BuiltinModels(provider.ProviderAgy),
+			"source": "fallback",
+			"error":  errMsg,
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"models": provider.BuiltinModels(provider.ProviderAgy),
+		"models": models,
+		"source": "live",
 	})
 }
 

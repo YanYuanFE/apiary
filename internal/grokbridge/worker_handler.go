@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
 )
@@ -22,6 +24,10 @@ var turnedAwayRe = regexp.MustCompile(`(?i)invalid or expired credentials`)
 type WorkerHandler struct {
 	cfg  Config
 	auth *AuthManager
+
+	modelsMu      sync.Mutex
+	modelsFetched time.Time
+	cachedModels  []provider.ModelOption
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -50,10 +56,135 @@ func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	models, err := h.fetchModels(r.Context(), forceRefresh)
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil || len(models) == 0 {
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": provider.BuiltinModels(provider.ProviderGrok),
+			"source": "fallback",
+			"error":  errMsg,
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"models": provider.BuiltinModels(provider.ProviderGrok),
+		"models": models,
+		"source": "live",
 	})
+}
+
+func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, error) {
+	h.modelsMu.Lock()
+	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
+		out := append([]provider.ModelOption(nil), h.cachedModels...)
+		h.modelsMu.Unlock()
+		return out, nil
+	}
+	h.modelsMu.Unlock()
+
+	doFetch := func(forceRenew bool) (int, []byte, error) {
+		cred, err := h.auth.Credential(ctx, forceRenew)
+		if err != nil {
+			return 0, nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.BaseURL+"/models", nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		h.applyHeaders(req.Header, cred.Key, "")
+		req.Header.Set("Accept", "application/json")
+		resp, err := h.cfg.HTTPClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return resp.StatusCode, body, nil
+	}
+
+	status, body, err := doFetch(false)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusUnauthorized {
+		status, body, err = doFetch(true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("grok models HTTP %d", status)
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			APIBackend     string `json:"api_backend"`
+			ContextWindow  int    `json:"context_window"`
+			ContextWindows []int  `json:"context_windows"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+
+	formatCtx := func(n int) string {
+		if n%1000 == 0 {
+			return fmt.Sprintf("%dk", n/1000)
+		}
+		return fmt.Sprintf("%d", n)
+	}
+
+	var models []provider.ModelOption
+	seen := make(map[string]bool)
+	for _, d := range parsed.Data {
+		id := strings.TrimSpace(d.ID)
+		if id == "" || (d.APIBackend != "" && d.APIBackend != "responses") {
+			continue
+		}
+		name := strings.TrimSpace(d.Name)
+		if name == "" {
+			name = id
+		}
+		if !seen[id] {
+			seen[id] = true
+			models = append(models, provider.ModelOption{
+				ID:     id,
+				Name:   name,
+				Family: provider.ModelPool(provider.ProviderGrok, id),
+			})
+		}
+		base := d.ContextWindow
+		for _, w := range d.ContextWindows {
+			if w <= 0 || w == base {
+				continue
+			}
+			wid := id + "@" + formatCtx(w)
+			if seen[wid] {
+				continue
+			}
+			seen[wid] = true
+			models = append(models, provider.ModelOption{
+				ID:     wid,
+				Name:   name + " @ " + formatCtx(w),
+				Family: provider.ModelPool(provider.ProviderGrok, id),
+			})
+		}
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("grok upstream returned empty model list")
+	}
+
+	h.modelsMu.Lock()
+	h.cachedModels = models
+	h.modelsFetched = time.Now()
+	h.modelsMu.Unlock()
+	return models, nil
 }
 
 func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
