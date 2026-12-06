@@ -494,7 +494,6 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	args := []string{
 		"--settings", settingsJSON,
-		"--include-default-customizations=false",
 		"--model", agyModel,
 	}
 	if convID != "" {
@@ -566,7 +565,14 @@ func (h *WorkerHandler) runInteractiveTurn(
 		startTimer.Stop()
 	case <-exitedCh:
 		startTimer.Stop()
-		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", "agy exited before showing prompt")
+		screenMu.Lock()
+		snippet := summarizePTYOutput(screenBuf.String())
+		screenMu.Unlock()
+		msg := "agy exited before showing prompt"
+		if snippet != "" {
+			msg += ": " + snippet
+		}
+		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", msg)
 		return
 	case <-startTimer.C:
 		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", "timed out waiting for agy TUI prompt")
@@ -779,6 +785,47 @@ func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {
 			"message": msg,
 		},
 	})
+}
+
+// summarizePTYOutput strips ANSI escape sequences and collapses whitespace from PTY output
+// so early-exit diagnostics remain concise and readable in error logs.
+func summarizePTYOutput(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == 0x1b && i+1 < len(raw) {
+			next := raw[i+1]
+			if next == '[' {
+				i += 2
+				for i < len(raw) && !(raw[i] >= 0x40 && raw[i] <= 0x7e) {
+					i++
+				}
+				continue
+			}
+			if next == ']' {
+				i += 2
+				for i < len(raw) && raw[i] != 0x07 {
+					if raw[i] == 0x1b && i+1 < len(raw) && raw[i+1] == '\\' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+		}
+		if raw[i] < 0x20 && raw[i] != '\n' && raw[i] != '\r' && raw[i] != '\t' {
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	clean := strings.Join(strings.Fields(b.String()), " ")
+	const maxRunes = 240
+	runes := []rune(clean)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return clean
 }
 
 // WorkerSocketPath returns the host-side Unix socket path for an Agy Hive Pod (shared layout).
