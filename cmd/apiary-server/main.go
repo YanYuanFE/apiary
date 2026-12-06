@@ -1081,6 +1081,7 @@ func main() {
 			act, prk := loadTracker.Counts(accountID)
 			volDir := resolveVolumeDir(*acc)
 			discovered := []string{}
+			planType := ""
 			if acc.Provider == provider.ProviderClaudeCode {
 				vm := provider.DiscoverClaudeVolume(volDir)
 				if acc.Email == "" && vm.Email != "" {
@@ -1088,6 +1089,13 @@ func main() {
 				}
 				for _, xm := range vm.ExtraModels {
 					discovered = append(discovered, xm.ID)
+				}
+			} else if acc.Provider == provider.ProviderCodex {
+				if creds, cerr := codexbridge.LoadCredentials(volDir); cerr == nil && creds != nil {
+					if acc.Email == "" && creds.Email != "" {
+						acc.Email = creds.Email
+					}
+					planType = strings.TrimSpace(creds.Plan)
 				}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1097,6 +1105,7 @@ func main() {
 				"parked_requests":   prk,
 				"discovered_models": discovered,
 				"auth_mode":         authpool.VolumeAuthMode(volDir),
+				"plan_type":         planType,
 			})
 			return
 		}
@@ -1739,6 +1748,30 @@ func main() {
 				}
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "status": req.To})
+				return
+			case "group":
+				var req struct {
+					GroupID string `json:"group_id"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				req.GroupID = strings.TrimSpace(req.GroupID)
+				if !isValidGroupID(req.GroupID) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid group_id"})
+					return
+				}
+				if err := st.UpdateHiveGroup(r.Context(), accountID, req.GroupID, "admin"); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+						return
+					}
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "group_id": req.GroupID})
 				return
 			case "concurrency":
 				var req struct {

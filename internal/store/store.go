@@ -291,6 +291,33 @@ func (s *Store) UpdateHiveConcurrency(ctx context.Context, accountID string, max
 	return tx.Commit()
 }
 
+// UpdateHiveGroup updates a HiveAccount's group_id with an audit record.
+func (s *Store) UpdateHiveGroup(ctx context.Context, accountID, groupID, actor string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var prev string
+	if err := tx.QueryRowContext(ctx, `SELECT group_id FROM hive_accounts WHERE id = ?`, accountID).Scan(&prev); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE hive_accounts SET group_id = ?, updated_at = ? WHERE id = ?`, groupID, now, accountID); err != nil {
+		return fmt.Errorf("update hive group: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO audit_logs (actor, target_type, target_id, action, before_state, after_state, detail_json, created_at)
+		VALUES (?, 'hive_account', ?, 'update_group', ?, ?, '{}', ?)`,
+		actor, accountID, prev, groupID, now,
+	); err != nil {
+		return fmt.Errorf("insert group audit: %w", err)
+	}
+	return tx.Commit()
+}
+
 // TransitionHiveStatus validates and atomically updates a HiveAccount's status with an audit record.
 func (s *Store) TransitionHiveStatus(ctx context.Context, accountID string, to hive.Status, actor, detailJSON string) error {
 	if detailJSON == "" {
