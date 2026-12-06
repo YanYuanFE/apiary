@@ -67,6 +67,7 @@ type WorkerHandler struct {
 	modelRoutes   map[string]agyEffortRoute
 
 	parkedMu sync.Mutex
+	closing  bool
 	parked   map[string]*parkedAgyTurn // sessionID -> live parked turn
 }
 
@@ -96,6 +97,7 @@ func (h *WorkerHandler) Close() {
 	h.once.Do(func() {
 		close(h.closed)
 		h.parkedMu.Lock()
+		h.closing = true
 		all := make([]*parkedAgyTurn, 0, len(h.parked))
 		for id, p := range h.parked {
 			all = append(all, p)
@@ -472,6 +474,12 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			h.driveTurnLoop(turnCtx, w, req.Model, req.Stream, parked)
 			return
 		}
+		// If the parked session is gone (e.g. after worker restart), clear our synthetic
+		// "agysess_" ID so agy starts a fresh conversation from the caller's full transcript
+		// instead of failing on an unknown --conversation ID.
+		if strings.HasPrefix(convID, "agysess_") {
+			convID = ""
+		}
 	}
 
 	prompt := buildTranscriptPrompt(req)
@@ -518,6 +526,10 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 
 func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
 	h.parkedMu.Lock()
+	if h.closing {
+		h.parkedMu.Unlock()
+		return false
+	}
 	if h.parked == nil {
 		h.parked = make(map[string]*parkedAgyTurn)
 	}
@@ -945,6 +957,9 @@ func (h *WorkerHandler) driveTurnLoop(
 			if p := resolveOwnDB(); p != "" && turn.baseKnown {
 				if step, _ := ReadLiveReply(p, turn.stepBase); step != nil {
 					stepDone = step.Done
+					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
+						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
+					}
 					if len(step.Thinking) > len(turn.sentThink) {
 						emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
 						turn.sentThink = step.Thinking
@@ -967,6 +982,9 @@ func (h *WorkerHandler) driveTurnLoop(
 			step, err := ReadLiveReply(p, turn.stepBase)
 			if err != nil || step == nil {
 				continue
+			}
+			if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
+				turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 			}
 			if len(step.Thinking) > len(turn.sentThink) {
 				emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
@@ -1011,6 +1029,9 @@ done:
 	}
 	if stream {
 		emitChunk(map[string]any{}, "stop")
+		if turn.inTok > 0 || turn.outTok > 0 || turn.ccTok > 0 || turn.crTok > 0 {
+			_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n", turn.inTok, turn.outTok, turn.ccTok, turn.crTok)
+		}
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		if flusher != nil {
 			flusher.Flush()
@@ -1018,6 +1039,9 @@ done:
 		return
 	}
 
+	if turn.inTok > 0 || turn.outTok > 0 || turn.ccTok > 0 || turn.crTok > 0 {
+		w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", turn.inTok, turn.outTok, turn.ccTok, turn.crTok))
+	}
 	msg := map[string]any{"role": "assistant", "content": turn.sentText}
 	if turn.sentThink != "" {
 		msg["reasoning_content"] = turn.sentThink

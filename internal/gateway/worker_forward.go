@@ -150,9 +150,19 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529 || resp.StatusCode >= 500 {
 				return resp.StatusCode, true
 			}
+			const maxCompactRespBytes = 32 << 20
+			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxCompactRespBytes+1))
+			if rerr != nil {
+				writeErr(w, http.StatusBadGateway, "api_error", "compact_read_error", rerr.Error())
+				return http.StatusBadGateway, false
+			}
+			if len(respBody) > maxCompactRespBytes {
+				writeErr(w, http.StatusBadGateway, "api_error", "compact_response_too_large", "compaction response exceeded 32 MiB limit")
+				return http.StatusBadGateway, false
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(resp.StatusCode)
-			_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
+			_, _ = w.Write(respBody)
 			return resp.StatusCode, false
 		}
 

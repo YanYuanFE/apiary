@@ -35,11 +35,12 @@ type localWorkerRunner interface {
 }
 
 type localWorkerInstance struct {
-	spec    localWorkerSpec
-	handler localWorkerRunner
-	srv     *http.Server
-	ln      net.Listener
-	done    chan struct{}
+	spec     localWorkerSpec
+	handler  localWorkerRunner
+	srv      *http.Server
+	ln       net.Listener
+	done     chan struct{}
+	draining bool
 }
 
 // localWorkerManager runs non-Claude providers (codex, grok, agy) directly in-process inside
@@ -60,16 +61,18 @@ func newLocalWorkerManager() *localWorkerManager {
 func (m *localWorkerManager) IsRunning(accountID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.workers[accountID]
-	return ok
+	inst, ok := m.workers[accountID]
+	return ok && !inst.draining
 }
 
 func (m *localWorkerManager) RunningAccountIDs() map[string]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make(map[string]bool, len(m.workers))
-	for id := range m.workers {
-		out[id] = true
+	for id, inst := range m.workers {
+		if !inst.draining {
+			out[id] = true
+		}
 	}
 	return out
 }
@@ -80,10 +83,11 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 	}
 	m.mu.Lock()
 	if existing, ok := m.workers[spec.AccountID]; ok {
-		if existing.spec == spec {
+		if existing.spec == spec && !existing.draining {
 			m.mu.Unlock()
 			return nil
 		}
+		existing.draining = true
 		m.mu.Unlock()
 		if err := stopLocalWorkerInstance(existing); err != nil {
 			return fmt.Errorf("stop previous worker %s before restart: %w", spec.AccountID, err)
@@ -191,6 +195,9 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 func (m *localWorkerManager) Stop(accountID string) error {
 	m.mu.Lock()
 	inst, ok := m.workers[accountID]
+	if ok {
+		inst.draining = true
+	}
 	m.mu.Unlock()
 	if !ok {
 		return nil

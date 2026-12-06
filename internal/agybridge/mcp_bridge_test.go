@@ -116,4 +116,45 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "It is sunny and 24C in Tokyo.") {
 		t.Fatalf("unexpected turn 2 response: %d %s", rec2.Code, rec2.Body.String())
 	}
+
+	// Verify Close() rejects any new parkTurn attempts.
+	h.Close()
+	if h.parkTurn(&parkedAgyTurn{sessionID: "agysess_after_close"}, []*agyPendingCall{{CallID: "c1"}}) {
+		t.Fatal("expected parkTurn to return false after Close()")
+	}
+}
+
+func TestDecodeStepUsageProtobuf(t *testing.T) {
+	// Build field 9 (model_usage) with subfields 2=43091, 3=2899, 5=8749, 6=26.
+	var usageInner []byte
+	appendVarint := func(dst []byte, fieldNum, val uint64) []byte {
+		var tmp [20]byte
+		n := 0
+		tag := (fieldNum << 3) | 0
+		for tag >= 0x80 {
+			tmp[n] = byte(tag) | 0x80
+			tag >>= 7
+			n++
+		}
+		tmp[n] = byte(tag)
+		n++
+		for val >= 0x80 {
+			tmp[n] = byte(val) | 0x80
+			val >>= 7
+			n++
+		}
+		tmp[n] = byte(val)
+		n++
+		return append(dst, tmp[:n]...)
+	}
+	usageInner = appendVarint(usageInner, 2, 43091)
+	usageInner = appendVarint(usageInner, 3, 2899)
+	usageInner = appendVarint(usageInner, 5, 8749)
+	usageInner = appendVarint(usageInner, 6, 26)
+	meta := appendProtoBytes(nil, 9, usageInner)
+
+	inTok, outTok, ccTok, crTok := decodeStepUsage(meta)
+	if inTok != 43091 || outTok != 2899 || ccTok != 26 || crTok != 8749 {
+		t.Fatalf("unexpected decoded usage: in=%d out=%d cc=%d cr=%d", inTok, outTok, ccTok, crTok)
+	}
 }

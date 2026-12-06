@@ -397,7 +397,6 @@ type Gateway struct {
 	ModelsFunc         func(ctx context.Context) ([]provider.ModelOption, error)
 	ModelsForGroupFunc func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
 	Forward            Forwarder
-	ForwardWS          func(ctx context.Context, seat scheduler.Seat, r *http.Request, w http.ResponseWriter) int
 	OnPurgeAccount     func(accountID string)
 	LoadTracker        *PodLoadTracker
 	Traffic            *TrafficMeter

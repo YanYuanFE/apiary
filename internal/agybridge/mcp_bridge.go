@@ -369,6 +369,10 @@ type parkedAgyTurn struct {
 	baseKnown bool
 	sentText  string
 	sentThink string
+	inTok     int64
+	outTok    int64
+	ccTok     int64
+	crTok     int64
 
 	mu           sync.Mutex
 	pendingCalls map[string]*agyPendingCall

@@ -697,7 +697,6 @@ func main() {
 		LoadTracker:    loadTracker,
 		Traffic:        trafficMeter,
 		Forward:        workerFwd,
-		ForwardWS:      gateway.NewUnixWorkerWSForwarder(dataDir),
 		OnPurgeAccount: purgeForwardClient,
 		ModelsFunc: func(ctx context.Context) ([]provider.ModelOption, error) {
 			var all []provider.ModelOption
@@ -1929,7 +1928,10 @@ func main() {
 			case "stop":
 				unlock := lockAccountOp(accountID)
 				defer unlock()
-				_ = stopAccountWorker(r.Context(), accountID, "stopped by admin")
+				if err := stopAccountWorker(r.Context(), accountID, "stopped by admin"); err != nil {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "停止实例失败（仍有活跃请求未排空）: " + err.Error()})
+					return
+				}
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "stopped": true})
 				return
 			case "egress":

@@ -29,9 +29,10 @@ type WorkerHandler struct {
 	cachedModels  []provider.ModelOption
 	basePrompts   map[string]string
 
-	wsMu    sync.Mutex
-	wsConns map[*websocket.Conn]struct{}
-	wsWG    sync.WaitGroup
+	wsMu      sync.Mutex
+	wsClosing bool
+	wsConns   map[*websocket.Conn]struct{}
+	wsWG      sync.WaitGroup
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -53,6 +54,7 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 
 func (h *WorkerHandler) Close() {
 	h.wsMu.Lock()
+	h.wsClosing = true
 	conns := make([]*websocket.Conn, 0, len(h.wsConns))
 	for c := range h.wsConns {
 		conns = append(conns, c)
@@ -62,7 +64,15 @@ func (h *WorkerHandler) Close() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
-	h.wsWG.Wait()
+	done := make(chan struct{})
+	go func() {
+		h.wsWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {

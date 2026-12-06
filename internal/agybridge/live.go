@@ -20,11 +20,15 @@ const (
 
 // LiveStep represents the latest model response row read from agy's conversations/<id>.db.
 type LiveStep struct {
-	StepIndex int64
-	Status    int
-	Text      string
-	Thinking  string
-	Done      bool
+	StepIndex           int64
+	Status              int
+	Text                string
+	Thinking            string
+	InputTokens         int64
+	OutputTokens        int64
+	CacheCreationTokens int64
+	CacheReadTokens     int64
+	Done                bool
 }
 
 // ConversationsDir returns the directory where agy writes per-conversation SQLite WAL databases.
@@ -170,12 +174,20 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 	}
 	defer db.Close()
 
+	hasMeta := true
 	rows, err := db.Query(
-		`SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
+		`SELECT idx, status, step_payload, metadata FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
 		stepTypePlannerResponse, minStepIndex,
 	)
 	if err != nil {
-		return nil, err
+		hasMeta = false
+		rows, err = db.Query(
+			`SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1`,
+			stepTypePlannerResponse, minStepIndex,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer rows.Close()
 
@@ -184,17 +196,28 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 	}
 	var idx int64
 	var status int
-	var payload []byte
-	if err := rows.Scan(&idx, &status, &payload); err != nil {
-		return nil, err
+	var payload, meta []byte
+	if hasMeta {
+		if err := rows.Scan(&idx, &status, &payload, &meta); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := rows.Scan(&idx, &status, &payload); err != nil {
+			return nil, err
+		}
 	}
 	text, thinking := decodePlannerPayload(payload)
+	inTok, outTok, ccTok, crTok := decodeStepUsage(meta)
 	return &LiveStep{
-		StepIndex: idx,
-		Status:    status,
-		Text:      text,
-		Thinking:  thinking,
-		Done:      status == stepStatusCompleted,
+		StepIndex:           idx,
+		Status:              status,
+		Text:                text,
+		Thinking:            thinking,
+		InputTokens:         inTok,
+		OutputTokens:        outTok,
+		CacheCreationTokens: ccTok,
+		CacheReadTokens:     crTok,
+		Done:                status == stepStatusCompleted,
 	}, nil
 }
 
@@ -229,10 +252,40 @@ func decodePlannerPayload(raw []byte) (text string, thinking string) {
 	return "", ""
 }
 
+// decodeStepUsage extracts per-turn token counts from agy's steps.metadata protobuf
+// (field 9 model_usage -> subfields 2: input, 3: output, 5: cache_read, 6: cache_creation).
+func decodeStepUsage(meta []byte) (inTok, outTok, ccTok, crTok int64) {
+	if len(meta) == 0 {
+		return 0, 0, 0, 0
+	}
+	for _, f := range parseProtoFields(meta) {
+		if f.num == 9 && f.wire == 2 {
+			for _, sub := range parseProtoFields(f.bytes) {
+				if sub.wire != 0 {
+					continue
+				}
+				switch sub.num {
+				case 2:
+					inTok = int64(sub.varint)
+				case 3:
+					outTok = int64(sub.varint)
+				case 5:
+					crTok = int64(sub.varint)
+				case 6:
+					ccTok = int64(sub.varint)
+				}
+			}
+			break
+		}
+	}
+	return inTok, outTok, ccTok, crTok
+}
+
 type protoField struct {
-	num   uint64
-	wire  uint64
-	bytes []byte
+	num    uint64
+	wire   uint64
+	varint uint64
+	bytes  []byte
 }
 
 func parseProtoFields(data []byte) []protoField {
@@ -248,10 +301,11 @@ func parseProtoFields(data []byte) []protoField {
 		wire := tag & 0x7
 		switch wire {
 		case 0: // varint
-			_, vn := binary.Uvarint(data[i:])
+			v, vn := binary.Uvarint(data[i:])
 			if vn <= 0 {
 				return out
 			}
+			out = append(out, protoField{num: num, wire: wire, varint: v})
 			i += vn
 		case 1: // 64-bit
 			if i+8 > len(data) {

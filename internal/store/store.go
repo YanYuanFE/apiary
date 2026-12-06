@@ -626,7 +626,7 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 		minPct := -1.0
 		minReset := ""
 		for poolName, agg := range byPool {
-			if minPct < 0 || agg.maxUtil < minPct {
+			if minPct < 0 || agg.maxUtil < minPct || (agg.maxUtil == minPct && agg.resetAt != "" && (minReset == "" || agg.resetAt < minReset)) {
 				minPct = agg.maxUtil
 				minReset = agg.resetAt
 			}

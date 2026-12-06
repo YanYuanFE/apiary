@@ -44,19 +44,24 @@ func (h *WorkerHandler) handleResponsesWS(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return
 	}
-	h.wsWG.Add(1)
-	defer h.wsWG.Done()
 	h.wsMu.Lock()
+	if h.wsClosing {
+		h.wsMu.Unlock()
+		_ = clientConn.Close()
+		return
+	}
 	if h.wsConns == nil {
 		h.wsConns = make(map[*websocket.Conn]struct{})
 	}
 	h.wsConns[clientConn] = struct{}{}
+	h.wsWG.Add(1)
 	h.wsMu.Unlock()
 	defer func() {
 		h.wsMu.Lock()
 		delete(h.wsConns, clientConn)
 		h.wsMu.Unlock()
 		_ = clientConn.Close()
+		h.wsWG.Done()
 	}()
 
 	var (
