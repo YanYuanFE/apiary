@@ -3242,18 +3242,39 @@ export function App() {
                         </div>
                       </TableCell>
                       <TableCell className="tabular-nums">
-                        <div className="flex items-center gap-2">
-                          <span className="w-11 text-[13px]">{h.quota_5h_used_pct}%</span>
-                          <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--muted)]">
-                            <div
-                              className="h-full bg-[var(--accent)]"
-                              style={{ width: `${Math.min(100, h.quota_5h_used_pct)}%` }}
-                            />
-                          </div>
-                          <span className="text-[13px] text-[var(--muted-foreground)]">
-                            7d: {h.quota_7d_used_pct}%
-                          </span>
-                        </div>
+                        {(() => {
+                          const p5 = Math.min(100, Math.max(0, Number(h.quota_5h_used_pct) || 0));
+                          const p7 = Math.min(100, Math.max(0, Number(h.quota_7d_used_pct) || 0));
+                          const fmtPct = (v: number) => `${Number(v.toFixed(1))}%`;
+                          return (
+                            <div className="flex min-w-[144px] flex-col gap-1.5">
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">5h</span>
+                                <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
+                                  <div
+                                    className="h-full rounded-full bg-[var(--accent)]"
+                                    style={{ width: `${p5}%` }}
+                                  />
+                                </div>
+                                <span className="whitespace-nowrap font-mono text-[var(--foreground)]">
+                                  {fmtPct(p5)}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">7d</span>
+                                <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
+                                  <div
+                                    className="h-full rounded-full bg-[#0d9488]"
+                                    style={{ width: `${p7}%` }}
+                                  />
+                                </div>
+                                <span className="whitespace-nowrap font-mono text-[var(--muted-foreground)]">
+                                  {fmtPct(p7)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </TableCell>
                       <TableCell className="tabular-nums">
                         <button
