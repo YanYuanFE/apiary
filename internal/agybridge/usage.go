@@ -21,6 +21,11 @@ import (
 // FetchUsage executes `agy usage --output-format json` inside homeDir (with browser launching
 // blocked) and parses the multi-pool quota windows (Claude & GPT, Gemini, Gemini 4 Argon).
 func FetchUsage(ctx context.Context, agyBin, homeDir string) (*provider.UsageReport, error) {
+	return FetchUsageWithProxy(ctx, agyBin, homeDir, "")
+}
+
+// FetchUsageWithProxy is FetchUsage with an optional HTTP/SOCKS5 proxy URL applied to the agy subprocess.
+func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) (*provider.UsageReport, error) {
 	if strings.TrimSpace(agyBin) == "" {
 		return nil, errors.New("agy binary not configured")
 	}
@@ -45,6 +50,9 @@ func FetchUsage(ctx context.Context, agyBin, homeDir string) (*provider.UsageRep
 		"PATH="+tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"BROWSER="+filepath.Join(tmpDir, "open"),
 	)
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+	}
 	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer

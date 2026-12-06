@@ -50,6 +50,7 @@ type Config struct {
 	GrokBin       string // path to native grok 1.x binary
 	BaseURL       string
 	ClientVersion string
+	ProxyURL      string
 	HTTPClient    *http.Client
 }
 
@@ -140,7 +141,11 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(rctx, m.cfg.GrokBin, "models")
-	cmd.Env = append(os.Environ(), "GROK_HOME="+m.cfg.VolumeDir)
+	env := append(os.Environ(), "GROK_HOME="+m.cfg.VolumeDir)
+	if p := strings.TrimSpace(m.cfg.ProxyURL); p != "" {
+		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+	}
+	cmd.Env = env
 	if out, rerr := cmd.CombinedOutput(); rerr != nil {
 		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil

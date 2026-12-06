@@ -397,6 +397,7 @@ type Gateway struct {
 	ModelsFunc         func(ctx context.Context) ([]provider.ModelOption, error)
 	ModelsForGroupFunc func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
 	Forward            Forwarder
+	ForwardWS          func(ctx context.Context, seat scheduler.Seat, r *http.Request, w http.ResponseWriter) int
 	OnPurgeAccount     func(accountID string)
 	LoadTracker        *PodLoadTracker
 	Traffic            *TrafficMeter
@@ -795,7 +796,9 @@ func (gw *Gateway) releaseKeyConcurrency(keyID string) {
 func (gw *Gateway) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/messages", gw.handleTurn)
 	mux.HandleFunc("/v1/chat/completions", gw.handleTurn)
-	mux.HandleFunc("/v1/responses", gw.handleTurn)
+	mux.HandleFunc("/v1/responses", gw.handleResponsesEntry)
+	mux.HandleFunc("/v1/responses/compact", gw.handleTurn)
+	mux.HandleFunc("/responses/compact", gw.handleTurn)
 	mux.HandleFunc("/v1/models", gw.handleModels)
 }
 
@@ -947,6 +950,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del("X-Apiary-Sticky-Pod")
 	r.Header.Del("X-Apiary-Session-Id")
 	r.Header.Del("X-Apiary-Run-Mode")
+	r.Header.Del("X-Apiary-Gateway-Key-Id")
+	r.Header.Set("X-Apiary-Gateway-Key-Id", keyRec.ID)
 
 	incomingCallIDs := extractIncomingToolUseIDs(inspectable)
 	stickyPod, stickySession, isToolWakeup := gw.peekToolCallRoutes(keyRec.ID, meta.Model, incomingCallIDs)
@@ -1069,11 +1074,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2c. Magpie-style speculative cooldown probe: when every matching seat is sitting in a
-	// speculative cooldown/rest (not hard-offline, auth-expired, or quota-exhausted), let one
-	// probe through per cooldownProbeInterval (default 30s) on the soonest-expiring seat so a
-	// recovered upstream immediately resumes instead of waiting out the full cooldown window.
+	// 2c. Magpie-style speculative cooldown probe: re-read fresh seats so a key that waited in the
+	// queue never probes an account whose group/auth/quota changed while waiting.
 	if !haveClaim {
+		if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
+			seats = freshSeats
+		}
 		reqCtx.Now = time.Now()
 		if pSeat, pRel, pOK := gw.pickCooldownProbeAndAcquire(seats, reqCtx, tr); pOK {
 			claimedSeat, claimedRelease, haveClaim = pSeat, pRel, true
@@ -1136,10 +1142,22 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		turnStart := time.Now()
 		tw := &telemetryResponseWriter{ResponseWriter: w, startedAt: turnStart}
 		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, tw)
+		// Honor the actual HTTP status written to the client (e.g. 502 from response translation).
+		if tw.statusCode > 0 {
+			code = tw.statusCode
+		}
 		latencyMs := time.Since(turnStart).Milliseconds()
-		ttftMs := tw.ttftMs
 		errCode, errMsg := tw.extractError(code)
 		isErr := code >= 400 || errCode != ""
+		ttftMs := tw.ttftMs
+		if isErr {
+			ttftMs = 0
+		}
+		// Normalize Codex and Grok input_tokens (which include cached_tokens) to non-cached input
+		// tokens so TotalTokens = input + output + cc + cr and CacheHitRate match Claude Code.
+		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok) && turnCR > 0 && turnIn >= turnCR {
+			turnIn -= turnCR
+		}
 		r.Header.Del("X-Apiary-Session-Id")
 		release()
 		// Only consume parked call records once the Worker actually accepted the turn (!retryable && code != 499)
@@ -1170,10 +1188,29 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("X-Apiary-Session-Id")
 		w.Header().Del("X-Apiary-Usage")
 
+		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
+		// so a 429 rescued by failover counts as 1 successful user request (while preserving each
+		// per-account attempt in request_logs).
+		var (
+			nextSeat scheduler.Seat
+			nextRel  func()
+			nextOK   bool
+		)
+		canFailover := code != http.StatusBadRequest && retryable && r.Context().Err() == nil
+		if canFailover {
+			if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
+				reqCtx.Now = time.Now()
+				reqCtx.IsToolWakeup = false
+				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
+			}
+		}
+
 		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
 		acctCtx, acctCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		if gw.Store != nil {
-			_ = gw.Store.RecordUsageRollupWithTiming(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, ttftMs, code, isErr)
+			if !nextOK {
+				_ = gw.Store.RecordUsageRollupWithTiming(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, ttftMs, code, isErr)
+			}
 			_ = gw.Store.RecordRequestLog(acctCtx, store.RequestLogRecord{
 				RequestID:           reqID,
 				AccountID:           seat.AccountID,
@@ -1191,24 +1228,26 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				ErrorMessage:        errMsg,
 			})
 		}
-		if gw.OnUpstreamStatus != nil && ((code >= 200 && code < 300) || code >= 400) {
-			gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, code)
+		if gw.OnUpstreamStatus != nil {
+			statusForPolicy := code
+			if isErr && code < 400 {
+				lowErr := strings.ToLower(errCode + " " + errMsg)
+				if strings.Contains(lowErr, "overload") || strings.Contains(lowErr, "rate_limit") || strings.Contains(lowErr, "429") {
+					statusForPolicy = http.StatusServiceUnavailable
+				} else {
+					statusForPolicy = http.StatusBadGateway
+				}
+			}
+			if (statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400 {
+				gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
+			}
 		}
 		acctCancel()
 
 		lastCode = code
-		if code == http.StatusBadRequest || !retryable || r.Context().Err() != nil {
+		if !canFailover {
 			return
 		}
-
-		// Attempt atomic failover to the next eligible untried seat.
-		freshSeats, serr := gw.SeatsFunc(r.Context())
-		if serr != nil {
-			break
-		}
-		reqCtx.Now = time.Now()
-		reqCtx.IsToolWakeup = false
-		nextSeat, nextRel, nextOK := pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
 		if !nextOK {
 			break
 		}

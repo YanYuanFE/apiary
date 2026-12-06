@@ -209,7 +209,7 @@ func TestPrepareResponsesBodyNormalizesInputAndDropsUnsupportedFields(t *testing
 	h.basePrompts["gpt-6-luna"] = "base"
 
 	// 1. String input -> message list, unsupported fields & hosted tools stripped.
-	raw := []byte(`{"model":"gpt-6-luna","input":"hello","temperature":0.2,"max_output_tokens":1024,"previous_response_id":"resp_1","metadata":{"k":"v"},"tools":[{"type":"file_search"},{"type":"function","name":"get_weather"}]}`)
+	raw := []byte(`{"model":"gpt-6-luna","input":"hello","temperature":0.2,"max_output_tokens":1024,"metadata":{"k":"v"},"tools":[{"type":"file_search"},{"type":"function","name":"get_weather"}]}`)
 	out, _, _, err := h.prepareResponsesBody(context.Background(), raw)
 	if err != nil {
 		t.Fatalf("prepareResponsesBody string: %v", err)
@@ -218,7 +218,7 @@ func TestPrepareResponsesBodyNormalizesInputAndDropsUnsupportedFields(t *testing
 	if err := json.Unmarshal(out, &m); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, dropped := range []string{"temperature", "max_output_tokens", "previous_response_id", "metadata"} {
+	for _, dropped := range []string{"temperature", "max_output_tokens", "metadata"} {
 		if _, exists := m[dropped]; exists {
 			t.Fatalf("expected %q to be dropped, got %s", dropped, string(out))
 		}

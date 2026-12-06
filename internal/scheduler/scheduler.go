@@ -36,7 +36,8 @@ type Seat struct {
 	Quota7dUsedPct    float64
 	Reset5hAt         time.Time
 	Reset7dAt         time.Time
-	FamilyCooldowns   map[string]time.Time // model family -> cooldown until
+	FamilyCooldowns   map[string]time.Time // model family -> speculative cooldown until
+	ExhaustedPools    map[string]time.Time // model pool -> hard quota exhaustion reset until (never speculatively probed)
 	AllowedModels     []string             // empty = serves all entitled models; non-empty = explicit allowlist
 	ExtraModels       []string             // gated/extra models offered by this account's .claude.json / catalog
 	DeniedModels      []string             // models explicitly marked entitled=false in .claude.json
@@ -129,6 +130,11 @@ func (s Seat) Eligible(req RequestContext) bool {
 	pool := provider.ModelPool(req.Provider, effectiveModel)
 	if s.IsFamilyBlocked(pool, now) {
 		return false
+	}
+	if pool != "" && s.ExhaustedPools != nil {
+		if until, ok := s.ExhaustedPools[pool]; ok && until.After(now) {
+			return false
+		}
 	}
 	if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {
 		return false

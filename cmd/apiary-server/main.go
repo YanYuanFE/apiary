@@ -129,8 +129,8 @@ func main() {
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
 	var agyLoginSessions sync.Map // accountID -> *agybridge.LoginSession
-	var startNonContainerWorker func(ctx context.Context, accountID string)
-	markHiveAuthReady := func(ctx context.Context, accountID, actor, detail string) {
+	var startNonContainerWorker func(ctx context.Context, accountID string, alreadyLocked bool)
+	markHiveAuthReadyInternal := func(ctx context.Context, accountID, actor, detail string, alreadyLocked bool) {
 		acc, err := st.GetHiveAccount(ctx, accountID)
 		if err != nil || acc == nil {
 			return
@@ -144,8 +144,14 @@ func main() {
 			log.Printf("transition %s -> READY warning: %v", accountID, err)
 		}
 		if !provider.UsesContainer(acc.Provider) && startNonContainerWorker != nil {
-			startNonContainerWorker(ctx, accountID)
+			startNonContainerWorker(ctx, accountID, alreadyLocked)
 		}
+	}
+	markHiveAuthReady := func(ctx context.Context, accountID, actor, detail string) {
+		markHiveAuthReadyInternal(ctx, accountID, actor, detail, false)
+	}
+	markHiveAuthReadyLocked := func(ctx context.Context, accountID, actor, detail string) {
+		markHiveAuthReadyInternal(ctx, accountID, actor, detail, true)
 	}
 	lockAccountOp := func(accountID string) func() {
 		v, _ := accountOpLocks.LoadOrStore(accountID, &sync.Mutex{})
@@ -250,7 +256,9 @@ func main() {
 	}
 
 	stopAccountWorker := func(ctx context.Context, accountID, reason string) error {
-		localWorkers.Stop(accountID)
+		if err := localWorkers.Stop(accountID); err != nil {
+			return err
+		}
 		usesContainer := true
 		if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
 			usesContainer = provider.UsesContainer(acc.Provider)
@@ -373,8 +381,14 @@ func main() {
 		defer unlock()
 		return ensureHivePodRunningLocked(ctx, accountID)
 	}
-	startNonContainerWorker = func(ctx context.Context, accountID string) {
-		if _, _, _, err := ensureHivePodRunning(ctx, accountID); err != nil {
+	startNonContainerWorker = func(ctx context.Context, accountID string, alreadyLocked bool) {
+		var err error
+		if alreadyLocked {
+			_, _, _, err = ensureHivePodRunningLocked(ctx, accountID)
+		} else {
+			_, _, _, err = ensureHivePodRunning(ctx, accountID)
+		}
+		if err != nil {
 			log.Printf("start in-process worker %s after auth failed: %v", accountID, err)
 		}
 	}
@@ -662,6 +676,9 @@ func main() {
 					serves = provider.AccountServesModel(ent.allowed, ent.denied, m.ID)
 				}
 				if serves {
+					if m.Provider == "" {
+						m.Provider = prov
+					}
 					filtered = append(filtered, m)
 					break
 				}
@@ -680,6 +697,7 @@ func main() {
 		LoadTracker:    loadTracker,
 		Traffic:        trafficMeter,
 		Forward:        workerFwd,
+		ForwardWS:      gateway.NewUnixWorkerWSForwarder(dataDir),
 		OnPurgeAccount: purgeForwardClient,
 		ModelsFunc: func(ctx context.Context) ([]provider.ModelOption, error) {
 			var all []provider.ModelOption
@@ -740,13 +758,24 @@ func main() {
 				if a.CooldownUntil != "" {
 					cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
 				}
-				var famMap map[string]time.Time
+				var famMap, exhaustedPools map[string]time.Time
 				if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
 					var rawFam map[string]string
 					if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil && len(rawFam) > 0 {
-						famMap = make(map[string]time.Time, len(rawFam))
 						for fam, ts := range rawFam {
-							if t, err := time.Parse(time.RFC3339, ts); err == nil {
+							t, err := time.Parse(time.RFC3339, ts)
+							if err != nil {
+								continue
+							}
+							if poolName, isQuota := strings.CutPrefix(fam, "quota:"); isQuota {
+								if exhaustedPools == nil {
+									exhaustedPools = make(map[string]time.Time)
+								}
+								exhaustedPools[poolName] = t
+							} else {
+								if famMap == nil {
+									famMap = make(map[string]time.Time)
+								}
 								famMap[fam] = t
 							}
 						}
@@ -780,6 +809,7 @@ func main() {
 					Reset7dAt:         r7d,
 					CooldownUntil:     cdUntil,
 					FamilyCooldowns:   famMap,
+					ExhaustedPools:    exhaustedPools,
 					AllowedModels:     a.AllowedModels,
 					ExtraModels:       extraIDs,
 					DeniedModels:      deniedModels,
@@ -825,7 +855,11 @@ func main() {
 			if rep == nil {
 				return
 			}
-			_ = st.UpdateHiveQuotaSnapshot(ctx, accountID, rep.Quota5hUsedPct, rep.Quota7dUsedPct, rep.Reset5hAt, rep.Reset7dAt)
+			var prov provider.ProviderName
+			if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+				prov = acc.Provider
+			}
+			_ = st.MergeHiveQuotaReport(ctx, accountID, prov, rep)
 			eventBus.Broadcast("refresh")
 		},
 	}
@@ -1159,7 +1193,10 @@ func main() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 25*time.Second)
 			defer cleanCancel()
 
-			localWorkers.Stop(accountID)
+			if err := localWorkers.Stop(accountID); err != nil {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "停止本地 Worker 失败（仍有活跃请求或连接未退出）: " + err.Error()})
+				return
+			}
 			if provider.UsesContainer(targetAcc.Provider) {
 				_ = netdClient.CloseGate(cleanCtx, accountID, "deleting hive account")
 				if err := orch.RemovePod(cleanCtx, accountID); err != nil {
@@ -1439,7 +1476,7 @@ func main() {
 				return
 			}
 			if rep.UsageScope == "full" {
-				_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, rep.Quota5hUsedPct, rep.Quota7dUsedPct, rep.Reset5hAt, rep.Reset7dAt)
+				_ = st.MergeHiveQuotaReport(r.Context(), accountID, acc.Provider, &rep)
 				eventBus.Broadcast("refresh")
 			}
 			writeJSON(w, http.StatusOK, rep)
@@ -1907,26 +1944,52 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress_node_id"})
 					return
 				}
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				prevAcc, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive account not found"})
+					return
+				}
+				// Pre-validate the target egress proxy before mutating DB or restarting workers so a broken
+				// node never leaves an old worker silently serving traffic over its previous egress.
+				if req.EgressNodeID != "" {
+					if _, rerr := egressMgr.ResolveProxyURL(r.Context(), req.EgressNodeID); rerr != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析出口代理失败: " + rerr.Error()})
+						return
+					}
+				}
 				if err := st.UpdateHiveEgress(r.Context(), accountID, req.EgressNodeID, "admin"); err != nil {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 					return
 				}
 				restarted := false
+				var switchErr error
 				if req.EgressNodeID == "" {
-					if curAcc, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && curAcc != nil && !provider.RequiresEgressProxy(curAcc.Provider) {
+					if !provider.RequiresEgressProxy(prevAcc.Provider) {
 						if allRunningAccountIDs(r.Context())[accountID] {
-							if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
+							if _, _, _, err := ensureHivePodRunningLocked(r.Context(), accountID); err != nil {
+								switchErr = err
+							} else {
 								restarted = true
 							}
 						}
 					} else {
 						// For Claude Code, unbinding egress immediately stops container and closes gate.
-						_ = stopAccountWorker(r.Context(), accountID, "egress node unbound")
+						switchErr = stopAccountWorker(r.Context(), accountID, "egress node unbound")
 					}
 				} else if allRunningAccountIDs(r.Context())[accountID] {
-					if _, _, _, err := ensureHivePodRunning(r.Context(), accountID); err == nil {
+					if _, _, _, err := ensureHivePodRunningLocked(r.Context(), accountID); err != nil {
+						switchErr = err
+					} else {
 						restarted = true
 					}
+				}
+				if switchErr != nil {
+					_ = st.UpdateHiveEgress(r.Context(), accountID, prevAcc.EgressNodeID, "admin_rollback")
+					eventBus.Broadcast("refresh")
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "切换出口并重启实例失败，已保留原代理绑定: " + switchErr.Error()})
+					return
 				}
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "egress_node_id": req.EgressNodeID, "restarted": restarted})
@@ -2185,7 +2248,7 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credentials-import 仅适用于 codex / grok / agy 实例"})
 					return
 				}
-				markHiveAuthReady(r.Context(), accountID, "admin", `{"reason":"credentials_imported"}`)
+				markHiveAuthReadyLocked(r.Context(), accountID, "admin", `{"reason":"credentials_imported"}`)
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "imported": true})
 				return
@@ -2210,13 +2273,16 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid new_egress_node_id"})
 					return
 				}
+				if err := localWorkers.Stop(accountID); err != nil {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "停止本地 Worker 失败（仍有活跃请求或连接未退出）: " + err.Error()})
+					return
+				}
 				accBefore, _ := st.GetHiveAccount(r.Context(), accountID)
 				newID, err := st.ResetHiveIdentity(r.Context(), accountID, req.NewEgressNodeID, req.Timezone, req.Lang, "admin")
 				if err != nil {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 					return
 				}
-				localWorkers.Stop(accountID)
 				_ = orch.RemovePod(r.Context(), accountID)
 				_ = netdClient.DestroyHive(r.Context(), accountID)
 				// Archive old volume (credentials + local state) only after containment verification, then recreate a clean empty volume!

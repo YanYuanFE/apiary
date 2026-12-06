@@ -59,13 +59,6 @@ func (w *telemetryResponseWriter) Write(p []byte) (int, error) {
 	if w.statusCode == 0 {
 		w.statusCode = http.StatusOK
 	}
-	if !w.gotFirst && len(p) > 0 {
-		w.gotFirst = true
-		w.ttftMs = time.Since(w.startedAt).Milliseconds()
-		if w.ttftMs < 1 {
-			w.ttftMs = 1
-		}
-	}
 	w.detectSSE(p)
 	if w.statusCode >= 400 {
 		if w.errBuf.Len() < 4096 {
@@ -76,10 +69,25 @@ func (w *telemetryResponseWriter) Write(p []byte) (int, error) {
 				w.errBuf.Write(p)
 			}
 		}
-	} else if w.isSSE && w.sseErrCode == "" && len(p) > 0 {
-		w.feedSSE(p)
+	} else if w.isSSE {
+		if len(p) > 0 {
+			w.feedSSE(p)
+		}
+	} else if !w.gotFirst && len(bytes.TrimSpace(p)) > 0 {
+		w.recordTTFT()
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func (w *telemetryResponseWriter) recordTTFT() {
+	if w.gotFirst || w.statusCode >= 400 {
+		return
+	}
+	w.gotFirst = true
+	w.ttftMs = time.Since(w.startedAt).Milliseconds()
+	if w.ttftMs < 1 {
+		w.ttftMs = 1
+	}
 }
 
 func (w *telemetryResponseWriter) Flush() {
@@ -94,10 +102,6 @@ func (w *telemetryResponseWriter) Unwrap() http.ResponseWriter {
 
 func (w *telemetryResponseWriter) feedSSE(chunk []byte) {
 	for len(chunk) > 0 {
-		if w.sseErrCode != "" {
-			w.sseLineBuf = nil
-			return
-		}
 		nl := bytes.IndexByte(chunk, '\n')
 		if nl < 0 {
 			if len(w.sseLineBuf) < maxSSELineBuf {
@@ -130,43 +134,48 @@ func (w *telemetryResponseWriter) feedSSE(chunk []byte) {
 
 func (w *telemetryResponseWriter) inspectSSELine(line []byte) {
 	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] == ':' {
+		// Ignore blank separators and SSE comments/keepalive heartbeats.
+		return
+	}
 	if !bytes.HasPrefix(line, []byte("data:")) {
 		return
 	}
 	payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-	if len(payload) == 0 || payload[0] != '{' {
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	if !bytes.Contains(payload, []byte(`"response.failed"`)) && !bytes.Contains(payload, []byte(`"error"`)) {
-		return
-	}
-	var env struct {
-		Type  string `json:"type"`
-		Error *struct {
-			Code    string `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
-		Response *struct {
+	if w.sseErrCode == "" && payload[0] == '{' && (bytes.Contains(payload, []byte(`"response.failed"`)) || bytes.Contains(payload, []byte(`"error"`))) {
+		var env struct {
+			Type  string `json:"type"`
 			Error *struct {
 				Code    string `json:"code"`
 				Type    string `json:"type"`
 				Message string `json:"message"`
 			} `json:"error"`
-		} `json:"response"`
+			Response *struct {
+				Error *struct {
+					Code    string `json:"code"`
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(payload, &env) == nil {
+			if env.Type == "response.failed" && env.Response != nil && env.Response.Error != nil {
+				w.sseErrCode = firstErrField(env.Response.Error.Code, env.Response.Error.Type, "response_failed")
+				w.sseErrMsg = strings.TrimSpace(env.Response.Error.Message)
+				return
+			}
+			if (env.Type == "" || env.Type == "error") && env.Error != nil {
+				w.sseErrCode = firstErrField(env.Error.Code, env.Error.Type, "stream_error")
+				w.sseErrMsg = strings.TrimSpace(env.Error.Message)
+				return
+			}
+		}
 	}
-	if json.Unmarshal(payload, &env) != nil {
-		return
-	}
-	if env.Type == "response.failed" && env.Response != nil && env.Response.Error != nil {
-		w.sseErrCode = firstErrField(env.Response.Error.Code, env.Response.Error.Type, "response_failed")
-		w.sseErrMsg = strings.TrimSpace(env.Response.Error.Message)
-		return
-	}
-	if env.Type == "error" && env.Error != nil {
-		w.sseErrCode = firstErrField(env.Error.Code, env.Error.Type, "stream_error")
-		w.sseErrMsg = strings.TrimSpace(env.Error.Message)
-		return
+	if !w.gotFirst && w.sseErrCode == "" {
+		w.recordTTFT()
 	}
 }
 

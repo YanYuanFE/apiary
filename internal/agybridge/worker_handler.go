@@ -32,6 +32,7 @@ type Config struct {
 	HomeDir     string // per-account isolated agy HOME
 	ProxyURL    string // optional HTTP/SOCKS5 proxy URL when running in-process on host
 	MaxActive   int
+	MaxParked   int
 	StartWait   time.Duration
 	TurnTimeout time.Duration
 }
@@ -39,6 +40,9 @@ type Config struct {
 func (c *Config) normalize() {
 	if c.MaxActive <= 0 {
 		c.MaxActive = 2
+	}
+	if c.MaxParked <= 0 {
+		c.MaxParked = 8
 	}
 	if c.StartWait <= 0 {
 		c.StartWait = 90 * time.Second
@@ -61,6 +65,9 @@ type WorkerHandler struct {
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
 	modelRoutes   map[string]agyEffortRoute
+
+	parkedMu sync.Mutex
+	parked   map[string]*parkedAgyTurn // sessionID -> live parked turn
 }
 
 type agyEffortRoute struct {
@@ -86,7 +93,19 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 }
 
 func (h *WorkerHandler) Close() {
-	h.once.Do(func() { close(h.closed) })
+	h.once.Do(func() {
+		close(h.closed)
+		h.parkedMu.Lock()
+		all := make([]*parkedAgyTurn, 0, len(h.parked))
+		for id, p := range h.parked {
+			all = append(all, p)
+			delete(h.parked, id)
+		}
+		h.parkedMu.Unlock()
+		for _, p := range all {
+			p.cleanup()
+		}
+	})
 }
 
 func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -216,9 +235,10 @@ func foldAgyModels(rows []provider.ModelOption) ([]provider.ModelOption, map[str
 			cleanName = baseID
 		}
 		folded = append(folded, provider.ModelOption{
-			ID:     baseID,
-			Name:   cleanName,
-			Family: provider.ModelPool(provider.ProviderAgy, baseID),
+			ID:       baseID,
+			Name:     cleanName,
+			Family:   provider.ModelPool(provider.ProviderAgy, baseID),
+			Provider: provider.ProviderAgy,
 		})
 		routes[baseID] = agyEffortRoute{
 			byEffort:      byEff,
@@ -391,7 +411,7 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	rep, err := FetchUsage(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir)
+	rep, err := FetchUsageWithProxy(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.ProxyURL)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_usage_error", err.Error())
 		return
@@ -405,8 +425,9 @@ type chatReq struct {
 	Stream          bool   `json:"stream"`
 	ReasoningEffort string `json:"reasoning_effort"`
 	Messages        []struct {
-		Role    string `json:"role"`
-		Content any    `json:"content"`
+		Role       string `json:"role"`
+		Content    any    `json:"content"`
+		ToolCallID string `json:"tool_call_id"`
 	} `json:"messages"`
 	Tools []any `json:"tools"`
 }
@@ -431,16 +452,6 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	prompt := buildTranscriptPrompt(req)
-	if strings.TrimSpace(prompt) == "" {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages cannot be empty")
-		return
-	}
-	if len(prompt) > maxPasteBytes {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
-		return
-	}
-
 	select {
 	case h.sem <- struct{}{}:
 		defer func() { <-h.sem }()
@@ -451,26 +462,151 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// Fast-path: wake up a live parked agy TUI session when the caller returns tool_result(s).
+	convID := strings.TrimSpace(r.Header.Get("X-Apiary-Session-Id"))
+	toolResults := extractTrailingToolResults(req)
+	if len(toolResults) > 0 {
+		if parked := h.claimParkedTurn(convID, toolResults); parked != nil {
+			turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
+			defer cancel()
+			h.driveTurnLoop(turnCtx, w, req.Model, req.Stream, parked)
+			return
+		}
+	}
+
+	prompt := buildTranscriptPrompt(req)
+	if strings.TrimSpace(prompt) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages cannot be empty")
+		return
+	}
+	if len(prompt) > maxPasteBytes {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
+		return
+	}
+
 	workDir, err := os.MkdirTemp("", "apiary-agy-turn-*")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
 		return
 	}
-	defer os.RemoveAll(workDir)
 
 	_ = SettleHome(h.cfg.HomeDir)
-	settingsJSON, err := WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(req.Tools) > 0)
+	parsedTools := parseOpenAITools(req.Tools)
+	settingsJSON, err := WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
 	if err != nil {
+		_ = os.RemoveAll(workDir)
 		writeErr(w, http.StatusInternalServerError, "api_error", "workspace_setup_error", err.Error())
 		return
+	}
+
+	var mcpSrv *agyMCPServer
+	if len(parsedTools) > 0 {
+		mcpSrv, err = newAgyMCPServer(parsedTools)
+		if err != nil {
+			_ = os.RemoveAll(workDir)
+			writeErr(w, http.StatusInternalServerError, "api_error", "mcp_bridge_error", err.Error())
+			return
+		}
 	}
 
 	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
 
-	convID := strings.TrimSpace(r.Header.Get("X-Apiary-Session-Id"))
-	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream)
+	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream, mcpSrv)
+}
+
+func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
+	h.parkedMu.Lock()
+	if h.parked == nil {
+		h.parked = make(map[string]*parkedAgyTurn)
+	}
+	if h.cfg.MaxParked > 0 && len(h.parked) >= h.cfg.MaxParked {
+		h.parkedMu.Unlock()
+		return false
+	}
+	p.mu.Lock()
+	if p.pendingCalls == nil {
+		p.pendingCalls = make(map[string]*agyPendingCall, len(calls))
+	}
+	for _, c := range calls {
+		p.pendingCalls[c.CallID] = c
+	}
+	p.expiresAt = time.Now().Add(agyParkTimeout)
+	p.mu.Unlock()
+
+	h.parked[p.sessionID] = p
+	h.parkedMu.Unlock()
+
+	// Bounded reaper ensures abandoned parked turns never leak PTY processes.
+	go func(sid string, exp time.Time) {
+		timer := time.NewTimer(time.Until(exp) + 2*time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			h.parkedMu.Lock()
+			cur, ok := h.parked[sid]
+			if ok && cur == p {
+				p.mu.Lock()
+				expired := !p.closed && time.Now().After(p.expiresAt)
+				p.mu.Unlock()
+				if expired {
+					delete(h.parked, sid)
+					h.parkedMu.Unlock()
+					p.cleanup()
+					return
+				}
+			}
+			h.parkedMu.Unlock()
+		case <-h.closed:
+		}
+	}(p.sessionID, p.expiresAt)
+	return true
+}
+
+func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
+	CallID  string
+	Content string
+}) *parkedAgyTurn {
+	// Strictly require the Gateway-verified X-Apiary-Session-Id; never fall back to unverified
+	// tool_call_id lookups across callers.
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil
+	}
+	h.parkedMu.Lock()
+	p := h.parked[sid]
+	if p != nil {
+		delete(h.parked, sid)
+	}
+	h.parkedMu.Unlock()
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	pending := p.pendingCalls
+	p.pendingCalls = nil
+	p.mu.Unlock()
+	delivered := make(map[string]bool, len(results))
+	for _, res := range results {
+		if c, ok := pending[res.CallID]; ok {
+			delivered[res.CallID] = true
+			select {
+			case c.ResultCh <- agyToolResult{Content: res.Content}:
+			default:
+			}
+		}
+	}
+	// Unblock any remaining calls in the batch that the caller omitted so agy never deadlocks.
+	for cid, c := range pending {
+		if !delivered[cid] {
+			select {
+			case c.ResultCh <- agyToolResult{Content: "no tool result provided by caller", IsError: true}:
+			default:
+			}
+		}
+	}
+	return p
 }
 
 func (h *WorkerHandler) runInteractiveTurn(
@@ -478,6 +614,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	w http.ResponseWriter,
 	clientModel, agyModel, workDir, settingsJSON, convID, prompt string,
 	stream bool,
+	mcpSrv *agyMCPServer,
 ) {
 	// Bind this turn strictly to its own conversation DB and starting step cursor so concurrent
 	// turns on the same Hive Pod can never read another caller's conversation or reply.
@@ -492,6 +629,24 @@ func (h *WorkerHandler) runInteractiveTurn(
 		knownDBs = SnapshotConversationDBs(h.cfg.HomeDir)
 	}
 
+	// Isolate each turn's HOME/mcp_config.json under workDir/.turn-home so concurrent tool
+	// turns never overwrite each other and non-tool turns never inherit stale MCP ports.
+	turnHome := h.cfg.HomeDir
+	var isoErr error
+	if mcpSrv != nil {
+		turnHome, isoErr = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, mcpSrv.url)
+	} else {
+		turnHome, isoErr = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, "")
+	}
+	if isoErr != nil {
+		if mcpSrv != nil {
+			mcpSrv.Close()
+		}
+		_ = os.RemoveAll(workDir)
+		writeErr(w, http.StatusInternalServerError, "api_error", "mcp_config_error", isoErr.Error())
+		return
+	}
+
 	args := []string{
 		"--settings", settingsJSON,
 		"--model", agyModel,
@@ -499,9 +654,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 	if convID != "" {
 		args = append(args, "--conversation", convID)
 	}
-	cmd := exec.CommandContext(ctx, h.cfg.AgyBin, args...)
+	cmd := exec.CommandContext(context.Background(), h.cfg.AgyBin, args...)
 	cmd.Dir = workDir
-	env := AgyEnv(h.cfg.HomeDir, os.Environ())
+	env := AgyEnv(turnHome, os.Environ())
 	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
 		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 	}
@@ -509,21 +664,33 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 50, Cols: 200})
 	if err != nil {
+		if mcpSrv != nil {
+			mcpSrv.Close()
+		}
+		_ = os.RemoveAll(workDir)
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_pty_start_error", err.Error())
 		return
 	}
-	defer func() {
-		_ = ptmx.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}()
 
-	var screenMu sync.Mutex
-	var screenBuf strings.Builder
+	screenMu := &sync.Mutex{}
+	screenBuf := &strings.Builder{}
 	readyCh := make(chan struct{}, 1)
 	exitedCh := make(chan error, 1)
+
+	turn := &parkedAgyTurn{
+		sessionID: newAgySessionID(),
+		workDir:   workDir,
+		ptmx:      ptmx,
+		cmd:       cmd,
+		mcpSrv:    mcpSrv,
+		exitedCh:  exitedCh,
+		screenMu:  screenMu,
+		screenBuf: screenBuf,
+		dbPath:    dbPath,
+		knownDBs:  knownDBs,
+		stepBase:  stepBase,
+		baseKnown: baselineKnown,
+	}
 
 	// Read PTY output, answer terminal capability queries (DA2 / OSC 10 / OSC 11), and detect readiness.
 	go func() {
@@ -568,6 +735,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 		screenMu.Lock()
 		snippet := summarizePTYOutput(screenBuf.String())
 		screenMu.Unlock()
+		turn.cleanup()
 		msg := "agy exited before showing prompt"
 		if snippet != "" {
 			msg += ": " + snippet
@@ -575,10 +743,12 @@ func (h *WorkerHandler) runInteractiveTurn(
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", msg)
 		return
 	case <-startTimer.C:
+		turn.cleanup()
 		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", "timed out waiting for agy TUI prompt")
 		return
 	case <-ctx.Done():
 		startTimer.Stop()
+		turn.cleanup()
 		return
 	}
 
@@ -588,7 +758,25 @@ func (h *WorkerHandler) runInteractiveTurn(
 	time.Sleep(150 * time.Millisecond)
 	_, _ = ptmx.Write([]byte("\r"))
 
-	// Poll agy's SQLite conversation DB for live streaming text & thinking deltas.
+	h.driveTurnLoop(ctx, w, clientModel, stream, turn)
+}
+
+func (h *WorkerHandler) driveTurnLoop(
+	ctx context.Context,
+	w http.ResponseWriter,
+	clientModel string,
+	stream bool,
+	turn *parkedAgyTurn,
+) {
+	keptParked := false
+	defer func() {
+		if !keptParked {
+			turn.cleanup()
+		}
+	}()
+
+	// Poll agy's SQLite conversation DB for live streaming text & thinking deltas, while also
+	// watching the MCP bridge channel for any tool_calls that should park this turn.
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	flusher, _ := w.(http.Flusher)
@@ -598,16 +786,15 @@ func (h *WorkerHandler) runInteractiveTurn(
 		w.WriteHeader(http.StatusOK)
 	}
 
-	var sentText, sentThink string
 	ticker := time.NewTicker(livePollPeriod)
 	defer ticker.Stop()
 
 	resolveOwnDB := func() string {
-		if dbPath != "" {
-			return dbPath
+		if turn.dbPath != "" {
+			return turn.dbPath
 		}
-		dbPath = FindConversationDBForWorkspace(h.cfg.HomeDir, workDir, knownDBs)
-		return dbPath
+		turn.dbPath = FindConversationDBForWorkspace(h.cfg.HomeDir, turn.workDir, turn.knownDBs)
+		return turn.dbPath
 	}
 
 	emitChunk := func(delta map[string]any, finishReason any) {
@@ -632,41 +819,162 @@ func (h *WorkerHandler) runInteractiveTurn(
 		}
 	}
 
+	var parkCh <-chan *agyPendingCall
+	if turn.mcpSrv != nil {
+		parkCh = turn.mcpSrv.parkCh
+	}
+
+	exitedAbnormal := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-exitedCh:
-			// Final read in case agy flushed right before exit.
-			if p := resolveOwnDB(); p != "" && baselineKnown {
-				if step, _ := ReadLiveReply(p, stepBase); step != nil {
-					if len(step.Thinking) > len(sentThink) {
-						emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(sentThink):]}, nil)
-						sentThink = step.Thinking
+		case firstCall := <-parkCh:
+			// Collect any additional parallel tool_calls emitted in the same turn (80ms batch window).
+			calls := []*agyPendingCall{firstCall}
+			batchTimer := time.NewTimer(80 * time.Millisecond)
+		batchLoop:
+			for {
+				select {
+				case extra := <-parkCh:
+					calls = append(calls, extra)
+				case <-batchTimer.C:
+					break batchLoop
+				}
+			}
+			batchTimer.Stop()
+
+			// Advance stepBase past the current turn's completed PLANNER_RESPONSE step before
+			// parking so the resumed turn only reads new steps written after tool_result delivery.
+			if p := resolveOwnDB(); p != "" {
+				if curIdx, ok := LastStepIndex(p); ok && curIdx > turn.stepBase {
+					turn.stepBase = curIdx
+					turn.baseKnown = true
+				}
+			}
+			turn.sentText = ""
+			turn.sentThink = ""
+
+			if !h.parkTurn(turn, calls) {
+				if stream {
+					errPayload, _ := json.Marshal(map[string]any{
+						"type": "error",
+						"error": map[string]any{
+							"type":    "rate_limit_error",
+							"code":    "max_parked_turns_reached",
+							"message": "account reached maximum parked tool-call sessions",
+						},
+					})
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
+					if flusher != nil {
+						flusher.Flush()
 					}
-					if len(step.Text) > len(sentText) {
-						emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(sentText):]}, nil)
-						sentText = step.Text
+					return
+				}
+				writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "max_parked_turns_reached", "account reached maximum parked tool-call sessions")
+				return
+			}
+			keptParked = true
+
+			if stream {
+				for i, c := range calls {
+					emitChunk(map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"index": i,
+							"id":    c.CallID,
+							"type":  "function",
+							"function": map[string]any{
+								"name":      c.OrigName,
+								"arguments": c.Arguments,
+							},
+						}},
+					}, nil)
+					_, _ = fmt.Fprintf(w, ": apiary-parked call_id=%s session_id=%s\n\n", c.CallID, turn.sessionID)
+				}
+				emitChunk(map[string]any{}, "tool_calls")
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+
+			callIDs := make([]string, 0, len(calls))
+			toolCallsPayload := make([]map[string]any, 0, len(calls))
+			for _, c := range calls {
+				callIDs = append(callIDs, c.CallID)
+				toolCallsPayload = append(toolCallsPayload, map[string]any{
+					"id":   c.CallID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      c.OrigName,
+						"arguments": c.Arguments,
+					},
+				})
+			}
+			w.Header().Set("X-Apiary-Tool-Call-Id", strings.Join(callIDs, ","))
+			w.Header().Set("X-Apiary-Session-Id", turn.sessionID)
+			w.Header().Set("Content-Type", "application/json")
+			msg := map[string]any{
+				"role":       "assistant",
+				"content":    nil,
+				"tool_calls": toolCallsPayload,
+			}
+			if turn.sentText != "" {
+				msg["content"] = turn.sentText
+			}
+			if turn.sentThink != "" {
+				msg["reasoning_content"] = turn.sentThink
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":      chatID,
+				"object":  "chat.completion",
+				"created": created,
+				"model":   clientModel,
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       msg,
+					"finish_reason": "tool_calls",
+				}},
+			})
+			return
+		case <-turn.exitedCh:
+			// Final read in case agy flushed right before exit.
+			stepDone := false
+			if p := resolveOwnDB(); p != "" && turn.baseKnown {
+				if step, _ := ReadLiveReply(p, turn.stepBase); step != nil {
+					stepDone = step.Done
+					if len(step.Thinking) > len(turn.sentThink) {
+						emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
+						turn.sentThink = step.Thinking
+					}
+					if len(step.Text) > len(turn.sentText) {
+						emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):]}, nil)
+						turn.sentText = step.Text
 					}
 				}
+			}
+			if !stepDone && turn.sentText == "" && turn.sentThink == "" {
+				exitedAbnormal = true
 			}
 			goto done
 		case <-ticker.C:
 			p := resolveOwnDB()
-			if p == "" || !baselineKnown {
+			if p == "" || !turn.baseKnown {
 				continue
 			}
-			step, err := ReadLiveReply(p, stepBase)
+			step, err := ReadLiveReply(p, turn.stepBase)
 			if err != nil || step == nil {
 				continue
 			}
-			if len(step.Thinking) > len(sentThink) {
-				emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(sentThink):]}, nil)
-				sentThink = step.Thinking
+			if len(step.Thinking) > len(turn.sentThink) {
+				emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
+				turn.sentThink = step.Thinking
 			}
-			if len(step.Text) > len(sentText) {
-				emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(sentText):]}, nil)
-				sentText = step.Text
+			if len(step.Text) > len(turn.sentText) {
+				emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):]}, nil)
+				turn.sentText = step.Text
 			}
 			if step.Done {
 				goto done
@@ -675,6 +983,32 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 
 done:
+	if exitedAbnormal {
+		turn.screenMu.Lock()
+		snippet := summarizePTYOutput(turn.screenBuf.String())
+		turn.screenMu.Unlock()
+		msg := "agy process exited before producing a reply"
+		if snippet != "" {
+			msg += ": " + snippet
+		}
+		if stream {
+			errPayload, _ := json.Marshal(map[string]any{
+				"type": "error",
+				"error": map[string]any{
+					"type":    "api_error",
+					"code":    "agy_exited_empty",
+					"message": msg,
+				},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_empty", msg)
+		return
+	}
 	if stream {
 		emitChunk(map[string]any{}, "stop")
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
@@ -684,9 +1018,9 @@ done:
 		return
 	}
 
-	msg := map[string]any{"role": "assistant", "content": sentText}
-	if sentThink != "" {
-		msg["reasoning_content"] = sentThink
+	msg := map[string]any{"role": "assistant", "content": turn.sentText}
+	if turn.sentThink != "" {
+		msg["reasoning_content"] = turn.sentThink
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

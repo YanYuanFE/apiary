@@ -84,9 +84,15 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			m.mu.Unlock()
 			return nil
 		}
-		delete(m.workers, spec.AccountID)
 		m.mu.Unlock()
-		stopLocalWorkerInstance(existing)
+		if err := stopLocalWorkerInstance(existing); err != nil {
+			return fmt.Errorf("stop previous worker %s before restart: %w", spec.AccountID, err)
+		}
+		m.mu.Lock()
+		if m.workers[spec.AccountID] == existing {
+			delete(m.workers, spec.AccountID)
+		}
+		m.mu.Unlock()
 	} else {
 		m.mu.Unlock()
 	}
@@ -111,6 +117,7 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			VolumeDir:  spec.VolumeDir,
 			GrokBin:    spec.RuntimeBin,
 			BaseURL:    os.Getenv("APIARY_GROK_BASE_URL"),
+			ProxyURL:   spec.ProxyURL,
 			HTTPClient: httpCli,
 		})
 	case provider.ProviderAgy:
@@ -124,6 +131,7 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			HomeDir:   spec.VolumeDir,
 			ProxyURL:  spec.ProxyURL,
 			MaxActive: 20,
+			MaxParked: 8,
 		})
 	default:
 		return fmt.Errorf("provider %s does not support in-process worker", spec.Provider)
@@ -172,7 +180,7 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 	if prev, exists := m.workers[spec.AccountID]; exists {
 		m.workers[spec.AccountID] = inst
 		m.mu.Unlock()
-		stopLocalWorkerInstance(prev)
+		_ = stopLocalWorkerInstance(prev)
 	} else {
 		m.workers[spec.AccountID] = inst
 		m.mu.Unlock()
@@ -180,16 +188,22 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 	return nil
 }
 
-func (m *localWorkerManager) Stop(accountID string) {
+func (m *localWorkerManager) Stop(accountID string) error {
 	m.mu.Lock()
 	inst, ok := m.workers[accountID]
-	if ok {
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if err := stopLocalWorkerInstance(inst); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.workers[accountID] == inst {
 		delete(m.workers, accountID)
 	}
 	m.mu.Unlock()
-	if ok {
-		stopLocalWorkerInstance(inst)
-	}
+	return nil
 }
 
 func (m *localWorkerManager) CloseAll() {
@@ -201,24 +215,28 @@ func (m *localWorkerManager) CloseAll() {
 	}
 	m.mu.Unlock()
 	for _, inst := range all {
-		stopLocalWorkerInstance(inst)
+		_ = stopLocalWorkerInstance(inst)
 	}
 }
 
-func stopLocalWorkerInstance(inst *localWorkerInstance) {
+func stopLocalWorkerInstance(inst *localWorkerInstance) error {
 	if inst == nil {
-		return
+		return nil
 	}
 	inst.handler.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = inst.srv.Shutdown(ctx)
+	if err := inst.srv.Shutdown(ctx); err != nil {
+		return fmt.Errorf("local worker %s still has in-flight requests after shutdown timeout: %w", inst.spec.AccountID, err)
+	}
 	_ = inst.ln.Close()
 	select {
 	case <-inst.done:
 	case <-time.After(2 * time.Second):
+		return fmt.Errorf("local worker %s listener did not exit in time", inst.spec.AccountID)
 	}
 	_ = os.Remove(inst.spec.SockPath)
+	return nil
 }
 
 func buildProxyHTTPClient(proxyURL string) (*http.Client, error) {

@@ -564,6 +564,123 @@ func (s *Store) UpdateHiveQuotaSnapshot(ctx context.Context, accountID string, q
 	return err
 }
 
+// MergeHiveQuotaReport merges a partial or multi-pool UsageReport into hive_accounts without
+// clobbering unreported windows (e.g. Codex 5h-only headers never zero out 7d) and records
+// per-pool exhaustion for multi-pool providers (e.g. Agy) into family_limits_json so one full
+// pool never blocks healthy sibling pools on the same account.
+func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov provider.ProviderName, rep *provider.UsageReport) error {
+	if accountID == "" || rep == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var cur5h, cur7d float64
+	var curReset5h, curReset7d, rawFam string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT quota_5h_used_pct, quota_7d_used_pct, reset_5h_at, reset_7d_at, family_limits_json FROM hive_accounts WHERE id = ?`,
+		accountID,
+	).Scan(&cur5h, &cur7d, &curReset5h, &curReset7d, &rawFam); err != nil {
+		return err
+	}
+
+	limits := make(map[string]string)
+	_ = json.Unmarshal([]byte(rawFam), &limits)
+
+	if prov == provider.ProviderAgy && len(rep.Windows) > 0 {
+		// Aggregate all windows belonging to the same Agy pool FIRST (e.g. 5h + 7d windows in
+		// the same pool) so a healthy 7d window never erases an exhausted 5h window.
+		type poolAgg struct {
+			maxUtil float64
+			resetAt string
+		}
+		byPool := make(map[string]*poolAgg)
+		for _, w := range rep.Windows {
+			poolName := strings.TrimSpace(w.Pool)
+			if poolName == "" {
+				poolName = strings.TrimSpace(w.Name)
+			}
+			if poolName == "" {
+				poolName = strings.TrimSpace(w.Key)
+			}
+			if poolName == "" {
+				continue
+			}
+			agg := byPool[poolName]
+			if agg == nil {
+				agg = &poolAgg{maxUtil: w.Utilization, resetAt: strings.TrimSpace(w.ResetsAt)}
+				byPool[poolName] = agg
+				continue
+			}
+			if w.Utilization > agg.maxUtil {
+				agg.maxUtil = w.Utilization
+				agg.resetAt = strings.TrimSpace(w.ResetsAt)
+			} else if w.Utilization == agg.maxUtil && strings.TrimSpace(w.ResetsAt) > agg.resetAt {
+				agg.resetAt = strings.TrimSpace(w.ResetsAt)
+			}
+		}
+		minPct := -1.0
+		minReset := ""
+		for poolName, agg := range byPool {
+			if minPct < 0 || agg.maxUtil < minPct {
+				minPct = agg.maxUtil
+				minReset = agg.resetAt
+			}
+			quotaKey := "quota:" + poolName
+			if agg.maxUtil >= 100 {
+				until := agg.resetAt
+				if until == "" {
+					until = now.Add(30 * time.Minute).Format(time.RFC3339)
+				}
+				limits[quotaKey] = until
+			} else {
+				delete(limits, quotaKey)
+			}
+		}
+		if minPct >= 0 {
+			cur5h = minPct
+			cur7d = minPct
+			curReset5h = minReset
+			curReset7d = minReset
+		}
+	} else {
+		has5h := rep.Quota5hUsedPct > 0 || strings.TrimSpace(rep.Reset5hAt) != ""
+		has7d := rep.Quota7dUsedPct > 0 || strings.TrimSpace(rep.Reset7dAt) != ""
+		for _, w := range rep.Windows {
+			id := strings.ToLower(strings.TrimSpace(w.Key))
+			switch id {
+			case "5h", "five_hour", "primary", "session":
+				has5h = true
+			case "7d", "seven_day", "secondary", "weekly":
+				has7d = true
+			}
+		}
+		if has5h {
+			cur5h = rep.Quota5hUsedPct
+			curReset5h = strings.TrimSpace(rep.Reset5hAt)
+		}
+		if has7d {
+			cur7d = rep.Quota7dUsedPct
+			curReset7d = strings.TrimSpace(rep.Reset7dAt)
+		}
+	}
+
+	encodedFam, _ := json.Marshal(limits)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE hive_accounts
+		SET quota_5h_used_pct = ?, quota_7d_used_pct = ?, reset_5h_at = ?, reset_7d_at = ?, family_limits_json = ?, updated_at = ?
+		WHERE id = ?`,
+		cur5h, cur7d, curReset5h, curReset7d, string(encodedFam), now.Format(time.RFC3339), accountID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // GetLatestHiveIdentity returns the highest-generation identity for accountID.
 func (s *Store) GetLatestHiveIdentity(ctx context.Context, accountID string) (*identity.Identity, error) {
 	var id identity.Identity

@@ -135,6 +135,7 @@ type Guard struct {
 
 	mu           sync.Mutex
 	cfg          Config
+	configGen    uint64
 	cache        map[string]cacheEntry
 	consecFails  int
 	circuitUntil time.Time
@@ -152,6 +153,7 @@ func New(cfg Config) *Guard {
 // UpdateConfig atomically hot-reloads L2 semantic settings and resets cached verdicts/circuit state.
 func (g *Guard) UpdateConfig(cfg Config) {
 	g.mu.Lock()
+	g.configGen++
 	g.cfg = normalizeConfig(cfg)
 	g.cache = make(map[string]cacheEntry)
 	g.consecFails = 0
@@ -628,13 +630,19 @@ func ProbeEndpoint(parentCtx context.Context, cfg Config) (verdict string, laten
 	return v, lat, u, nil
 }
 
-func (g *Guard) checkSemantic(parentCtx context.Context, cfg Config, text string) (bool, int64, error) {
+func (g *Guard) checkSemantic(parentCtx context.Context, _ Config, text string) (bool, int64, error) {
 	sampled := SampleHeadTail(text)
 	sum := sha256.Sum256([]byte(NormalizeText(sampled)))
 	key := hex.EncodeToString(sum[:])
 
 	now := time.Now()
 	g.mu.Lock()
+	cfg := g.cfg
+	genSnapshot := g.configGen
+	if cfg.SemanticMode == "off" || cfg.SemanticAPIURL == "" || cfg.SemanticAPIKey == "" {
+		g.mu.Unlock()
+		return false, 0, nil
+	}
 	if now.Before(g.circuitUntil) {
 		g.mu.Unlock()
 		return false, 0, nil
@@ -651,43 +659,48 @@ func (g *Guard) checkSemantic(parentCtx context.Context, cfg Config, text string
 
 	verdict, latency, _, learnedCompat, err := callSemanticOnce(ctx, g.client, cfg, sampled, &compatSnapshot)
 	if err != nil {
-		g.recordFailure(time.Now(), cfg)
+		g.recordFailure(time.Now(), cfg, genSnapshot)
 		return false, latency, err
 	}
 	blocked := strings.HasPrefix(verdict, "BLOCK")
 
 	nowDone := time.Now()
 	g.mu.Lock()
-	g.consecFails = 0
-	g.compat = learnedCompat
-	if len(g.cache) >= MaxSemanticCacheSize {
-		for k, v := range g.cache {
-			if nowDone.After(v.expiresAt) {
-				delete(g.cache, k)
-			}
-		}
+	if g.configGen == genSnapshot {
+		g.consecFails = 0
+		g.compat = learnedCompat
 		if len(g.cache) >= MaxSemanticCacheSize {
-			evict := MaxSemanticCacheSize / 4
-			for k := range g.cache {
-				delete(g.cache, k)
-				evict--
-				if evict <= 0 {
-					break
+			for k, v := range g.cache {
+				if nowDone.After(v.expiresAt) {
+					delete(g.cache, k)
+				}
+			}
+			if len(g.cache) >= MaxSemanticCacheSize {
+				evict := MaxSemanticCacheSize / 4
+				for k := range g.cache {
+					delete(g.cache, k)
+					evict--
+					if evict <= 0 {
+						break
+					}
 				}
 			}
 		}
-	}
-	if blocked || strings.HasPrefix(verdict, "ALLOW") {
-		g.cache[key] = cacheEntry{blocked: blocked, expiresAt: nowDone.Add(cfg.SemanticCacheTTL)}
+		if blocked || strings.HasPrefix(verdict, "ALLOW") {
+			g.cache[key] = cacheEntry{blocked: blocked, expiresAt: nowDone.Add(cfg.SemanticCacheTTL)}
+		}
 	}
 	g.mu.Unlock()
 
 	return blocked, latency, nil
 }
 
-func (g *Guard) recordFailure(now time.Time, cfg Config) {
+func (g *Guard) recordFailure(now time.Time, cfg Config, genSnapshot uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.configGen != genSnapshot {
+		return
+	}
 	g.consecFails++
 	if g.consecFails >= cfg.CircuitFailLimit {
 		g.circuitUntil = now.Add(cfg.CircuitOpenDuration)

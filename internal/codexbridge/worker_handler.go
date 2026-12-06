@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/gorilla/websocket"
 )
 
 // WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
@@ -26,6 +28,10 @@ type WorkerHandler struct {
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
 	basePrompts   map[string]string
+
+	wsMu    sync.Mutex
+	wsConns map[*websocket.Conn]struct{}
+	wsWG    sync.WaitGroup
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -40,11 +46,24 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 func (h *WorkerHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/healthz", h.handleHealth)
 	mux.HandleFunc("/v1/responses", h.handleResponses)
+	mux.HandleFunc("/v1/responses/compact", h.handleResponsesCompact)
 	mux.HandleFunc("/_internal/usage", h.handleUsage)
 	mux.HandleFunc("/_internal/models", h.handleModels)
 }
 
-func (h *WorkerHandler) Close() {}
+func (h *WorkerHandler) Close() {
+	h.wsMu.Lock()
+	conns := make([]*websocket.Conn, 0, len(h.wsConns))
+	for c := range h.wsConns {
+		conns = append(conns, c)
+	}
+	h.wsConns = nil
+	h.wsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	h.wsWG.Wait()
+}
 
 func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -193,6 +212,10 @@ func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) s
 }
 
 func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		h.handleResponsesWS(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -203,20 +226,27 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	upstreamBody, clientStream, cacheKey, err := h.prepareResponsesBody(r.Context(), rawBody)
+	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
+	prepared, err := h.prepareResponsesRequest(r.Context(), scopeKey, rawBody)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		code := "invalid_json"
+		if errors.Is(err, errPreviousResponseNotFound) {
+			code = "previous_response_not_found"
+		} else if errors.Is(err, errConversationUnsupported) {
+			code = "unsupported_parameter"
+		}
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", code, err.Error())
 		return
 	}
 
-	resp, err := h.doUpstream(r.Context(), upstreamBody, cacheKey, r.Header.Get("version"), false)
+	resp, err := h.doUpstream(r.Context(), prepared.body, prepared.cacheKey, r.Header.Get("version"), false)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
 		return
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), upstreamBody, cacheKey, r.Header.Get("version"), true)
+		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, prepared.cacheKey, r.Header.Get("version"), true)
 		if rerr != nil {
 			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
 			return
@@ -238,11 +268,17 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if clientStream {
-		h.relaySSE(r.Context(), w, resp)
+	saveTurn := func(completedPayload []byte) {
+		if respID, outItems := extractCompletedResponse(completedPayload); respID != "" {
+			sharedPrevResponses.Save(scopeKey, respID, prepared.instructions, prepared.inputItems, outItems, time.Now())
+		}
+	}
+
+	if prepared.clientStream {
+		h.relaySSE(r.Context(), w, resp, saveTurn)
 		return
 	}
-	h.aggregateSSEToJSON(w, resp)
+	h.aggregateSSEToJSON(w, resp, saveTurn)
 }
 
 // Fields rejected by ChatGPT Codex backend (/backend-api/codex/responses).
@@ -266,25 +302,67 @@ func filterCodexTools(tools []any) []any {
 	})
 }
 
+var (
+	errPreviousResponseNotFound = errors.New("previous_response_id not found or expired; resend full conversation input")
+	errConversationUnsupported  = errors.New("Codex subscription upstream does not support stateful 'conversation'; send full input history or use previous_response_id")
+)
+
+type preparedResponses struct {
+	body         []byte
+	clientStream bool
+	cacheKey     string
+	instructions string
+	inputItems   []any
+}
+
 func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (out []byte, clientStream bool, cacheKey string, err error) {
+	p, err := h.prepareResponsesRequest(ctx, "", raw)
+	if err != nil {
+		return nil, false, "", err
+	}
+	return p.body, p.clientStream, p.cacheKey, nil
+}
+
+func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey string, raw []byte) (*preparedResponses, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var m map[string]any
 	if err := dec.Decode(&m); err != nil || m == nil {
-		return nil, false, "", fmt.Errorf("invalid responses JSON body")
+		return nil, fmt.Errorf("invalid responses JSON body")
 	}
+	var clientStream bool
 	if s, ok := m["stream"].(bool); ok {
 		clientStream = s
 	}
+	var cacheKey string
 	if k, ok := m["prompt_cache_key"].(string); ok {
 		cacheKey = strings.TrimSpace(k)
 	}
+	if conv, hasConv := m["conversation"]; hasConv && conv != nil {
+		if s, ok := conv.(string); !ok || strings.TrimSpace(s) != "" {
+			return nil, errConversationUnsupported
+		}
+	}
+	prevID, _ := m["previous_response_id"].(string)
+	prevID = strings.TrimSpace(prevID)
+	var restoredItems []any
+	var restoredInst string
+	if prevID != "" {
+		items, inst, ok := sharedPrevResponses.Get(scopeKey, prevID, time.Now())
+		if !ok {
+			return nil, errPreviousResponseNotFound
+		}
+		restoredItems = items
+		restoredInst = inst
+	}
+
 	for _, k := range codexDroppedFields {
 		delete(m, k)
 	}
+	var inputSlice []any
 	switch in := m["input"].(type) {
 	case string:
-		m["input"] = []any{
+		inputSlice = []any{
 			map[string]any{
 				"type": "message",
 				"role": "user",
@@ -306,14 +384,22 @@ func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (o
 				item["tools"] = filterCodexTools(tools)
 			}
 		}
+		inputSlice = in
 	case map[string]any:
 		if in["role"] == "system" {
 			in["role"] = "developer"
 		}
-		m["input"] = []any{in}
+		inputSlice = []any{in}
 	case nil:
-		m["input"] = []any{}
+		inputSlice = []any{}
 	}
+	if len(restoredItems) > 0 {
+		combined := make([]any, 0, len(restoredItems)+len(inputSlice))
+		combined = append(combined, restoredItems...)
+		combined = append(combined, inputSlice...)
+		inputSlice = combined
+	}
+	m["input"] = inputSlice
 	if tools, ok := m["tools"].([]any); ok {
 		if filtered := filterCodexTools(tools); len(filtered) == 0 {
 			delete(m, "tools")
@@ -323,14 +409,33 @@ func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (o
 		}
 	}
 	model, _ := m["model"].(string)
-	if inst, _ := m["instructions"].(string); strings.TrimSpace(inst) == "" {
-		m["instructions"] = h.defaultInstructions(ctx, model)
+	if _, stripped := provider.InferProvider(model); stripped != "" {
+		model = stripped
+		m["model"] = stripped
+	}
+	inst, _ := m["instructions"].(string)
+	if strings.TrimSpace(inst) == "" {
+		if strings.TrimSpace(restoredInst) != "" {
+			inst = restoredInst
+		} else {
+			inst = h.defaultInstructions(ctx, model)
+		}
+		m["instructions"] = inst
 	}
 	// ChatGPT Codex backend requires store=false and stream=true.
 	m["store"] = false
 	m["stream"] = true
 	b, err := json.Marshal(m)
-	return b, clientStream, cacheKey, err
+	if err != nil {
+		return nil, err
+	}
+	return &preparedResponses{
+		body:         b,
+		clientStream: clientStream,
+		cacheKey:     cacheKey,
+		instructions: inst,
+		inputItems:   inputSlice,
+	}, nil
 }
 
 func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, clientVer string, forceRefresh bool) (*http.Response, error) {
@@ -363,7 +468,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, c
 	return h.cfg.HTTPClient.Do(req)
 }
 
-func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
+func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response, onCompleted func([]byte)) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(resp.StatusCode)
@@ -390,6 +495,9 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 			}
 		}
 		if ev == "response.completed" || strings.Contains(data, `"response.completed"`) {
+			if onCompleted != nil {
+				onCompleted([]byte(data))
+			}
 			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
 				_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=0 cr=%d\n\n", inTok, outTok, crTok)
 			}
@@ -424,7 +532,7 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 	flushEvent()
 }
 
-func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response) {
+func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response, onCompleted func([]byte)) {
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 
@@ -453,6 +561,9 @@ func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Res
 		}
 		if json.Unmarshal([]byte(data), &env) == nil && env.Type == "response.completed" && len(env.Response) > 0 {
 			completedResp = env.Response
+			if onCompleted != nil {
+				onCompleted([]byte(data))
+			}
 			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
 				w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
 			}

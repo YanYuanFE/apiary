@@ -110,6 +110,52 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 	forward := func(ctx context.Context, seat scheduler.Seat, origReq *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
 		client := getClient(seat.AccountID)
 
+		if strings.HasSuffix(origReq.URL.Path, "/responses/compact") {
+			if seat.Provider != "" && seat.Provider != provider.ProviderCodex {
+				writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_endpoint", "/v1/responses/compact is only supported for Codex accounts")
+				return http.StatusBadRequest, false
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker/v1/responses/compact", bytes.NewReader(body))
+			if err != nil {
+				return http.StatusInternalServerError, false
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if gk := strings.TrimSpace(origReq.Header.Get("X-Apiary-Gateway-Key-Id")); gk != "" {
+				req.Header.Set("X-Apiary-Gateway-Key-Id", gk)
+			}
+			if v := strings.TrimSpace(origReq.Header.Get("version")); v != "" {
+				req.Header.Set("version", v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return http.StatusBadGateway, true
+			}
+			defer resp.Body.Close()
+			if onUsage := getUsageCallback(ctx); onUsage != nil {
+				if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
+					inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
+					onUsage(inTok, outTok, ccTok, crTok)
+				}
+			}
+			if onQuota := getQuotaCallback(ctx); onQuota != nil {
+				if rawQuota := strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")); rawQuota != "" {
+					var rep provider.UsageReport
+					if json.Unmarshal([]byte(rawQuota), &rep) == nil {
+						onQuota(&rep)
+					}
+				}
+			}
+			// Decide retryability BEFORE writing headers/body to the client so failover never
+			// concatenates two responses into one HTTP body.
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529 || resp.StatusCode >= 500 {
+				return resp.StatusCode, true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
+			return resp.StatusCode, false
+		}
+
 		fromProto := provider.ProtocolForPath(origReq.URL.Path)
 		toProto := fromProto
 		if seat.Provider != "" {
@@ -140,9 +186,12 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if reqID := strings.TrimSpace(origReq.Header.Get("X-Request-Id")); reqID != "" {
 			req.Header.Set("X-Request-Id", reqID)
 		}
-		// Only propagate server-verified internal session ID, never untrusted client headers!
+		// Only propagate server-verified internal session ID and gateway key ID, never untrusted client headers!
 		if sid := getInternalSessionID(ctx); sid != "" {
 			req.Header.Set("X-Apiary-Session-Id", sid)
+		}
+		if gk := strings.TrimSpace(origReq.Header.Get("X-Apiary-Gateway-Key-Id")); gk != "" {
+			req.Header.Set("X-Apiary-Gateway-Key-Id", gk)
 		}
 
 		resp, err := client.Do(req)
