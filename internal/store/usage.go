@@ -216,6 +216,9 @@ func (s *Store) RecordRequestLog(ctx context.Context, rec RequestLogRecord) erro
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(rec.AccountID) != "" {
+		_, _ = s.writeDB.ExecContext(ctx, `UPDATE hive_accounts SET last_used_at = ? WHERE id = ? AND (last_used_at = '' OR last_used_at < ?)`, now, rec.AccountID, now)
+	}
 	if requestLogWriteCounter.Add(1)%200 == 0 && requestLogPruneRunning.CompareAndSwap(false, true) {
 		go func() {
 			defer requestLogPruneRunning.Store(false)

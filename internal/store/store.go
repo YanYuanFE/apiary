@@ -45,6 +45,7 @@ type HiveAccount struct {
 	CooldownUntil        string                `json:"cooldown_until"`
 	WarmupEnabled        bool                  `json:"warmup_enabled"`
 	LastWarmedAt         string                `json:"last_warmed_at"`
+	LastUsedAt           string                `json:"last_used_at,omitempty"`
 	VolumePath           string                `json:"volume_path"`
 	CreatedAt            string                `json:"created_at"`
 	UpdatedAt            string                `json:"updated_at"`
@@ -168,6 +169,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE hive_accounts ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("alter hive_accounts add group_id: %w", err)
 		}
+	}
+	var hasLastUsedAt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('hive_accounts') WHERE name = 'last_used_at'`).Scan(&hasLastUsedAt); err == nil && hasLastUsedAt == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE hive_accounts ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("alter hive_accounts add last_used_at: %w", err)
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE hive_accounts SET last_used_at = COALESCE((SELECT MAX(created_at) FROM request_logs WHERE request_logs.account_id = hive_accounts.id), '') WHERE last_used_at = ''`)
 	}
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_hive_accounts_group_id ON hive_accounts(group_id)`); err != nil {
 		return fmt.Errorf("index hive_accounts group_id: %w", err)
@@ -532,12 +540,12 @@ func (s *Store) GetHiveAccount(ctx context.Context, accountID string) (*HiveAcco
 		SELECT id, provider, group_id, label, email, status, egress_node_id, runtime_version,
 		       max_active_concurrency, max_parked_slots, quota_5h_used_pct, quota_7d_used_pct,
 		       reset_5h_at, reset_7d_at, family_limits_json, allowed_models_json, cooldown_until,
-		       warmup_enabled, last_warmed_at, volume_path, created_at, updated_at
+		       warmup_enabled, last_warmed_at, last_used_at, volume_path, created_at, updated_at
 		FROM hive_accounts WHERE id = ?`, accountID).Scan(
 		&a.ID, &provStr, &a.GroupID, &a.Label, &a.Email, &statusStr, &a.EgressNodeID, &a.RuntimeVersion,
 		&a.MaxActiveConcurrency, &a.MaxParkedSlots, &a.Quota5hUsedPct, &a.Quota7dUsedPct,
 		&a.Reset5hAt, &a.Reset7dAt, &a.FamilyLimitsJSON, &allowedRaw, &a.CooldownUntil,
-		&warmupInt, &a.LastWarmedAt, &a.VolumePath, &a.CreatedAt, &a.UpdatedAt,
+		&warmupInt, &a.LastWarmedAt, &a.LastUsedAt, &a.VolumePath, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -711,7 +719,7 @@ func (s *Store) ListHiveAccountsByGroup(ctx context.Context, prov provider.Provi
 		SELECT id, provider, group_id, label, email, status, egress_node_id, runtime_version,
 		       max_active_concurrency, max_parked_slots, quota_5h_used_pct, quota_7d_used_pct,
 		       reset_5h_at, reset_7d_at, family_limits_json, allowed_models_json, cooldown_until,
-		       warmup_enabled, last_warmed_at, volume_path, created_at, updated_at
+		       warmup_enabled, last_warmed_at, last_used_at, volume_path, created_at, updated_at
 		FROM hive_accounts`
 	var clauses []string
 	var args []any
@@ -743,7 +751,7 @@ func (s *Store) ListHiveAccountsByGroup(ctx context.Context, prov provider.Provi
 			&a.ID, &provStr, &a.GroupID, &a.Label, &a.Email, &statusStr, &a.EgressNodeID, &a.RuntimeVersion,
 			&a.MaxActiveConcurrency, &a.MaxParkedSlots, &a.Quota5hUsedPct, &a.Quota7dUsedPct,
 			&a.Reset5hAt, &a.Reset7dAt, &a.FamilyLimitsJSON, &allowedRaw, &a.CooldownUntil,
-			&warmupInt, &a.LastWarmedAt, &a.VolumePath, &a.CreatedAt, &a.UpdatedAt,
+			&warmupInt, &a.LastWarmedAt, &a.LastUsedAt, &a.VolumePath, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
