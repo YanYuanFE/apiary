@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -33,6 +34,7 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 
 	var mu sync.Mutex
 	var routed []string
+	var lastForwardBody []byte
 	gw := &Gateway{
 		Store:      st,
 		Guard:      guard.New(guard.Config{}),
@@ -47,6 +49,7 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
 			mu.Lock()
 			routed = append(routed, seat.AccountID)
+			lastForwardBody = append([]byte(nil), body...)
 			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -91,8 +94,31 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 		t.Fatalf("expected Guard block on WS warmup payload, got %s", string(msg))
 	}
 
-	// 2. Clean 1st turn without ?model= in URL selects codex-b (which serves gpt-6-luna) and succeeds with RPM=1!
-	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","input":"hello"}`)); err != nil {
+	// 1c. Clean warmup (generate:false) followed by turn referencing previous_response_id merges
+	// warmup input/instructions at the gateway layer before Guard & Forward (Magpie-style).
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","generate":false,"instructions":"be concise","input":"warmup context"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = conn.ReadMessage() // response.created
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err = conn.ReadMessage() // response.completed
+	if err != nil {
+		t.Fatal(err)
+	}
+	var warmDone struct {
+		Response struct {
+			ID string `json:"id"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(msg, &warmDone); err != nil || warmDone.Response.ID == "" {
+		t.Fatalf("expected warmup response id, got %s", string(msg))
+	}
+
+	// 2. Clean 1st turn continuing from warmup selects codex-b, carries merged warmup input & instructions,
+	// strips previous_response_id, and succeeds with RPM=1!
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"`+warmDone.Response.ID+`","input":"hello"}`)); err != nil {
 		t.Fatal(err)
 	}
 	_, msg, err = conn.ReadMessage()
@@ -107,7 +133,11 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("expected routing to codex-b by first frame model, got %v", routed)
 	}
+	fwdBodyStr := string(lastForwardBody)
 	mu.Unlock()
+	if !strings.Contains(fwdBodyStr, "warmup context") || !strings.Contains(fwdBodyStr, "be concise") || strings.Contains(fwdBodyStr, "previous_response_id") {
+		t.Fatalf("expected gateway-merged warmup input/instructions with previous_response_id stripped, got %s", fwdBodyStr)
+	}
 
 	// 3. 2nd turn hits RPM=1 limit.
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","input":"second"}`)); err != nil {

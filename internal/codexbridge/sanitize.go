@@ -40,8 +40,8 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 	if !ok || props == nil {
 		props = map[string]any{}
 	}
-	// Preserve parameter properties defined inside top-level oneOf/anyOf/allOf branches
-	// before stripping those combinators (which ChatGPT's Codex backend rejects at root).
+	// Recursively preserve parameter properties defined inside top-level oneOf/anyOf/allOf
+	// branches (including nested combinators) before stripping them at the root.
 	var mergedReq []any
 	reqSeen := make(map[string]bool)
 	if existingReq, ok := schema["required"].([]any); ok {
@@ -52,11 +52,29 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 			}
 		}
 	}
+	mergeSchemaCombinators(schema, props, &mergedReq, reqSeen, true, 0)
+	if len(mergedReq) > 0 {
+		schema["required"] = mergedReq
+	}
+	for _, bad := range []string{"$schema", "$id", "oneOf", "anyOf", "allOf", "not"} {
+		delete(schema, bad)
+	}
+	schema["type"] = "object"
+	schema["properties"] = props
+	stripMetaSchemaKeys(schema)
+	return schema
+}
+
+func mergeSchemaCombinators(node map[string]any, props map[string]any, mergedReq *[]any, reqSeen map[string]bool, collectAllOfReq bool, depth int) {
+	if depth > 8 || node == nil {
+		return
+	}
 	for _, comb := range []string{"allOf", "anyOf", "oneOf"} {
-		branches, ok := schema[comb].([]any)
+		branches, ok := node[comb].([]any)
 		if !ok {
 			continue
 		}
+		keepReq := collectAllOfReq && comb == "allOf"
 		for _, br := range branches {
 			bm, ok := br.(map[string]any)
 			if !ok {
@@ -69,28 +87,19 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 					}
 				}
 			}
-			if comb == "allOf" {
+			if keepReq {
 				if bReq, ok := bm["required"].([]any); ok {
 					for _, r := range bReq {
 						if s, ok := r.(string); ok && !reqSeen[s] {
 							reqSeen[s] = true
-							mergedReq = append(mergedReq, s)
+							*mergedReq = append(*mergedReq, s)
 						}
 					}
 				}
 			}
+			mergeSchemaCombinators(bm, props, mergedReq, reqSeen, keepReq, depth+1)
 		}
 	}
-	if len(mergedReq) > 0 {
-		schema["required"] = mergedReq
-	}
-	for _, bad := range []string{"$schema", "$id", "oneOf", "anyOf", "allOf", "not"} {
-		delete(schema, bad)
-	}
-	schema["type"] = "object"
-	schema["properties"] = props
-	stripMetaSchemaKeys(schema)
-	return schema
 }
 
 func stripMetaSchemaKeys(v any) {

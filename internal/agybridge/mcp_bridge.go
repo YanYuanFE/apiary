@@ -365,8 +365,9 @@ type parkedAgyTurn struct {
 	screenBuf *strings.Builder
 	dbPath    string
 	knownDBs  map[string]bool
-	stepBase  int64
-	baseKnown bool
+	stepBase    int64
+	genMetaBase int64
+	baseKnown   bool
 	sentText  string
 	sentThink string
 	inTok       int64

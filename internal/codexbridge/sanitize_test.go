@@ -27,6 +27,14 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 							"shared_id": map[string]any{"type": "string"},
 						},
 						"required": []any{"shared_id"},
+						"anyOf": []any{
+							map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"nested_opt": map[string]any{"type": "boolean"},
+								},
+							},
+						},
 					},
 				},
 				"properties": map[string]any{
@@ -62,6 +70,9 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 	}
 	if _, has := props["shared_id"]; !has {
 		t.Fatalf("expected allOf branch property preserved, got %#v", props)
+	}
+	if _, has := props["nested_opt"]; !has {
+		t.Fatalf("expected nested allOf->anyOf branch property preserved, got %#v", props)
 	}
 	if req, ok := params["required"].([]any); !ok || len(req) != 1 || req[0] != "shared_id" {
 		t.Fatalf("expected allOf required preserved, got %#v", params["required"])

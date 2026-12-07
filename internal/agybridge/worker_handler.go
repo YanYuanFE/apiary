@@ -64,6 +64,7 @@ type WorkerHandler struct {
 	modelsMu      sync.Mutex
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
+	rawModelIDs   map[string]bool
 	modelRoutes   map[string]agyEffortRoute
 
 	parkedMu sync.Mutex
@@ -290,14 +291,21 @@ func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasonin
 		m = stripped
 	}
 	h.modelsMu.Lock()
+	rawExact := h.rawModelIDs[m]
 	route, ok := h.modelRoutes[m]
 	empty := h.modelsFetched.IsZero()
 	h.modelsMu.Unlock()
-	if !ok && empty {
+	if !rawExact && !ok && empty {
 		_, _ = h.fetchModels(ctx, false)
 		h.modelsMu.Lock()
+		rawExact = h.rawModelIDs[m]
 		route, ok = h.modelRoutes[m]
 		h.modelsMu.Unlock()
+	}
+	// Match agy-tui/efforts.mjs: if the live catalog explicitly lists `m` verbatim,
+	// run it verbatim instead of remapping through legacy aliases.
+	if rawExact {
+		return m
 	}
 	if !ok {
 		// Legacy model ID aliases (e.g. claude-sonnet-4-6 -> latest claude-sonnet-* in live catalog,
@@ -433,9 +441,14 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		return nil, fmt.Errorf("agy models returned no models for this account")
 	}
 	models, routes := foldAgyModels(rawModels)
+	rawIDs := make(map[string]bool, len(rawModels))
+	for _, rm := range rawModels {
+		rawIDs[rm.ID] = true
+	}
 
 	h.modelsMu.Lock()
 	h.cachedModels = models
+	h.rawModelIDs = rawIDs
 	h.modelRoutes = routes
 	h.modelsFetched = time.Now()
 	h.modelsMu.Unlock()
@@ -765,10 +778,14 @@ func (h *WorkerHandler) runInteractiveTurn(
 	var dbPath string
 	var knownDBs map[string]bool
 	stepBase := int64(-1)
+	genMetaBase := int64(-1)
 	baselineKnown := true
 	if convID != "" {
 		dbPath = ConversationDBPath(h.cfg.HomeDir, convID)
 		stepBase, baselineKnown = LastStepIndex(dbPath)
+		if gIdx, ok := LastGenMetaIndex(dbPath); ok {
+			genMetaBase = gIdx
+		}
 	} else {
 		knownDBs = SnapshotConversationDBs(h.cfg.HomeDir)
 	}
@@ -830,10 +847,11 @@ func (h *WorkerHandler) runInteractiveTurn(
 		exitedCh:  exitedCh,
 		screenMu:  screenMu,
 		screenBuf: screenBuf,
-		dbPath:    dbPath,
-		knownDBs:  knownDBs,
-		stepBase:  stepBase,
-		baseKnown: baselineKnown,
+		dbPath:      dbPath,
+		knownDBs:    knownDBs,
+		stepBase:    stepBase,
+		genMetaBase: genMetaBase,
+		baseKnown:   baselineKnown,
 	}
 
 	// Read PTY output, answer terminal capability queries (DA2 / OSC 10 / OSC 11), and detect readiness.
@@ -999,7 +1017,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			// Capture and settle pre-park token usage, then advance stepBase & reset per-turn
 			// accumulators so parked usage is neither lost nor double-counted on resume.
 			if p := resolveOwnDB(); p != "" {
-				if step, _ := ReadLiveReply(p, turn.stepBase); step != nil {
+				if step, _ := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase); step != nil {
 					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 					}
@@ -1007,6 +1025,9 @@ func (h *WorkerHandler) driveTurnLoop(
 				if curIdx, ok := LastStepIndex(p); ok && curIdx > turn.stepBase {
 					turn.stepBase = curIdx
 					turn.baseKnown = true
+				}
+				if curGen, ok := LastGenMetaIndex(p); ok && curGen > turn.genMetaBase {
+					turn.genMetaBase = curGen
 				}
 			}
 			parkIn, parkOut, parkCC, parkCR := turn.inTok, turn.outTok, turn.ccTok, turn.crTok
@@ -1114,7 +1135,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			// Final read in case agy flushed right before exit.
 			stepDone := false
 			if p := resolveOwnDB(); p != "" && turn.baseKnown {
-				if step, _ := ReadLiveReply(p, turn.stepBase); step != nil {
+				if step, _ := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase); step != nil {
 					stepDone = step.Done
 					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
@@ -1138,7 +1159,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			if p == "" || !turn.baseKnown {
 				continue
 			}
-			step, err := ReadLiveReply(p, turn.stepBase)
+			step, err := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase)
 			if err != nil || step == nil {
 				continue
 			}

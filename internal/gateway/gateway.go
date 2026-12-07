@@ -1148,9 +1148,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		latencyMs := time.Since(turnStart).Milliseconds()
 		errCode, errMsg := tw.extractError(code)
-		isErr := code >= 400 || errCode != ""
+		// Match Magpie's Canceled semantics: client-initiated disconnects (499) keep status_code=499
+		// in request_logs but do not count as upstream failures in error-rate rollups.
+		isErr := (code >= 400 && code != 499) || errCode != ""
 		ttftMs := tw.ttftMs
-		if isErr {
+		if isErr || code == 499 {
 			ttftMs = 0
 		}
 		// Normalize Codex and Grok input_tokens (which include cached_tokens) to non-cached

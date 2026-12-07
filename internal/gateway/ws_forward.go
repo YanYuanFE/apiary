@@ -102,6 +102,12 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	type wsWarmupEntry struct {
+		instructions string
+		input        []any
+	}
+	warmupHeld := make(map[string]wsWarmupEntry)
+
 	for {
 		select {
 		case <-connCtx.Done():
@@ -114,7 +120,10 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			postBody, warmupModel, warmupInst, warmupInput, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel)
+			postBody, warmupModel, warmupInst, warmupInput, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel, func(prevID string) (string, []any, bool) {
+				e, ok := warmupHeld[prevID]
+				return e.instructions, e.input, ok
+			})
 			if err != nil {
 				if writeWSErr(http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error()) != nil {
 					return
@@ -123,8 +132,8 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isWarmup {
-				// Re-verify live key authorization and run Guard BEFORE persisting warmup input
-				// under previous_response_id so blocked prompts cannot be cached and later replayed.
+				// Re-verify live key authorization and run Guard on the merged payload BEFORE persisting
+				// warmup history so blocked prompts (including split/chained warmups) cannot be cached.
 				liveKey, kerr := gw.Store.LookupGatewayKey(r.Context(), rawAPIKey)
 				if kerr != nil {
 					_ = writeWSErr(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Gateway key is revoked or invalid.")
@@ -160,6 +169,10 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				respID := fmt.Sprintf("resp_ws_%d", time.Now().UnixNano())
+				if len(warmupHeld) >= 64 {
+					clear(warmupHeld)
+				}
+				warmupHeld[respID] = wsWarmupEntry{instructions: warmupInst, input: warmupInput}
 				codexbridge.SaveWarmupResponse(liveKey.ID, respID, warmupInst, warmupInput)
 				createdFrame, _ := json.Marshal(map[string]any{
 					"type": "response.created",
@@ -230,7 +243,13 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 // buildHTTPBodyFromWSFrame converts a WebSocket `response.create` frame (top-level or nested
 // under `response`) into a canonical HTTP POST /v1/responses JSON payload with `stream: true`.
-func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte, model, instructions string, warmupInput []any, isWarmup bool, err error) {
+// When lookupWarmup resolves a previous_response_id held on this WebSocket connection (Magpie-style),
+// prior warmup input/instructions are merged into payload at the gateway BEFORE Guard and routing.
+func buildHTTPBodyFromWSFrame(
+	raw []byte,
+	fallbackModel string,
+	lookupWarmup func(prevID string) (instructions string, input []any, ok bool),
+) (postBody []byte, model, instructions string, warmupInput []any, isWarmup bool, err error) {
 	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil || env == nil {
 		return nil, "", "", nil, false, fmt.Errorf("response.create must be a JSON object")
@@ -254,23 +273,46 @@ func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte
 		payload["model"] = m
 	}
 
-	if gen, ok := payload["generate"].(bool); ok && !gen {
-		inst, _ := payload["instructions"].(string)
-		var items []any
-		switch in := payload["input"].(type) {
+	normalizeInput := func(v any) []any {
+		switch in := v.(type) {
 		case string:
-			items = []any{map[string]any{
+			return []any{map[string]any{
 				"type":    "message",
 				"role":    "user",
 				"content": []any{map[string]any{"type": "input_text", "text": in}},
 			}}
 		case []any:
-			items = in
+			return in
 		case map[string]any:
-			items = []any{in}
+			return []any{in}
+		default:
+			return nil
 		}
+	}
+
+	freshItems := normalizeInput(payload["input"])
+	inst, _ := payload["instructions"].(string)
+
+	// Merge prior connection-local warmup history at the gateway layer so Guard inspects the
+	// full combined context and cross-protocol routes (Agy/Claude) also work seamlessly.
+	if prevID, ok := payload["previous_response_id"].(string); ok && strings.TrimSpace(prevID) != "" && lookupWarmup != nil {
+		if priorInst, priorItems, found := lookupWarmup(strings.TrimSpace(prevID)); found {
+			merged := make([]any, 0, len(priorItems)+len(freshItems))
+			merged = append(merged, priorItems...)
+			merged = append(merged, freshItems...)
+			freshItems = merged
+			payload["input"] = merged
+			if inst == "" && priorInst != "" {
+				inst = priorInst
+				payload["instructions"] = inst
+			}
+			delete(payload, "previous_response_id")
+		}
+	}
+
+	if gen, ok := payload["generate"].(bool); ok && !gen {
 		rawWarmup, _ := json.Marshal(payload)
-		return rawWarmup, m, inst, items, true, nil
+		return rawWarmup, m, inst, freshItems, true, nil
 	}
 	delete(payload, "generate")
 	payload["stream"] = true

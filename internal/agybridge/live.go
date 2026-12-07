@@ -160,10 +160,39 @@ func LastStepIndex(dbPath string) (int64, bool) {
 	return maxIdx.Int64, true
 }
 
+// LastGenMetaIndex returns the current maximum idx in agy's gen_metadata table (-1 if empty).
+// gen_metadata uses its own auto-incrementing index space separate from steps.idx.
+func LastGenMetaIndex(dbPath string) (int64, bool) {
+	if dbPath == "" {
+		return -1, false
+	}
+	dsn := "file:" + dbPath + "?mode=ro&_busy_timeout=50"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return -1, false
+	}
+	defer db.Close()
+
+	var maxIdx sql.NullInt64
+	if err := db.QueryRow(`SELECT max(idx) FROM gen_metadata`).Scan(&maxIdx); err != nil {
+		return -1, false
+	}
+	if !maxIdx.Valid {
+		return -1, true
+	}
+	return maxIdx.Int64, true
+}
+
 // ReadLiveReply opens agy's conversation SQLite DB strictly read-only and extracts the latest
 // PLANNER_RESPONSE (step_type=15) row strictly after minStepIndex.
-// Text is decoded from protobuf field 20 -> subfield 1; thinking from field 20 -> subfield 3.
 func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
+	return ReadLiveReplyWithCursors(dbPath, minStepIndex, -1)
+}
+
+// ReadLiveReplyWithCursors reads the latest PLANNER_RESPONSE after minStepIndex and extracts
+// per-turn token usage using independent cursors for gen_metadata (newer agy) and steps.metadata.
+// Text is decoded from protobuf field 20 -> subfield 1; thinking from field 20 -> subfield 3.
+func ReadLiveReplyWithCursors(dbPath string, minStepIndex, minGenMetaIndex int64) (*LiveStep, error) {
 	if dbPath == "" {
 		return nil, nil
 	}
@@ -226,8 +255,10 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 	if !found {
 		return nil, nil
 	}
-	if totalIn == 0 && totalOut == 0 && totalCC == 0 && totalCR == 0 {
-		totalIn, totalOut, totalCC, totalCR = readGenMetadataUsage(db, minStepIndex)
+	// Prefer newer agy's gen_metadata table (using its own independent cursor) over steps.metadata;
+	// never mix both tables for the same turn since they record the same model calls.
+	if gIn, gOut, gCC, gCR := readGenMetadataUsage(db, minGenMetaIndex); gIn > 0 || gOut > 0 || gCC > 0 || gCR > 0 {
+		totalIn, totalOut, totalCC, totalCR = gIn, gOut, gCC, gCR
 	}
 	text, thinking := decodePlannerPayload(lastPayload)
 	return &LiveStep{
@@ -274,66 +305,42 @@ func decodePlannerPayload(raw []byte) (text string, thinking string) {
 	return "", ""
 }
 
-// readGenMetadataUsage extracts token usage from newer agy SQLite DBs that store model
-// generation metadata in a separate `gen_metadata` table instead of `steps.metadata`.
-func readGenMetadataUsage(db *sql.DB, minStepIndex int64) (inTok, outTok, ccTok, crTok int64) {
-	queries := []struct {
-		sql      string
-		withArgs bool
-	}{
-		{`SELECT metadata FROM gen_metadata WHERE step_idx > ? ORDER BY step_idx ASC`, true},
-		{`SELECT data FROM gen_metadata WHERE step_idx > ? ORDER BY step_idx ASC`, true},
-		{`SELECT metadata FROM gen_metadata WHERE idx > ? ORDER BY idx ASC`, true},
-		{`SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC`, true},
-		{`SELECT metadata FROM gen_metadata`, false},
-		{`SELECT data FROM gen_metadata`, false},
+// readGenMetadataUsage extracts token usage from newer agy SQLite DBs (`gen_metadata` table)
+// matching agy-tui/live.mjs: SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC,
+// where usage lives at protobuf path field 1 (chat, wire 2) -> field 4 (usage, wire 2) -> 2/3/4/5.
+func readGenMetadataUsage(db *sql.DB, minGenMetaIndex int64) (inTok, outTok, ccTok, crTok int64) {
+	rows, err := db.Query(`SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC`, minGenMetaIndex)
+	if err != nil {
+		return 0, 0, 0, 0
 	}
-	for _, q := range queries {
-		var (
-			rows *sql.Rows
-			err  error
-		)
-		if q.withArgs {
-			rows, err = db.Query(q.sql, minStepIndex)
-		} else {
-			rows, err = db.Query(q.sql)
-		}
-		if err != nil {
+	defer rows.Close()
+	for rows.Next() {
+		var blob []byte
+		if err := rows.Scan(&blob); err != nil || len(blob) == 0 {
 			continue
 		}
-		for rows.Next() {
-			var blob []byte
-			if err := rows.Scan(&blob); err != nil || len(blob) == 0 {
-				continue
-			}
-			i, o, cc, cr := decodeUsageBlob(blob)
-			inTok += i
-			outTok += o
-			ccTok += cc
-			crTok += cr
-		}
-		_ = rows.Close()
-		return inTok, outTok, ccTok, crTok
+		i, o, cc, cr := decodeGenerationUsage(blob)
+		inTok += i
+		outTok += o
+		ccTok += cc
+		crTok += cr
 	}
-	return 0, 0, 0, 0
+	return inTok, outTok, ccTok, crTok
 }
 
-// decodeUsageBlob decodes token usage from either a full metadata envelope (field 9 -> model_usage)
-// or a direct model_usage protobuf message (fields 2/3/4/5/6), with 1-level nested fallback.
-func decodeUsageBlob(blob []byte) (inTok, outTok, ccTok, crTok int64) {
-	if i, o, cc, cr := decodeStepUsage(blob); i > 0 || o > 0 || cc > 0 || cr > 0 {
-		return i, o, cc, cr
+// decodeGenerationUsage decodes a gen_metadata.data protobuf blob:
+// field 1 (chat, wire 2) -> field 4 (model_usage, wire 2) -> subfields 2/3/4/5.
+func decodeGenerationUsage(data []byte) (inTok, outTok, ccTok, crTok int64) {
+	if len(data) == 0 {
+		return 0, 0, 0, 0
 	}
-	if i, o, cc, cr := decodeModelUsageFields(blob); i > 0 || o > 0 || cc > 0 || cr > 0 {
-		return i, o, cc, cr
-	}
-	for _, f := range parseProtoFields(blob) {
-		if f.wire == 2 && len(f.bytes) > 0 {
-			if i, o, cc, cr := decodeStepUsage(f.bytes); i > 0 || o > 0 || cc > 0 || cr > 0 {
-				return i, o, cc, cr
-			}
-			if i, o, cc, cr := decodeModelUsageFields(f.bytes); i > 0 || o > 0 || cc > 0 || cr > 0 {
-				return i, o, cc, cr
+	for _, f := range parseProtoFields(data) {
+		if f.num != 1 || f.wire != 2 {
+			continue
+		}
+		for _, sub := range parseProtoFields(f.bytes) {
+			if sub.num == 4 && sub.wire == 2 {
+				return decodeModelUsageFields(sub.bytes)
 			}
 		}
 	}

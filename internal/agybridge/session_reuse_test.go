@@ -76,6 +76,11 @@ func TestAgySessionReuseCacheAndLegacyModelAliases(t *testing.T) {
 	if got := h.resolveModelForTurn(context.Background(), "gemini-4-argon", ""); got != "gemini-4-argon-high" {
 		t.Fatalf("unfolded argon model must stay in argon pool: got %q, want gemini-4-argon-high", got)
 	}
+	// If the live catalog explicitly lists a model verbatim, run it verbatim rather than legacy-aliasing it.
+	h.rawModelIDs = map[string]bool{"claude-sonnet-4-6": true}
+	if got := h.resolveModelForTurn(context.Background(), "claude-sonnet-4-6", ""); got != "claude-sonnet-4-6" {
+		t.Fatalf("exact raw catalog model must run verbatim: got %q, want claude-sonnet-4-6", got)
+	}
 }
 
 func TestReadLiveReplyGenMetadataFallback(t *testing.T) {
@@ -86,34 +91,43 @@ func TestReadLiveReplyGenMetadataFallback(t *testing.T) {
 	}
 	defer db.Close()
 
+	// Real agy SQLite layout (matching agy-tui/live.mjs):
+	// steps.idx advances across all step types (e.g. 12), while gen_metadata.idx is an
+	// independent 0-based counter (0, 1, ...) with usage at field 1 -> field 4 -> (2/3/4/5).
 	_, err = db.Exec(`
 		CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);
-		CREATE TABLE gen_metadata (step_idx INTEGER, metadata BLOB);
+		CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	payload := EncodePlannerPayload("hello from gen_metadata", "")
-	if _, err := db.Exec(`INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, ?, ?, ?)`,
+	if _, err := db.Exec(`INSERT INTO steps (idx, step_type, status, step_payload) VALUES (12, ?, ?, ?)`,
 		stepTypePlannerResponse, stepStatusCompleted, payload); err != nil {
 		t.Fatal(err)
 	}
 
-	// Build model_usage protobuf: field 2=120 (in), 3=45 (out), 4=10 (cc), 5=300 (cr).
-	var usage []byte
-	for _, kv := range [][2]uint64{{2, 120}, {3, 45}, {4, 10}, {5, 300}} {
-		usage = binary.AppendUvarint(usage, (kv[0]<<3)|0)
-		usage = binary.AppendUvarint(usage, kv[1])
+	encodeGenMeta := func(inTok, outTok, ccTok, crTok uint64) []byte {
+		var usage []byte
+		for _, kv := range [][2]uint64{{2, inTok}, {3, outTok}, {4, ccTok}, {5, crTok}} {
+			usage = binary.AppendUvarint(usage, (kv[0]<<3)|0)
+			usage = binary.AppendUvarint(usage, kv[1])
+		}
+		chat := appendProtoBytes(nil, 4, usage)
+		return appendProtoBytes(nil, 1, chat)
 	}
-	metaBlob := appendProtoBytes(nil, 9, usage)
-	if _, err := db.Exec(`INSERT INTO gen_metadata (step_idx, metadata) VALUES (1, ?)`, metaBlob); err != nil {
+	// Prior turn (idx=0) and current turn (idx=1), even though steps.idx is already 12!
+	if _, err := db.Exec(`INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?)`,
+		encodeGenMeta(999, 888, 777, 666), encodeGenMeta(120, 45, 10, 300)); err != nil {
 		t.Fatal(err)
 	}
 
-	step, err := ReadLiveReply(dbPath, 0)
+	// Using minStepIndex=10 and minGenMetaIndex=0 must still read gen_metadata idx=1 without
+	// being filtered out by steps.idx=10 and without double-counting idx=0.
+	step, err := ReadLiveReplyWithCursors(dbPath, 10, 0)
 	if err != nil {
-		t.Fatalf("ReadLiveReply: %v", err)
+		t.Fatalf("ReadLiveReplyWithCursors: %v", err)
 	}
 	if step == nil || step.Text != "hello from gen_metadata" {
 		t.Fatalf("unexpected step: %#v", step)
