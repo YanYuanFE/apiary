@@ -845,7 +845,13 @@ func main() {
 			default:
 				pool := resolvePool()
 				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
-					_ = st.RecordFamilyCooldown(ctx, accountID, pool, dur)
+					// Record 402 Payment Required under quota:<pool> so it populates Seat.ExhaustedPools
+					// and is NOT speculatively probed every 30s during the 30-minute credit rest window.
+					key := pool
+					if statusCode == http.StatusPaymentRequired {
+						key = "quota:" + pool
+					}
+					_ = st.RecordFamilyCooldown(ctx, accountID, key, dur)
 					eventBus.Broadcast("refresh")
 				}
 			}

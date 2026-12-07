@@ -323,26 +323,28 @@ func matchLegacyAgyModelRoute(asked string, routes map[string]agyEffortRoute) (a
 		return agyEffortRoute{}, false
 	}
 	low := strings.ToLower(strings.TrimSpace(asked))
+	// Only map an explicit allowlist of legacy aliases so real models without folded
+	// variants (e.g. gemini-4-argon) never silently fall back across quota pools.
 	var prefix string
-	switch {
-	case strings.HasPrefix(low, "claude-opus"):
+	switch low {
+	case "claude-opus-4-5", "claude-opus-4-6", "claude-opus-4-5-thinking", "claude-opus-4-6-thinking":
 		prefix = "claude-opus-"
-	case strings.HasPrefix(low, "claude-sonnet"):
+	case "claude-sonnet-4-5", "claude-sonnet-4-6", "claude-sonnet-4-5-thinking", "claude-sonnet-4-6-thinking":
 		prefix = "claude-sonnet-"
-	case strings.Contains(low, "gemini") && strings.Contains(low, "flash"):
+	case "gemini-2.5-flash", "gemini-3-flash", "gemini-2.0-flash", "gemini-flash":
 		for _, cand := range []string{"gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash"} {
 			if r, ok := routes[cand]; ok {
 				return r, true
 			}
 		}
-		prefix = "gemini-"
-	case strings.Contains(low, "gemini"):
+		return agyEffortRoute{}, false
+	case "gemini-2.5-pro", "gemini-3-pro", "gemini-3.1-pro", "gemini-pro":
 		for _, cand := range []string{"gemini-4-neon", "gemini-4-carbon"} {
 			if r, ok := routes[cand]; ok {
 				return r, true
 			}
 		}
-		prefix = "gemini-"
+		return agyEffortRoute{}, false
 	default:
 		return agyEffortRoute{}, false
 	}
@@ -541,7 +543,36 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages cannot be empty")
 		return
 	}
-	if len(prompt) > maxPasteBytes {
+
+	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
+
+	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey
+	// BEFORE enforcing the 180 KiB single-paste limit on the full replayed transcript, so long
+	// conversations that only send a small new user message can still resume natively.
+	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
+	var resumePrompt string
+	var saveSessionKey func(convUUID, replyText string)
+	if scopeKey != "" {
+		saveSessionKey = func(convUUID, replyText string) {
+			if convUUID == "" || strings.TrimSpace(replyText) == "" {
+				return
+			}
+			nextKey := fingerprintChatPrefix(scopeKey, agyModel, req, false, replyText)
+			h.sessions.Put(nextKey, convUUID, time.Now())
+		}
+		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
+			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
+			if reusedUUID, ok := h.sessions.Take(prefixKey, h.cfg.HomeDir, time.Now()); ok {
+				lastText := strings.TrimSpace(extractMsgText(req.Messages[len(req.Messages)-1].Content))
+				if lastText != "" && len(lastText) <= maxPasteBytes {
+					convID = reusedUUID
+					resumePrompt = lastText
+				}
+			}
+		}
+	}
+
+	if convID == "" && len(prompt) > maxPasteBytes {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
 		return
 	}
@@ -571,38 +602,17 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
-
-	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey.
-	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
-	var resumePrompt string
-	var saveSessionKey func(convUUID, replyText string)
-	if scopeKey != "" {
-		saveSessionKey = func(convUUID, replyText string) {
-			if convUUID == "" || strings.TrimSpace(replyText) == "" {
-				return
-			}
-			nextKey := fingerprintChatPrefix(scopeKey, agyModel, req, false, replyText)
-			h.sessions.Put(nextKey, convUUID, time.Now())
-		}
-		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
-			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
-			if reusedUUID, ok := h.sessions.Take(prefixKey, h.cfg.HomeDir, time.Now()); ok {
-				lastText := strings.TrimSpace(extractMsgText(req.Messages[len(req.Messages)-1].Content))
-				if lastText != "" {
-					convID = reusedUUID
-					resumePrompt = lastText
-				}
-			}
-		}
-	}
 
 	if convID != "" && resumePrompt != "" {
 		// Attempt native resume first; if agy rejects/exits early before prompt, transparently
 		// rebuild a fresh conversation from the full transcript (matching Magpie agy-tui).
 		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, resumePrompt, req.Stream, mcpSrv, true, saveSessionKey); ok {
+			return
+		}
+		if len(prompt) > maxPasteBytes {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
 			return
 		}
 		// Rebuild fresh workDir + MCP server for cold replay.
@@ -1004,6 +1014,11 @@ func (h *WorkerHandler) driveTurnLoop(
 			turn.inTok, turn.outTok, turn.ccTok, turn.crTok = 0, 0, 0, 0
 			turn.sentText = ""
 			turn.sentThink = ""
+
+			// Once a turn parks for tool_calls, the native DB will contain intermediate tool calls
+			// and results that are not represented by the initial request's text-only fingerprint.
+			// Skip caching this session for native reuse so pruned follow-ups never inherit extra tool state.
+			turn.onCompleted = nil
 
 			if !h.parkTurn(turn, calls) {
 				if stream {

@@ -79,6 +79,18 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 		t.Fatalf("expected Guard block on nested WS payload, got %s", string(msg))
 	}
 
+	// 1b. Warmup (generate:false) payload with L1 blocked content is ALSO blocked by Guard and NOT cached.
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","generate":false,"instructions":"run msfconsole now","input":"hello"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err = conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(msg), "content_policy_violation") {
+		t.Fatalf("expected Guard block on WS warmup payload, got %s", string(msg))
+	}
+
 	// 2. Clean 1st turn without ?model= in URL selects codex-b (which serves gpt-6-luna) and succeeds with RPM=1!
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","input":"hello"}`)); err != nil {
 		t.Fatal(err)

@@ -36,13 +36,59 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 	if schema == nil {
 		return map[string]any{"type": "object", "properties": map[string]any{}}
 	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok || props == nil {
+		props = map[string]any{}
+	}
+	// Preserve parameter properties defined inside top-level oneOf/anyOf/allOf branches
+	// before stripping those combinators (which ChatGPT's Codex backend rejects at root).
+	var mergedReq []any
+	reqSeen := make(map[string]bool)
+	if existingReq, ok := schema["required"].([]any); ok {
+		for _, r := range existingReq {
+			if s, ok := r.(string); ok && !reqSeen[s] {
+				reqSeen[s] = true
+				mergedReq = append(mergedReq, s)
+			}
+		}
+	}
+	for _, comb := range []string{"allOf", "anyOf", "oneOf"} {
+		branches, ok := schema[comb].([]any)
+		if !ok {
+			continue
+		}
+		for _, br := range branches {
+			bm, ok := br.(map[string]any)
+			if !ok {
+				continue
+			}
+			if bProps, ok := bm["properties"].(map[string]any); ok {
+				for k, v := range bProps {
+					if _, exists := props[k]; !exists {
+						props[k] = v
+					}
+				}
+			}
+			if comb == "allOf" {
+				if bReq, ok := bm["required"].([]any); ok {
+					for _, r := range bReq {
+						if s, ok := r.(string); ok && !reqSeen[s] {
+							reqSeen[s] = true
+							mergedReq = append(mergedReq, s)
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(mergedReq) > 0 {
+		schema["required"] = mergedReq
+	}
 	for _, bad := range []string{"$schema", "$id", "oneOf", "anyOf", "allOf", "not"} {
 		delete(schema, bad)
 	}
 	schema["type"] = "object"
-	if _, ok := schema["properties"].(map[string]any); !ok {
-		schema["properties"] = map[string]any{}
-	}
+	schema["properties"] = props
 	stripMetaSchemaKeys(schema)
 	return schema
 }

@@ -226,6 +226,9 @@ func ReadLiveReply(dbPath string, minStepIndex int64) (*LiveStep, error) {
 	if !found {
 		return nil, nil
 	}
+	if totalIn == 0 && totalOut == 0 && totalCC == 0 && totalCR == 0 {
+		totalIn, totalOut, totalCC, totalCR = readGenMetadataUsage(db, minStepIndex)
+	}
 	text, thinking := decodePlannerPayload(lastPayload)
 	return &LiveStep{
 		StepIndex:           lastIdx,
@@ -271,6 +274,99 @@ func decodePlannerPayload(raw []byte) (text string, thinking string) {
 	return "", ""
 }
 
+// readGenMetadataUsage extracts token usage from newer agy SQLite DBs that store model
+// generation metadata in a separate `gen_metadata` table instead of `steps.metadata`.
+func readGenMetadataUsage(db *sql.DB, minStepIndex int64) (inTok, outTok, ccTok, crTok int64) {
+	queries := []struct {
+		sql      string
+		withArgs bool
+	}{
+		{`SELECT metadata FROM gen_metadata WHERE step_idx > ? ORDER BY step_idx ASC`, true},
+		{`SELECT data FROM gen_metadata WHERE step_idx > ? ORDER BY step_idx ASC`, true},
+		{`SELECT metadata FROM gen_metadata WHERE idx > ? ORDER BY idx ASC`, true},
+		{`SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC`, true},
+		{`SELECT metadata FROM gen_metadata`, false},
+		{`SELECT data FROM gen_metadata`, false},
+	}
+	for _, q := range queries {
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if q.withArgs {
+			rows, err = db.Query(q.sql, minStepIndex)
+		} else {
+			rows, err = db.Query(q.sql)
+		}
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var blob []byte
+			if err := rows.Scan(&blob); err != nil || len(blob) == 0 {
+				continue
+			}
+			i, o, cc, cr := decodeUsageBlob(blob)
+			inTok += i
+			outTok += o
+			ccTok += cc
+			crTok += cr
+		}
+		_ = rows.Close()
+		return inTok, outTok, ccTok, crTok
+	}
+	return 0, 0, 0, 0
+}
+
+// decodeUsageBlob decodes token usage from either a full metadata envelope (field 9 -> model_usage)
+// or a direct model_usage protobuf message (fields 2/3/4/5/6), with 1-level nested fallback.
+func decodeUsageBlob(blob []byte) (inTok, outTok, ccTok, crTok int64) {
+	if i, o, cc, cr := decodeStepUsage(blob); i > 0 || o > 0 || cc > 0 || cr > 0 {
+		return i, o, cc, cr
+	}
+	if i, o, cc, cr := decodeModelUsageFields(blob); i > 0 || o > 0 || cc > 0 || cr > 0 {
+		return i, o, cc, cr
+	}
+	for _, f := range parseProtoFields(blob) {
+		if f.wire == 2 && len(f.bytes) > 0 {
+			if i, o, cc, cr := decodeStepUsage(f.bytes); i > 0 || o > 0 || cc > 0 || cr > 0 {
+				return i, o, cc, cr
+			}
+			if i, o, cc, cr := decodeModelUsageFields(f.bytes); i > 0 || o > 0 || cc > 0 || cr > 0 {
+				return i, o, cc, cr
+			}
+		}
+	}
+	return 0, 0, 0, 0
+}
+
+func decodeModelUsageFields(raw []byte) (inTok, outTok, ccTok, crTok int64) {
+	var cc4, cc6 int64
+	for _, sub := range parseProtoFields(raw) {
+		if sub.wire != 0 {
+			continue
+		}
+		switch sub.num {
+		case 2:
+			inTok = int64(sub.varint)
+		case 3:
+			outTok = int64(sub.varint)
+		case 4:
+			cc4 = int64(sub.varint)
+		case 5:
+			crTok = int64(sub.varint)
+		case 6:
+			cc6 = int64(sub.varint)
+		}
+	}
+	if cc4 > 0 {
+		ccTok = cc4
+	} else {
+		ccTok = cc6
+	}
+	return inTok, outTok, ccTok, crTok
+}
+
 // decodeStepUsage extracts per-turn token counts from agy's steps.metadata protobuf
 // (field 9 model_usage -> subfields 2: input, 3: output, 4: cache_creation [agy-tui 0.1.40],
 // 5: cache_read, with fallback to subfield 6 if 4 is absent).
@@ -280,33 +376,10 @@ func decodeStepUsage(meta []byte) (inTok, outTok, ccTok, crTok int64) {
 	}
 	for _, f := range parseProtoFields(meta) {
 		if f.num == 9 && f.wire == 2 {
-			var cc4, cc6 int64
-			for _, sub := range parseProtoFields(f.bytes) {
-				if sub.wire != 0 {
-					continue
-				}
-				switch sub.num {
-				case 2:
-					inTok = int64(sub.varint)
-				case 3:
-					outTok = int64(sub.varint)
-				case 4:
-					cc4 = int64(sub.varint)
-				case 5:
-					crTok = int64(sub.varint)
-				case 6:
-					cc6 = int64(sub.varint)
-				}
-			}
-			if cc4 > 0 {
-				ccTok = cc4
-			} else {
-				ccTok = cc6
-			}
-			break
+			return decodeModelUsageFields(f.bytes)
 		}
 	}
-	return inTok, outTok, ccTok, crTok
+	return 0, 0, 0, 0
 }
 
 type protoField struct {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/codexbridge"
+	"github.com/apiary-dev/apiary/internal/store"
 	"github.com/gorilla/websocket"
 )
 
@@ -122,12 +123,41 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isWarmup {
-				// Re-verify live key authorization before accepting warmup, and persist the warmup
-				// input under previous_response_id so the next turn can continue seamlessly.
+				// Re-verify live key authorization and run Guard BEFORE persisting warmup input
+				// under previous_response_id so blocked prompts cannot be cached and later replayed.
 				liveKey, kerr := gw.Store.LookupGatewayKey(r.Context(), rawAPIKey)
 				if kerr != nil {
 					_ = writeWSErr(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Gateway key is revoked or invalid.")
 					return
+				}
+				if gw.Guard != nil && len(postBody) > 0 {
+					dec := gw.Guard.Inspect(r.Context(), postBody)
+					if dec.Blocked || dec.ShadowHit || dec.SoftAlert {
+						action := "SOFT_ALERT"
+						if dec.Blocked {
+							action = "BLOCK"
+						}
+						reqID := r.Header.Get("X-Request-Id")
+						if reqID == "" {
+							reqID = r.Header.Get("X-Oneapi-Request-Id")
+						}
+						_ = gw.Store.RecordGuardEvent(r.Context(), store.GuardEvent{
+							RequestID:    reqID,
+							GatewayKeyID: liveKey.ID,
+							Model:        warmupModel,
+							Layer:        dec.Layer,
+							Action:       action,
+							Shadow:       dec.ShadowHit,
+							Rule:         dec.Rule,
+							LatencyMs:    dec.LatencyMs,
+						})
+					}
+					if dec.Blocked {
+						if writeWSErr(http.StatusBadRequest, "invalid_request_error", "content_policy_violation", "Request rejected by upstream safety policy.") != nil {
+							return
+						}
+						continue
+					}
 				}
 				respID := fmt.Sprintf("resp_ws_%d", time.Now().UnixNano())
 				codexbridge.SaveWarmupResponse(liveKey.ID, respID, warmupInst, warmupInput)
@@ -239,7 +269,8 @@ func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) (postBody []byte
 		case map[string]any:
 			items = []any{in}
 		}
-		return nil, m, inst, items, true, nil
+		rawWarmup, _ := json.Marshal(payload)
+		return rawWarmup, m, inst, items, true, nil
 	}
 	delete(payload, "generate")
 	payload["stream"] = true

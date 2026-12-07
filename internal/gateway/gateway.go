@@ -1141,8 +1141,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		turnStart := time.Now()
 		tw := &telemetryResponseWriter{ResponseWriter: w, startedAt: turnStart}
 		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, tw)
-		// Honor the actual HTTP status written to the client (e.g. 502 from response translation).
-		if tw.statusCode > 0 {
+		// Honor the actual HTTP status written to the client (e.g. 502 from response translation),
+		// but preserve 499 (client disconnect / cancel) even if SSE headers (200) were already flushed.
+		if code != 499 && tw.statusCode > 0 {
 			code = tw.statusCode
 		}
 		latencyMs := time.Since(turnStart).Milliseconds()
@@ -1152,9 +1153,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		if isErr {
 			ttftMs = 0
 		}
-		// Normalize Codex, Grok and Agy input_tokens (which include cached_tokens) to non-cached
+		// Normalize Codex and Grok input_tokens (which include cached_tokens) to non-cached
 		// input tokens so TotalTokens = input + output + cc + cr and CacheHitRate match Claude Code.
-		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok || prov == provider.ProviderAgy) && turnCR > 0 && turnIn >= turnCR {
+		// Agy's SQLite usage already reports non-cached input tokens separately, so do not subtract turnCR.
+		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok) && turnCR > 0 && turnIn >= turnCR {
 			turnIn -= turnCR
 		}
 		r.Header.Del("X-Apiary-Session-Id")

@@ -12,7 +12,23 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 			"name": "run_sql",
 			"parameters": map[string]any{
 				"$schema": "https://json-schema.org/draft/2020-12/schema",
-				"oneOf":   []any{map[string]any{"type": "object"}},
+				"oneOf": []any{
+					map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"branch_param": map[string]any{"type": "integer"},
+						},
+					},
+				},
+				"allOf": []any{
+					map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"shared_id": map[string]any{"type": "string"},
+						},
+						"required": []any{"shared_id"},
+					},
+				},
 				"properties": map[string]any{
 					"query": map[string]any{"type": "string", "$id": "q"},
 				},
@@ -33,9 +49,22 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 	if _, has := params["oneOf"]; has {
 		t.Fatal("expected top-level oneOf stripped")
 	}
-	q := params["properties"].(map[string]any)["query"].(map[string]any)
+	if _, has := params["allOf"]; has {
+		t.Fatal("expected top-level allOf stripped")
+	}
+	props := params["properties"].(map[string]any)
+	q := props["query"].(map[string]any)
 	if _, has := q["$id"]; has {
 		t.Fatal("expected nested $id stripped")
+	}
+	if _, has := props["branch_param"]; !has {
+		t.Fatalf("expected oneOf branch property preserved, got %#v", props)
+	}
+	if _, has := props["shared_id"]; !has {
+		t.Fatalf("expected allOf branch property preserved, got %#v", props)
+	}
+	if req, ok := params["required"].([]any); !ok || len(req) != 1 || req[0] != "shared_id" {
+		t.Fatalf("expected allOf required preserved, got %#v", params["required"])
 	}
 
 	// Repair orphaned function_call_output, dangling function_call, item_reference and rs_/msg_ IDs.
