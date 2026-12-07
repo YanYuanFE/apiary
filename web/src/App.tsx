@@ -551,6 +551,8 @@ export function App() {
   const [resetNewEgress, setResetNewEgress] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
+  const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
+  const [refreshingAllUsage, setRefreshingAllUsage] = useState(false);
   const refreshSeqRef = useRef(0);
   const [authTargetId, setAuthTargetId] = useState<string | null>(null);
   const [authTargetProviderOverride, setAuthTargetProviderOverride] = useState<string | null>(null);
@@ -1471,6 +1473,68 @@ export function App() {
       setAuthError("网络请求失败，无法导入凭据。");
     } finally {
       setAuthBusy(false);
+    }
+  }
+
+  async function handleRefreshHiveUsage(id: string) {
+    if (refreshingUsageId === id) return;
+    setRefreshingUsageId(id);
+    try {
+      const res = await fetch(`/api/v1/hives/${encodeURIComponent(id)}/usage`, {
+        method: "POST",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        quota_5h_used_pct?: number;
+        quota_7d_used_pct?: number;
+        error?: string;
+      };
+      if (res.ok) {
+        const p5 = Number((data.quota_5h_used_pct ?? 0).toFixed(1));
+        const p7 = Number((data.quota_7d_used_pct ?? 0).toFixed(1));
+        toast.success(`实例 ${id} 配额已更新：5h ${p5}% / 7d ${p7}%`);
+        await refreshAll();
+      } else {
+        toast.error(data.error ?? "刷新用量失败。");
+      }
+    } catch {
+      toast.error("网络请求失败，无法刷新用量。");
+    } finally {
+      setRefreshingUsageId(null);
+    }
+  }
+
+  async function handleRefreshAllHiveUsage() {
+    if (refreshingAllUsage) return;
+    const targets = filteredHives.filter((h) => h.status === "READY");
+    if (targets.length === 0) {
+      toast.info("当前列表中没有处于 READY 状态的实例。");
+      return;
+    }
+    setRefreshingAllUsage(true);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      await Promise.all(
+        targets.map(async (h) => {
+          try {
+            const res = await fetch(`/api/v1/hives/${encodeURIComponent(h.id)}/usage`, {
+              method: "POST",
+            });
+            if (res.ok) okCount++;
+            else failCount++;
+          } catch {
+            failCount++;
+          }
+        }),
+      );
+      await refreshAll();
+      if (failCount === 0) {
+        toast.success(`已刷新 ${okCount} 个实例的实时用量`);
+      } else {
+        toast.warning(`已刷新 ${okCount} 个实例，${failCount} 个刷新失败`);
+      }
+    } finally {
+      setRefreshingAllUsage(false);
     }
   }
 
@@ -3145,6 +3209,16 @@ export function App() {
                     })}
                   </TabsList>
                 </Tabs>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={refreshingAllUsage}
+                  onClick={() => void handleRefreshAllHiveUsage()}
+                  title="向当前列表中的所有 READY 实例实时拉取最新 5h / 7d 配额用量"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingAllUsage ? "animate-spin" : ""}`} />
+                  {refreshingAllUsage ? "刷新中..." : "刷新全部用量"}
+                </Button>
               </div>
               <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
                 <Table>
@@ -3247,31 +3321,49 @@ export function App() {
                           const p7 = Math.min(100, Math.max(0, Number(h.quota_7d_used_pct) || 0));
                           const fmtPct = (v: number) => `${Number(v.toFixed(1))}%`;
                           return (
-                            <div className="flex min-w-[144px] flex-col gap-1.5">
-                              <div className="flex items-center gap-2 text-xs">
-                                <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">5h</span>
-                                <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
-                                  <div
-                                    className="h-full rounded-full bg-[var(--accent)]"
-                                    style={{ width: `${p5}%` }}
-                                  />
+                            <div className="flex items-center gap-2">
+                              <div className="flex min-w-[144px] flex-col gap-1.5">
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">5h</span>
+                                  <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
+                                    <div
+                                      className="h-full rounded-full bg-[var(--accent)]"
+                                      style={{ width: `${p5}%` }}
+                                    />
+                                  </div>
+                                  <span className="whitespace-nowrap font-mono text-[var(--foreground)]">
+                                    {fmtPct(p5)}
+                                  </span>
                                 </div>
-                                <span className="whitespace-nowrap font-mono text-[var(--foreground)]">
-                                  {fmtPct(p5)}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-2 text-xs">
-                                <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">7d</span>
-                                <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
-                                  <div
-                                    className="h-full rounded-full bg-[#0d9488]"
-                                    style={{ width: `${p7}%` }}
-                                  />
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="w-5 shrink-0 font-medium text-[var(--muted-foreground)]">7d</span>
+                                  <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-[var(--muted)]">
+                                    <div
+                                      className="h-full rounded-full bg-[#0d9488]"
+                                      style={{ width: `${p7}%` }}
+                                    />
+                                  </div>
+                                  <span className="whitespace-nowrap font-mono text-[var(--muted-foreground)]">
+                                    {fmtPct(p7)}
+                                  </span>
                                 </div>
-                                <span className="whitespace-nowrap font-mono text-[var(--muted-foreground)]">
-                                  {fmtPct(p7)}
-                                </span>
                               </div>
+                              {h.status !== "NEED_AUTH" && h.status !== "BANNED" && (
+                                <button
+                                  type="button"
+                                  disabled={refreshingUsageId === h.id || refreshingAllUsage}
+                                  onClick={() => void handleRefreshHiveUsage(h.id)}
+                                  title="刷新实时配额用量"
+                                  aria-label={`刷新 ${h.id} 用量`}
+                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-40"
+                                >
+                                  <RefreshCw
+                                    className={`h-3.5 w-3.5 ${
+                                      refreshingUsageId === h.id ? "animate-spin text-[var(--accent)]" : ""
+                                    }`}
+                                  />
+                                </button>
+                              )}
                             </div>
                           );
                         })()}

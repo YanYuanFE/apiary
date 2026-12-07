@@ -515,6 +515,55 @@ func main() {
 					loadTracker.Signal()
 					eventBus.Broadcast("refresh")
 				}
+				// Periodically refresh real-time quota usage for READY non-container hives
+				// (first run at ~30s after startup, then every 10 minutes) so 5h/7d percentages
+				// and per-pool exhaustion stay accurate even when upstream headers omit them.
+				if ticks%20 == 1 {
+					go func() {
+						rctx, rcancel := context.WithTimeout(bgCtx, 2*time.Minute)
+						defer rcancel()
+						accs, aerr := st.ListHiveAccounts(rctx, "")
+						if aerr != nil {
+							return
+						}
+						updated := false
+						for _, a := range accs {
+							if rctx.Err() != nil {
+								break
+							}
+							if a.Status != hive.StatusReady || provider.UsesContainer(a.Provider) {
+								continue
+							}
+							sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
+							wClient, cerr := waitForWorkerUnixClient(rctx, sockPath, 3*time.Second)
+							if cerr != nil {
+								continue
+							}
+							uCtx, uCancel := context.WithTimeout(rctx, 20*time.Second)
+							uReq, _ := http.NewRequestWithContext(uCtx, http.MethodGet, "http://worker/_internal/usage", nil)
+							uResp, uErr := wClient.Do(uReq)
+							if uErr != nil {
+								uCancel()
+								continue
+							}
+							uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
+							uResp.Body.Close()
+							uCancel()
+							if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
+								continue
+							}
+							var rep provider.UsageReport
+							if json.Unmarshal(uBody, &rep) == nil && rep.UsageScope == "full" {
+								if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
+									updated = true
+								}
+							}
+						}
+						if updated {
+							eventBus.Broadcast("refresh")
+						}
+					}()
+				}
 				if ticks%120 == 0 {
 					_, _ = st.PruneOldLogs(bgCtx, 30*24*time.Hour)
 				}
