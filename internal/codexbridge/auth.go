@@ -23,7 +23,7 @@ const (
 	DefaultIssuer       = "https://auth.openai.com"
 	DefaultCodexBase    = "https://chatgpt.com/backend-api/codex"
 	DefaultCodexClient  = "app_EMoamEEZ73f0CkXaXp7hrann"
-	DefaultCodexVersion = "0.166.0"
+	DefaultCodexVersion = "0.169.1"
 	refreshMargin       = 3 * time.Minute
 )
 

@@ -1702,6 +1702,16 @@ func main() {
 			}
 			client, cerr := waitForWorkerUnixClient(r.Context(), sockPath, 30*time.Second)
 			if cerr != nil {
+				if acc.Provider == provider.ProviderCodex {
+					writeJSON(w, http.StatusBadGateway, map[string]any{
+						"id":       accountID,
+						"provider": acc.Provider,
+						"source":   "error",
+						"error":    cerr.Error(),
+						"models":   []provider.ModelOption{},
+					})
+					return
+				}
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":       accountID,
 					"provider": acc.Provider,
@@ -1718,6 +1728,16 @@ func main() {
 			mreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://worker/_internal/models"+q, nil)
 			mresp, merr := client.Do(mreq)
 			if merr != nil {
+				if acc.Provider == provider.ProviderCodex {
+					writeJSON(w, http.StatusBadGateway, map[string]any{
+						"id":       accountID,
+						"provider": acc.Provider,
+						"source":   "error",
+						"error":    merr.Error(),
+						"models":   []provider.ModelOption{},
+					})
+					return
+				}
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":       accountID,
 					"provider": acc.Provider,
@@ -1733,7 +1753,34 @@ func main() {
 				Source string                 `json:"source"`
 				Error  string                 `json:"error"`
 			}
-			if derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed); derr != nil || len(parsed.Models) == 0 {
+			derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed)
+			if mresp.StatusCode == http.StatusUnauthorized {
+				_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "models_probe", `{"reason":"models_401"}`)
+				eventBus.Broadcast("refresh")
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"id":       accountID,
+					"provider": acc.Provider,
+					"source":   "error",
+					"error":    parsed.Error,
+					"models":   []provider.ModelOption{},
+				})
+				return
+			}
+			if derr != nil || len(parsed.Models) == 0 {
+				if acc.Provider == provider.ProviderCodex {
+					errMsg := parsed.Error
+					if errMsg == "" && derr != nil {
+						errMsg = derr.Error()
+					}
+					writeJSON(w, http.StatusBadGateway, map[string]any{
+						"id":       accountID,
+						"provider": acc.Provider,
+						"source":   "error",
+						"error":    errMsg,
+						"models":   []provider.ModelOption{},
+					})
+					return
+				}
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":       accountID,
 					"provider": acc.Provider,

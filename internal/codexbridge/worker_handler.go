@@ -72,16 +72,24 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
-	models, err := h.fetchModels(r.Context(), forceRefresh)
+	models, statusCode, err := h.fetchModels(r.Context(), forceRefresh)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil || len(models) == 0 {
 		errMsg := ""
 		if err != nil {
 			errMsg = err.Error()
+		} else {
+			errMsg = "codex backend returned no models"
+		}
+		// Match Magpie's codex_models.go: never substitute a hardcoded static fallback list
+		// when live Codex model discovery fails (different ChatGPT plans expose different models,
+		// and a 401 token_expired must surface clearly instead of pretending to be healthy).
+		if statusCode == http.StatusUnauthorized {
+			w.WriteHeader(http.StatusUnauthorized)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"models": provider.BuiltinModels(provider.ProviderCodex),
-			"source": "fallback",
+			"models": []provider.ModelOption{},
+			"source": "error",
 			"error":  errMsg,
 		})
 		return
@@ -92,38 +100,53 @@ func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, error) {
+func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, int, error) {
 	h.modelsMu.Lock()
 	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
 		out := append([]provider.ModelOption(nil), h.cachedModels...)
 		h.modelsMu.Unlock()
-		return out, nil
+		return out, http.StatusOK, nil
 	}
 	h.modelsMu.Unlock()
 
-	tok, accountID, err := h.tm.Token(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+h.cfg.CodexVersion, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	if accountID != "" {
-		req.Header.Set("chatgpt-account-id", accountID)
-	}
-	req.Header.Set("Accept", "application/json")
-	ApplyClientHeaders(req.Header, h.cfg.CodexVersion, h.cfg.ClientKind)
+	doFetch := func(forceTokenRefresh bool) ([]byte, int, error) {
+		tok, accountID, err := h.tm.Token(ctx, forceTokenRefresh)
+		if err != nil {
+			return nil, http.StatusUnauthorized, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+h.cfg.CodexVersion, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if accountID != "" {
+			req.Header.Set("chatgpt-account-id", accountID)
+		}
+		req.Header.Set("Accept", "application/json")
+		ApplyClientHeaders(req.Header, h.cfg.CodexVersion, h.cfg.ClientKind)
 
-	resp, err := h.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
+		resp, err := h.cfg.HTTPClient.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return body, resp.StatusCode, nil
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("codex models HTTP %d", resp.StatusCode)
+
+	body, statusCode, err := doFetch(false)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	// If the cached access_token just expired (401), force one OAuth refresh before failing.
+	if statusCode == http.StatusUnauthorized {
+		body, statusCode, err = doFetch(true)
+		if err != nil {
+			return nil, http.StatusUnauthorized, err
+		}
+	}
+	if statusCode != http.StatusOK {
+		return nil, statusCode, fmt.Errorf("codex models HTTP %d", statusCode)
 	}
 
 	var parsed struct {
@@ -137,7 +160,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, err
+		return nil, http.StatusBadGateway, err
 	}
 
 	var models []provider.ModelOption
@@ -169,7 +192,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		h.basePrompts[k] = v
 	}
 	h.modelsMu.Unlock()
-	return models, nil
+	return models, http.StatusOK, nil
 }
 
 func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) string {
@@ -182,7 +205,7 @@ func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) s
 	}
 	if empty {
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = h.fetchModels(mctx, false)
+		_, _, _ = h.fetchModels(mctx, false)
 		cancel()
 		h.modelsMu.Lock()
 		s = h.basePrompts[model]
