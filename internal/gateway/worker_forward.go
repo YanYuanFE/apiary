@@ -269,6 +269,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				modelForReply = reqMeta.Model
 			}
 			TranslateUpstreamResponse(ctx, fromProto, toProto, modelForReply, clientStream, resp, w, onParked, onUsage, onQuota)
+			if ctx.Err() != nil {
+				return 499, false
+			}
 			return resp.StatusCode, false
 		}
 

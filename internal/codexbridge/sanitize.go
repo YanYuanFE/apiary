@@ -77,6 +77,16 @@ func sanitizeCodexInputCalls(items []any) []any {
 			continue
 		}
 		typ, _ := m["type"].(string)
+		// Drop item_reference entries and strip server-side rs_/msg_ IDs that ChatGPT's
+		// store=false backend rejects with 404 "Item with id '...' not found".
+		if typ == "item_reference" {
+			continue
+		}
+		if id, ok := m["id"].(string); ok {
+			if strings.HasPrefix(id, "rs_") || strings.HasPrefix(id, "msg_") || strings.HasPrefix(id, "fc_") {
+				delete(m, "id")
+			}
+		}
 		cid, _ := m["call_id"].(string)
 		cid = strings.TrimSpace(cid)
 		switch typ {
@@ -107,6 +117,16 @@ func sanitizeCodexInputCalls(items []any) []any {
 			continue
 		}
 		typ, _ := m["type"].(string)
+		// Drop item_reference entries and strip server-side rs_/msg_ IDs that ChatGPT's
+		// store=false backend rejects with 404 "Item with id '...' not found".
+		if typ == "item_reference" {
+			continue
+		}
+		if id, ok := m["id"].(string); ok {
+			if strings.HasPrefix(id, "rs_") || strings.HasPrefix(id, "msg_") || strings.HasPrefix(id, "fc_") {
+				delete(m, "id")
+			}
+		}
 		cid, _ := m["call_id"].(string)
 		cid = strings.TrimSpace(cid)
 		switch typ {

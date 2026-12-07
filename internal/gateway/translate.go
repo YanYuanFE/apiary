@@ -765,6 +765,10 @@ func TranslateUpstreamResponse(
 		}
 	}
 	flushEvent()
+	if ctx.Err() != nil {
+		// Caller disconnected/cancelled: do not synthesize a 502 upstream failure or penalize healthy accounts.
+		return
+	}
 	if err := scanner.Err(); err != nil && c.failedMsg == "" {
 		c.failedMsg = "upstream stream severed: " + err.Error()
 	}

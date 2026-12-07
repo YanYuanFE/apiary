@@ -46,4 +46,10 @@ func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
 	if !ok || dur != 30*time.Second {
 		t.Fatalf("post-success 502: got %v, want 30s", dur)
 	}
+
+	// 4. 402 Payment Required (e.g. Grok exhausted balance) rests for 30m.
+	dur, ok = tr.RecordFailure("acc-grok", "default", http.StatusPaymentRequired, cur)
+	if !ok || dur != 30*time.Minute {
+		t.Fatalf("402 payment required: got dur=%v ok=%v, want 30m", dur, ok)
+	}
 }

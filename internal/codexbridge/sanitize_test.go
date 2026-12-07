@@ -38,15 +38,19 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 		t.Fatal("expected nested $id stripped")
 	}
 
-	// Repair orphaned function_call_output and dangling function_call before next user turn.
+	// Repair orphaned function_call_output, dangling function_call, item_reference and rs_/msg_ IDs.
 	items := []any{
+		map[string]any{"type": "item_reference", "id": "rs_ref_1"},
 		map[string]any{"type": "function_call_output", "call_id": "orphan_1", "output": "stale"},
-		map[string]any{"type": "function_call", "call_id": "call_dangling", "name": "ls"},
-		map[string]any{"type": "message", "role": "user", "content": "continue"},
+		map[string]any{"type": "function_call", "id": "fc_123", "call_id": "call_dangling", "name": "ls"},
+		map[string]any{"type": "message", "id": "rs_chatcmpl-abc_0", "role": "user", "content": "continue"},
 	}
 	repaired := sanitizeCodexInputCalls(items)
 	if len(repaired) != 3 {
 		t.Fatalf("expected 3 repaired items (call + synthetic output + user), got %d: %#v", len(repaired), repaired)
+	}
+	if _, hasID := repaired[2].(map[string]any)["id"]; hasID {
+		t.Fatalf("expected rs_ item id stripped for store=false backend, got %#v", repaired[2])
 	}
 	if repaired[0].(map[string]any)["call_id"] != "call_dangling" {
 		t.Fatalf("expected orphan dropped and call_dangling first, got %#v", repaired[0])

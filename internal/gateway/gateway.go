@@ -1227,7 +1227,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				ErrorMessage:        errMsg,
 			})
 		}
-		if gw.OnUpstreamStatus != nil {
+		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499).
+		if gw.OnUpstreamStatus != nil && code != 499 && r.Context().Err() == nil {
 			statusForPolicy := code
 			if isErr && code < 400 {
 				lowErr := strings.ToLower(errCode + " " + errMsg)

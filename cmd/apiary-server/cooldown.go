@@ -9,6 +9,7 @@ import (
 
 const (
 	overloadCooldownDuration = 30 * time.Second
+	creditExhaustedCooldown  = 30 * time.Minute
 	errorCooldownBase        = 30 * time.Second
 	errorCooldownMax         = 5 * time.Minute
 	backoffForgetAfter       = 30 * time.Minute
@@ -90,6 +91,20 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 	}
 
 	switch statusCode {
+	case http.StatusPaymentRequired:
+		// Out-of-credit / exhausted usage balance (e.g. Grok 402): rest 30m (Magpie creditRest)
+		// so healthy sibling accounts take traffic immediately.
+		until := now.Add(creditExhaustedCooldown)
+		if e == nil {
+			t.entries[key] = &cooldownEntry{until: until, updated: now}
+			return creditExhaustedCooldown, true
+		}
+		e.updated = now
+		if until.After(e.until) {
+			e.until = until
+		}
+		return e.until.Sub(now), true
+
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
 		// Overload / rate-limit: fixed short rest, never climbs backoff ladder.
 		until := now.Add(overloadCooldownDuration)
