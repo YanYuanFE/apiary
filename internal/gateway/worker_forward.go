@@ -251,6 +251,25 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				if json.Unmarshal([]byte(rawQuota), &rep) == nil {
 					onQuota(&rep)
 				}
+			} else if seat.Provider == provider.ProviderAgy && resp.StatusCode == http.StatusTooManyRequests {
+				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+					if secs, perr := strconv.Atoi(ra); perr == nil && secs >= 300 {
+						modelForPool := strippedModel
+						if modelForPool == "" {
+							modelForPool = reqMeta.Model
+						}
+						poolName := provider.ModelPool(seat.Provider, modelForPool)
+						onQuota(&provider.UsageReport{
+							UsageScope: "partial",
+							Windows: []provider.UsageWindow{{
+								Name:        poolName,
+								Pool:        poolName,
+								Utilization: 100,
+								ResetsAt:    time.Now().UTC().Add(time.Duration(secs) * time.Second).Format(time.RFC3339),
+							}},
+						})
+					}
+				}
 			}
 		}
 

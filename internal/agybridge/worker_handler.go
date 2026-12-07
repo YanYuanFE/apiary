@@ -950,10 +950,37 @@ func (h *WorkerHandler) driveTurnLoop(
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	flusher, _ := w.(http.Flusher)
-	if stream {
+	streamStarted := false
+	ensureStreamStarted := func() {
+		if !stream || streamStarted {
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
+		streamStarted = true
+	}
+
+	writeScreenErr := func(se *agyScreenError) {
+		if !streamStarted {
+			if se.RetryAfterSeconds > 0 {
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", se.RetryAfterSeconds))
+			}
+			writeErr(w, se.Status, se.ErrType, se.ErrCode, se.Message)
+			return
+		}
+		errPayload, _ := json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    se.ErrType,
+				"code":    se.ErrCode,
+				"message": se.Message,
+			},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 
 	ticker := time.NewTicker(livePollPeriod)
@@ -971,6 +998,7 @@ func (h *WorkerHandler) driveTurnLoop(
 		if !stream {
 			return
 		}
+		ensureStreamStarted()
 		chunk := map[string]any{
 			"id":      chatID,
 			"object":  "chat.completion.chunk",
@@ -1155,6 +1183,17 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			goto done
 		case <-ticker.C:
+			// Fail fast on agy terminal warning notices (e.g. "⚠ ... Third-party quota reached ... Resets in ...")
+			// so the caller gets an immediate 429/403/400/503 instead of hanging until 60s/300s timeout.
+			if turn.sentText == "" && turn.sentThink == "" {
+				turn.screenMu.Lock()
+				rawScreen := turn.screenBuf.String()
+				turn.screenMu.Unlock()
+				if se := detectAgyScreenNotice(rawScreen); se != nil {
+					writeScreenErr(se)
+					return
+				}
+			}
 			p := resolveOwnDB()
 			if p == "" || !turn.baseKnown {
 				continue
@@ -1183,18 +1222,18 @@ func (h *WorkerHandler) driveTurnLoop(
 done:
 	if exitedAbnormal {
 		turn.screenMu.Lock()
-		snippet := summarizePTYOutput(turn.screenBuf.String())
+		rawScreen := turn.screenBuf.String()
 		turn.screenMu.Unlock()
+		if se := detectAgyScreenNotice(rawScreen); se != nil {
+			writeScreenErr(se)
+			return
+		}
+		snippet := summarizePTYOutput(rawScreen)
 		msg := "agy process exited before producing a reply"
 		if snippet != "" {
 			msg += ": " + snippet
 		}
-		if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
-		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
-			turn.onCompleted(uuid, turn.sentText)
-		}
-	}
-	if stream {
+		if streamStarted {
 			errPayload, _ := json.Marshal(map[string]any{
 				"type": "error",
 				"error": map[string]any{
