@@ -61,6 +61,7 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error) {
 	var data struct {
 		RateLimit *struct {
+			Allowed         *bool       `json:"allowed"`
 			PrimaryWindow   *whamWindow `json:"primary_window"`
 			SecondaryWindow *whamWindow `json:"secondary_window"`
 		} `json:"rate_limit"`
@@ -91,6 +92,16 @@ func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error
 		}
 		if w := data.RateLimit.SecondaryWindow; w != nil {
 			addWhamWindow(rep, "Current week", "7d", w, now)
+		}
+		// Match Magpie's codexAtLimit: when the backend explicitly says rate_limit.allowed=true,
+		// the account is still allowed to serve turns even if a window reads 100%.
+		if data.RateLimit.Allowed != nil && *data.RateLimit.Allowed {
+			if rep.Quota5hUsedPct >= 100 {
+				rep.Quota5hUsedPct = 99.9
+			}
+			if rep.Quota7dUsedPct >= 100 {
+				rep.Quota7dUsedPct = 99.9
+			}
 		}
 	}
 	return rep, nil

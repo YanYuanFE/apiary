@@ -688,6 +688,13 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 				}
 			}
 		}
+		if prov == provider.ProviderCodex {
+			if rep.HasCredits || rep.Unlimited {
+				limits["meta:extra_usage"] = "1"
+			} else if isFull || (rep.CreditsBalance != "" && rep.CreditsBalance == "0") {
+				delete(limits, "meta:extra_usage")
+			}
+		}
 	}
 
 	encodedFam, _ := json.Marshal(limits)

@@ -807,10 +807,15 @@ func main() {
 					cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
 				}
 				var famMap, exhaustedPools map[string]time.Time
+				extraUsageEnabled := false
 				if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
 					var rawFam map[string]string
 					if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil && len(rawFam) > 0 {
 						for fam, ts := range rawFam {
+							if fam == "meta:extra_usage" {
+								extraUsageEnabled = ts == "1"
+								continue
+							}
 							t, err := time.Parse(time.RFC3339, ts)
 							if err != nil {
 								continue
@@ -862,6 +867,7 @@ func main() {
 					ExtraModels:       extraIDs,
 					DeniedModels:      deniedModels,
 					KnownGatedModels:  knownGatedByGroup[a.GroupID],
+					ExtraUsageEnabled: extraUsageEnabled,
 				})
 			}
 			return seats, nil

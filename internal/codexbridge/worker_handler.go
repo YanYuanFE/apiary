@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/google/uuid"
 )
 
 // WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
@@ -264,9 +265,40 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(string(errBody)), "invalid_encrypted_content") {
+			if strippedBody, stripped := stripAllEncryptedContentFromBody(prepared.body); stripped {
+				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, prepared.cacheKey, r.Header.Get("version"), false)
+				if rerr == nil {
+					defer retryResp.Body.Close()
+					if quota := ParseCodexLimitHeaders(retryResp.Header, time.Now().UTC()); quota != nil {
+						if qb, err := json.Marshal(quota); err == nil {
+							w.Header().Set("X-Apiary-Quota", string(qb))
+						}
+					}
+					if retryResp.StatusCode >= 400 {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(retryResp.StatusCode)
+						_, _ = io.Copy(w, io.LimitReader(retryResp.Body, 2<<20))
+						return
+					}
+					saveTurn := func(completedPayload []byte) {
+						if respID, outItems := extractCompletedResponse(completedPayload); respID != "" {
+							sharedPrevResponses.Save(scopeKey, respID, prepared.instructions, prepared.inputItems, outItems, time.Now())
+						}
+					}
+					if prepared.clientStream {
+						h.relaySSE(r.Context(), w, retryResp, saveTurn)
+						return
+					}
+					h.aggregateSSEToJSON(w, retryResp, saveTurn)
+					return
+				}
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+		_, _ = w.Write(errBody)
 		return
 	}
 
@@ -403,6 +435,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	}
 	inputSlice = sanitizeCodexInputCalls(inputSlice)
 	m["input"] = inputSlice
+	sanitizeCodexEncryptedContent(m, false)
 	if tools, ok := m["tools"].([]any); ok {
 		if filtered := sanitizeCodexTools(tools); len(filtered) == 0 {
 			delete(m, "tools")
@@ -462,12 +495,14 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, c
 		ver = strings.TrimSpace(clientVer)
 	}
 	req.Header.Set("version", ver)
+	req.Header.Set("x-client-request-id", uuid.NewString())
 	ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
 	if cacheKey != "" {
 		// ChatGPT backend locates prompt cache by session-id / thread-id headers (not underscored).
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
 	}
+	applyCodexZstdBody(req, body)
 	return h.cfg.HTTPClient.Do(req)
 }
 

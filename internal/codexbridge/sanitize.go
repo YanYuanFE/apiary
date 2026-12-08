@@ -1,6 +1,8 @@
 package codexbridge
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -222,4 +224,100 @@ func sanitizeCodexInputCalls(items []any) []any {
 		})
 	}
 	return out
+}
+
+// sanitizeCodexEncryptedContent matches Magpie's codex_backend.go encrypted_content hygiene:
+//   - Drops unsupported "output.encrypted_content" from top-level include.
+//   - Strips encrypted_content from non-reasoning items (messages, tool calls, content parts).
+//   - When stripAll is true (e.g. after 400 invalid_encrypted_content on cross-account failover),
+//     also strips encrypted_content from reasoning items and drops empty reasoning stubs.
+func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
+	if m == nil {
+		return false
+	}
+	changed := false
+	if inc, ok := m["include"].([]any); ok {
+		kept := make([]any, 0, len(inc))
+		for _, v := range inc {
+			if s, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(s), "output.encrypted_content") {
+				changed = true
+				continue
+			}
+			kept = append(kept, v)
+		}
+		if len(kept) == 0 {
+			delete(m, "include")
+		} else {
+			m["include"] = kept
+		}
+	}
+	items, ok := m["input"].([]any)
+	if !ok {
+		return changed
+	}
+	cleaned := make([]any, 0, len(items))
+	for _, raw := range items {
+		it, ok := raw.(map[string]any)
+		if !ok {
+			cleaned = append(cleaned, raw)
+			continue
+		}
+		typ, _ := it["type"].(string)
+		if _, hasEnc := it["encrypted_content"]; hasEnc {
+			if stripAll || typ != "reasoning" {
+				delete(it, "encrypted_content")
+				changed = true
+			}
+		}
+		if parts, ok := it["content"].([]any); ok {
+			keptParts := make([]any, 0, len(parts))
+			for _, pr := range parts {
+				pm, ok := pr.(map[string]any)
+				if !ok {
+					keptParts = append(keptParts, pr)
+					continue
+				}
+				if pt, _ := pm["type"].(string); pt == "encrypted_content" {
+					changed = true
+					continue
+				}
+				if _, hasEnc := pm["encrypted_content"]; hasEnc {
+					delete(pm, "encrypted_content")
+					changed = true
+				}
+				keptParts = append(keptParts, pm)
+			}
+			it["content"] = keptParts
+		}
+		if stripAll && typ == "reasoning" {
+			summary, _ := it["summary"].([]any)
+			content, _ := it["content"].([]any)
+			if len(summary) == 0 && len(content) == 0 {
+				changed = true
+				continue
+			}
+		}
+		cleaned = append(cleaned, it)
+	}
+	m["input"] = cleaned
+	return changed
+}
+
+// stripAllEncryptedContentFromBody removes all encrypted_content fields from a prepared
+// Codex /responses JSON payload for one-shot recovery after 400 invalid_encrypted_content.
+func stripAllEncryptedContentFromBody(body []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return nil, false
+	}
+	if !sanitizeCodexEncryptedContent(m, true) {
+		return nil, false
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }

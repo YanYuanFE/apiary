@@ -306,7 +306,8 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if fromProto != toProto && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
-				if strings.HasPrefix(lk, "x-apiary-") || lk == "content-type" || lk == "content-length" {
+				if strings.HasPrefix(lk, "x-apiary-") || lk == "content-type" || lk == "content-length" ||
+					lk == "x-codex-turn-state" || lk == "x-openai-codex-luna-reserve" {
 					continue
 				}
 				for _, v := range vals {
@@ -325,8 +326,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 
 		for k, vals := range resp.Header {
-			// Strip all internal X-Apiary-* metadata headers before writing to external callers.
-			if strings.HasPrefix(strings.ToLower(k), "x-apiary-") {
+			// Strip internal X-Apiary-* and account-bound Codex routing headers before writing to external callers.
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "x-apiary-") || lk == "x-codex-turn-state" || lk == "x-openai-codex-luna-reserve" {
 				continue
 			}
 			for _, v := range vals {
