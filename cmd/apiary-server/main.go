@@ -1030,13 +1030,16 @@ func main() {
 				ActiveRequests   int      `json:"active_requests"`
 				ParkedRequests   int      `json:"parked_requests"`
 				DiscoveredModels []string `json:"discovered_models"`
+				PlanType         string   `json:"plan_type,omitempty"`
 			}
 			respItems := make([]hiveListItem, 0, len(items))
 			for _, it := range items {
 				act, prk := loadTracker.Counts(it.ID)
 				discovered := []string{}
+				planType := ""
+				volDir := resolveVolumeDir(it)
 				if it.Provider == provider.ProviderClaudeCode {
-					vm := provider.DiscoverClaudeVolume(resolveVolumeDir(it))
+					vm := provider.DiscoverClaudeVolume(volDir)
 					if it.Email == "" && vm.Email != "" {
 						it.Email = vm.Email
 					}
@@ -1046,6 +1049,13 @@ func main() {
 							discovered = append(discovered, xm.ID)
 						}
 					}
+				} else if it.Provider == provider.ProviderCodex {
+					if creds, cerr := codexbridge.LoadCredentials(volDir); cerr == nil && creds != nil {
+						if it.Email == "" && creds.Email != "" {
+							it.Email = creds.Email
+						}
+						planType = strings.TrimSpace(creds.Plan)
+					}
 				}
 				respItems = append(respItems, hiveListItem{
 					HiveAccount:      it,
@@ -1053,6 +1063,7 @@ func main() {
 					ActiveRequests:   act,
 					ParkedRequests:   prk,
 					DiscoveredModels: discovered,
+					PlanType:         planType,
 				})
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"items": respItems})

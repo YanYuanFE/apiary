@@ -114,6 +114,7 @@ interface HiveAccount {
   container_running?: boolean;
   active_requests?: number;
   parked_requests?: number;
+  plan_type?: string;
 }
 
 interface ModelOption {
@@ -161,6 +162,69 @@ function providerLabel(provider: string): string {
     default:
       return provider;
   }
+}
+
+function planBadgeMeta(planType?: string): { label: string; className: string } | null {
+  const raw = (planType || "").trim().toLowerCase();
+  if (!raw) return null;
+  if (raw === "pro") {
+    return {
+      label: "Pro",
+      className: "border-violet-500/30 bg-violet-500/10 text-violet-700",
+    };
+  }
+  if (raw === "prolite") {
+    return {
+      label: "Pro Lite",
+      className: "border-indigo-500/30 bg-indigo-500/10 text-indigo-700",
+    };
+  }
+  if (raw === "promax") {
+    return {
+      label: "Pro Max",
+      className: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700",
+    };
+  }
+  if (raw === "plus") {
+    return {
+      label: "Plus",
+      className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700",
+    };
+  }
+  if (raw === "free") {
+    return {
+      label: "Free",
+      className: "border-[var(--border)] bg-[var(--muted)]/60 text-[var(--muted-foreground)]",
+    };
+  }
+  if (raw === "go") {
+    return {
+      label: "Go",
+      className: "border-sky-500/30 bg-sky-500/10 text-sky-700",
+    };
+  }
+  if (raw === "team" || raw === "business" || raw.includes("business")) {
+    return {
+      label: raw === "team" ? "Team" : "Business",
+      className: "border-blue-500/30 bg-blue-500/10 text-blue-700",
+    };
+  }
+  if (raw.startsWith("enterprise") || raw === "ent26") {
+    return {
+      label: "Enterprise",
+      className: "border-blue-500/30 bg-blue-500/10 text-blue-700",
+    };
+  }
+  if (raw.startsWith("edu")) {
+    return {
+      label: "Edu",
+      className: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700",
+    };
+  }
+  return {
+    label: planType!.trim(),
+    className: "border-[var(--border)] bg-[var(--muted)]/60 text-[var(--muted-foreground)]",
+  };
 }
 
 function normalizeModelIdClient(raw: string): string {
@@ -3245,8 +3309,20 @@ export function App() {
                     <TableRow key={h.id}>
                       <TableCell>
                         <div className="font-mono text-[13px] font-medium">{h.id}</div>
-                        <div className="text-[11px] text-[var(--muted-foreground)]">
-                          {providerLabel(h.provider)}
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--muted-foreground)]">
+                          <span>{providerLabel(h.provider)}</span>
+                          {(() => {
+                            const meta = planBadgeMeta(h.plan_type);
+                            if (!meta) return null;
+                            return (
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0 text-[10px] font-medium leading-4 ${meta.className}`}
+                                title={`订阅套餐: ${h.plan_type}`}
+                              >
+                                {meta.label}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -3298,16 +3374,16 @@ export function App() {
                         </button>
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-2 whitespace-nowrap">
+                        <div className="flex flex-col items-start gap-1 whitespace-nowrap">
                           <Badge variant={statusVariant(h.status)}>{statusLabel(h.status)}</Badge>
                           {h.container_running ? (
-                            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-emerald-700">
+                            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-emerald-700">
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
                               {h.provider === "claude_code" ? "容器运行中" : "进程运行中"}
                             </span>
                           ) : (
                             h.status === "READY" && (
-                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[13px] text-amber-700">
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-amber-700">
                                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
                                 {h.provider === "claude_code" ? "容器离线" : "未运行"}
                               </span>
