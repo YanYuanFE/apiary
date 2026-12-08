@@ -130,3 +130,26 @@ func TestPeekSSEBeforeCommitOverloadedAfterReasoning(t *testing.T) {
 		t.Fatalf("status = %d, want 529", res.status)
 	}
 }
+
+func TestPeekSSEBeforeCommitIgnoresCodexAndMetadataLeadEvents(t *testing.T) {
+	stream := strings.Join([]string{
+		"event: codex.rate_limits",
+		`data: {"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":87,"window_minutes":10080}}}`,
+		"",
+		"event: response.metadata",
+		`data: {"type":"response.metadata","request_id":"req_1"}`,
+		"",
+		"event: response.created",
+		`data: {"type":"response.created","response":{"id":"resp_5","status":"in_progress"}}`,
+		"",
+		"event: response.failed",
+		`data: {"type":"response.failed","response":{"id":"resp_5","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`,
+		"",
+		"",
+	}, "\n")
+
+	res := peekSSEBeforeCommit(strings.NewReader(stream))
+	if !res.failed || res.status != 529 {
+		t.Fatalf("expected failed=true status=529 after codex.rate_limits + response.metadata, got failed=%v status=%d", res.failed, res.status)
+	}
+}

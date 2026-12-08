@@ -203,6 +203,12 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if gk := strings.TrimSpace(origReq.Header.Get("X-Apiary-Gateway-Key-Id")); gk != "" {
 			req.Header.Set("X-Apiary-Gateway-Key-Id", gk)
 		}
+		if v := strings.TrimSpace(origReq.Header.Get("version")); v != "" {
+			req.Header.Set("version", v)
+		}
+		if cs := firstNonEmpty(origReq.Header.Get("Session-Id"), origReq.Header.Get("session-id"), origReq.Header.Get("session_id")); cs != "" {
+			req.Header.Set("Session-Id", cs)
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -221,30 +227,11 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 		defer resp.Body.Close()
 
-		// 429 / 529 / 503 are retryable on another Hive Pod; 400 safety policy is NEVER retried.
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529 {
-			return resp.StatusCode, true
-		}
-
 		onParked := getParkedCallback(ctx)
 		onUsage := getUsageCallback(ctx)
 		onQuota := getQuotaCallback(ctx)
-		if onParked != nil {
-			respSid := strings.TrimSpace(resp.Header.Get("X-Apiary-Session-Id"))
-			if rawIDs := strings.TrimSpace(resp.Header.Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
-				for _, cid := range strings.Split(rawIDs, ",") {
-					if cid = strings.TrimSpace(cid); cid != "" {
-						onParked(cid, respSid)
-					}
-				}
-			}
-		}
-		if onUsage != nil {
-			if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
-				inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
-				onUsage(inTok, outTok, ccTok, crTok)
-			}
-		}
+		// Always extract quota metadata BEFORE early-returning on 429/503/529 so 429
+		// responses still persist real reset_at / exhausted pool windows.
 		if onQuota != nil {
 			if rawQuota := strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")); rawQuota != "" {
 				var rep provider.UsageReport
@@ -273,33 +260,60 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
+		// Retryable per-account or upstream failures before any response bytes are committed:
+		// 401/402/403 (account auth/credits/banned), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
+		// 400 client/safety policy errors are NEVER retried.
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
+			http.StatusTooManyRequests, http.StatusServiceUnavailable, 529,
+			http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+			return resp.StatusCode, true
+		}
+
+		if onParked != nil {
+			respSid := strings.TrimSpace(resp.Header.Get("X-Apiary-Session-Id"))
+			if rawIDs := strings.TrimSpace(resp.Header.Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
+				for _, cid := range strings.Split(rawIDs, ",") {
+					if cid = strings.TrimSpace(cid); cid != "" {
+						onParked(cid, respSid)
+					}
+				}
+			}
+		}
+		if onUsage != nil {
+			if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
+				inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
+				onUsage(inTok, outTok, ccTok, crTok)
+			}
+		}
+
 		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 		if isSSE && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			peek := peekSSEBeforeCommit(resp.Body)
+			peek := peekSSEBeforeCommitWithTimeout(ctx, resp.Body, defaultSSEPeekTTL)
 			if ctx.Err() != nil {
 				return 499, false
 			}
 			if peek.failed {
 				switch peek.status {
-				case 529, http.StatusTooManyRequests, http.StatusServiceUnavailable:
-					// Retryable pre-content stream failure (e.g. Codex server_is_overloaded):
+				case 529, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusPaymentRequired:
+					// Retryable pre-content stream failure (e.g. Codex server_is_overloaded, 429, 402, 502):
 					// nothing has been written to w yet, so gateway can failover/retry transparently.
 					return peek.status, true
 				case http.StatusBadRequest:
 					writeErr(w, http.StatusBadRequest, "invalid_request_error", firstNonEmpty(peek.errCode, "invalid_request_error"), peek.errMsg)
 					return http.StatusBadRequest, false
-				case http.StatusPaymentRequired:
-					writeErr(w, http.StatusPaymentRequired, "billing_error", firstNonEmpty(peek.errCode, "insufficient_quota"), peek.errMsg)
-					return http.StatusPaymentRequired, false
 				}
 			}
-			origBody := resp.Body
+			restBody := peek.rest
+			if restBody == nil {
+				restBody = resp.Body
+			}
 			resp.Body = struct {
 				io.Reader
 				io.Closer
 			}{
-				Reader: io.MultiReader(bytes.NewReader(peek.buffered), origBody),
-				Closer: origBody,
+				Reader: io.MultiReader(bytes.NewReader(peek.buffered), restBody),
+				Closer: restBody,
 			}
 		}
 

@@ -58,16 +58,28 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	resp, err := h.doUpstream(r.Context(), triggerBody, prepared.cacheKey, r.Header.Get("version"), false)
+	cacheKey := prepared.cacheKey
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
+	}
+	resp, err := h.doUpstream(r.Context(), triggerBody, cacheKey, r.Header.Get("version"), false)
 	if err != nil {
+		if errors.Is(err, ErrAuthExpired) {
+			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
 		return
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), triggerBody, prepared.cacheKey, r.Header.Get("version"), true)
+		retryResp, rerr := h.doUpstream(r.Context(), triggerBody, cacheKey, r.Header.Get("version"), true)
 		if rerr != nil {
-			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
+			if errors.Is(rerr, ErrAuthExpired) {
+				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
+				return
+			}
+			writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", rerr.Error())
 			return
 		}
 		resp = retryResp

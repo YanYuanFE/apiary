@@ -263,8 +263,9 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 			continue
 		}
 		typ, _ := it["type"].(string)
+		isSealCarrier := typ == "reasoning" || typ == "compaction" || typ == "compaction_summary"
 		if _, hasEnc := it["encrypted_content"]; hasEnc {
-			if stripAll || typ != "reasoning" {
+			if stripAll || !isSealCarrier {
 				delete(it, "encrypted_content")
 				changed = true
 			}
@@ -289,7 +290,7 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 			}
 			it["content"] = keptParts
 		}
-		if stripAll && typ == "reasoning" {
+		if stripAll && isSealCarrier {
 			summary, _ := it["summary"].([]any)
 			content, _ := it["content"].([]any)
 			if len(summary) == 0 && len(content) == 0 {

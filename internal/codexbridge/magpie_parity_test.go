@@ -111,4 +111,81 @@ func TestParseWhamUsageAllowedTrueCaps100(t *testing.T) {
 	if rep.Quota7dUsedPct >= 100 {
 		t.Fatalf("expected allowed=true to cap Quota7dUsedPct below 100, got %v", rep.Quota7dUsedPct)
 	}
+
+	// Zero balance with has_credits=true must NOT mark HasCredits=true.
+	zeroRaw := []byte(`{
+		"plan_type": "plus",
+		"rate_limit": {"allowed": false, "secondary_window": {"used_percent": 100, "limit_window_seconds": 604800, "reset_at": 1796900000}},
+		"credits": {"has_credits": true, "unlimited": false, "balance": "0.0"}
+	}`)
+	zeroRep, err := ParseWhamUsageJSON(zeroRaw, time.Unix(1796800000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zeroRep.HasCredits {
+		t.Fatalf("expected zero balance to keep HasCredits=false")
+	}
+}
+
+func TestSanitizePreservesCompactionEncryptedContent(t *testing.T) {
+	raw := []byte(`{
+		"model": "gpt-6-luna",
+		"input": [
+			{"type": "compaction", "encrypted_content": "gAAA_compact_seal"},
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+		]
+	}`)
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	sanitizeCodexEncryptedContent(m, false)
+	items := m["input"].([]any)
+	if enc, _ := items[0].(map[string]any)["encrypted_content"].(string); enc != "gAAA_compact_seal" {
+		t.Fatalf("expected compaction encrypted_content to be preserved on normal pass, got %#v", items[0])
+	}
+	b, _ := json.Marshal(m)
+	stripped, changed := stripAllEncryptedContentFromBody(b)
+	if !changed {
+		t.Fatalf("expected stripAll to remove compaction stub")
+	}
+	var m2 map[string]any
+	_ = json.Unmarshal(stripped, &m2)
+	if len(m2["input"].([]any)) != 1 {
+		t.Fatalf("expected emptied compaction stub to be dropped on stripAll, got %#v", m2["input"])
+	}
+}
+
+func TestParseCodexRateLimitEventWindowMinutesAndTopLevelCredits(t *testing.T) {
+	now := time.Unix(1796800000, 0).UTC()
+	// 1. Primary window with window_minutes=10080 (7d) and top-level credits.
+	ev := []byte(`{
+		"type": "codex.rate_limits",
+		"rate_limits": {
+			"primary": {"used_percent": 87, "window_minutes": 10080, "resets_at": 1796900000}
+		},
+		"credits": {"has_credits": true, "unlimited": false, "balance": "15.50"}
+	}`)
+	rep := ParseCodexRateLimitEvent(ev, now)
+	if rep == nil {
+		t.Fatalf("expected non-nil UsageReport")
+	}
+	if rep.Quota7dUsedPct != 87 || rep.Quota5hUsedPct != 0 {
+		t.Fatalf("expected 7d=87 5h=0 from window_minutes=10080, got 5h=%v 7d=%v", rep.Quota5hUsedPct, rep.Quota7dUsedPct)
+	}
+	if !rep.HasCredits || rep.CreditsBalance != "15.50" {
+		t.Fatalf("expected top-level credits parsed, got has=%v bal=%q", rep.HasCredits, rep.CreditsBalance)
+	}
+
+	// 2. Per-model metered_limit_name != "codex" must be ignored.
+	perModel := []byte(`{
+		"type": "codex.rate_limits",
+		"metered_limit_name": "gpt-5.5-pro",
+		"rate_limits": {
+			"primary": {"used_percent": 100, "window_minutes": 300, "resets_at": 1796900000}
+		}
+	}`)
+	if got := ParseCodexRateLimitEvent(perModel, now); got != nil {
+		t.Fatalf("expected non-codex metered_limit_name to be ignored, got %#v", got)
+	}
 }

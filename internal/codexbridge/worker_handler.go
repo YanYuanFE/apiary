@@ -242,16 +242,28 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp, err := h.doUpstream(r.Context(), prepared.body, prepared.cacheKey, r.Header.Get("version"), false)
+	cacheKey := prepared.cacheKey
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
+	}
+	resp, err := h.doUpstream(r.Context(), prepared.body, cacheKey, r.Header.Get("version"), false)
 	if err != nil {
+		if errors.Is(err, ErrAuthExpired) {
+			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
 		return
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, prepared.cacheKey, r.Header.Get("version"), true)
+		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, cacheKey, r.Header.Get("version"), true)
 		if rerr != nil {
-			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
+			if errors.Is(rerr, ErrAuthExpired) {
+				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
+				return
+			}
+			writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", rerr.Error())
 			return
 		}
 		resp = retryResp
@@ -268,7 +280,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		if resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(string(errBody)), "invalid_encrypted_content") {
 			if strippedBody, stripped := stripAllEncryptedContentFromBody(prepared.body); stripped {
-				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, prepared.cacheKey, r.Header.Get("version"), false)
+				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, cacheKey, r.Header.Get("version"), false)
 				if rerr == nil {
 					defer retryResp.Body.Close()
 					if quota := ParseCodexLimitHeaders(retryResp.Header, time.Now().UTC()); quota != nil {

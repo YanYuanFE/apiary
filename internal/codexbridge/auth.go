@@ -27,6 +27,10 @@ const (
 	refreshMargin       = 3 * time.Minute
 )
 
+// ErrAuthExpired is wrapped when Codex OAuth credentials are permanently invalid
+// (missing refresh_token, 400/401 invalid_grant / refresh_token_reused / session ended).
+var ErrAuthExpired = errors.New("codex authentication expired")
+
 // Credentials stores a ChatGPT/Codex OAuth session on disk inside a Hive Pod's volume (<volume>/auth.json).
 // Compatible with Codex CLI's nested `tokens` layout and flat Apiary fields.
 type Credentials struct {
@@ -298,8 +302,9 @@ func parseTokenResponse(body []byte, prev *Credentials) (*Credentials, error) {
 	if raw.ExpiresIn > 0 {
 		creds.ExpiresAt = time.Now().UTC().Add(time.Duration(raw.ExpiresIn) * time.Second)
 	}
-	enrichFromJWT(creds, creds.IDToken)
+	// Parse AccessToken first so ExpiresAt prefers access_token's exp over id_token's exp.
 	enrichFromJWT(creds, creds.AccessToken)
+	enrichFromJWT(creds, creds.IDToken)
 	return creds, nil
 }
 
@@ -346,9 +351,9 @@ func AuthFilePath(volumeDir string) string {
 // without touching disk (supports both flat Apiary and nested Codex CLI layouts).
 func ParseCredentialsJSON(b []byte) (*Credentials, error) {
 	var flat Credentials
-	if err := json.Unmarshal(b, &flat); err == nil && flat.AccessToken != "" {
-		enrichFromJWT(&flat, flat.IDToken)
+	if err := json.Unmarshal(b, &flat); err == nil && (flat.AccessToken != "" || flat.RefreshToken != "") {
 		enrichFromJWT(&flat, flat.AccessToken)
+		enrichFromJWT(&flat, flat.IDToken)
 		return &flat, nil
 	}
 	var cliFormat struct {
@@ -371,8 +376,8 @@ func ParseCredentialsJSON(b []byte) (*Credentials, error) {
 		IDToken:      cliFormat.Tokens.IDToken,
 		AccountID:    cliFormat.Tokens.AccountID,
 	}
-	enrichFromJWT(creds, creds.IDToken)
 	enrichFromJWT(creds, creds.AccessToken)
+	enrichFromJWT(creds, creds.IDToken)
 	return creds, nil
 }
 
@@ -438,9 +443,9 @@ func (tm *TokenManager) Token(ctx context.Context, forceRefresh bool) (accessTok
 			if tm.creds.AccessToken != "" && !forceRefresh {
 				return tm.creds.AccessToken, tm.creds.AccountID, nil
 			}
-			return "", "", errors.New("codex refresh_token missing; re-authentication required")
+			return "", "", fmt.Errorf("%w: codex refresh_token missing; re-authentication required", ErrAuthExpired)
 		}
-		refreshed, rerr := tm.refreshLocked(ctx, tm.creds)
+		refreshed, rerr := tm.refreshLocked(ctx, tm.creds, forceRefresh)
 		if rerr != nil {
 			return "", "", rerr
 		}
@@ -450,14 +455,41 @@ func (tm *TokenManager) Token(ctx context.Context, forceRefresh bool) (accessTok
 	return tm.creds.AccessToken, tm.creds.AccountID, nil
 }
 
-func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials) (*Credentials, error) {
+func isPermanentCodexRefreshFailure(status int, body string) bool {
+	if status == http.StatusUnauthorized {
+		return true
+	}
+	if status == http.StatusBadRequest {
+		l := strings.ToLower(body)
+		return strings.Contains(l, "invalid_grant") ||
+			strings.Contains(l, "refresh_token_reused") ||
+			strings.Contains(l, "refresh_token_expired") ||
+			strings.Contains(l, "session has ended") ||
+			strings.Contains(l, "token_revoked")
+	}
+	return false
+}
+
+func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, forced bool) (*Credentials, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Detach from caller cancellation once the OAuth refresh round-trip starts (Magpie account.go:1322),
+	// because OpenAI rotates and invalidates the old refresh_token immediately on receipt.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	reason := "scheduled"
+	if forced {
+		reason = "forced"
+	}
 	payload, _ := json.Marshal(map[string]string{
 		"grant_type":     "refresh_token",
 		"refresh_token":  cur.RefreshToken,
 		"client_id":      tm.cfg.ClientID,
-		"refresh_reason": "scheduled",
+		"refresh_reason": reason,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tm.cfg.IssuerURL+"/oauth/token", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(refreshCtx, http.MethodPost, tm.cfg.IssuerURL+"/oauth/token", bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +503,11 @@ func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials) (*C
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("codex token refresh HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if isPermanentCodexRefreshFailure(resp.StatusCode, msg) {
+			return nil, fmt.Errorf("%w: codex token refresh HTTP %d: %s", ErrAuthExpired, resp.StatusCode, msg)
+		}
+		return nil, fmt.Errorf("codex token refresh HTTP %d: %s", resp.StatusCode, msg)
 	}
 	return parseTokenResponse(body, cur)
 }

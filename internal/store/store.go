@@ -689,9 +689,10 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 			}
 		}
 		if prov == provider.ProviderCodex {
-			if rep.HasCredits || rep.Unlimited {
+			hasPositiveCredits := rep.Unlimited || (rep.HasCredits && hasPositiveCreditsBalance(rep.CreditsBalance))
+			if hasPositiveCredits {
 				limits["meta:extra_usage"] = "1"
-			} else if isFull || (rep.CreditsBalance != "" && rep.CreditsBalance == "0") {
+			} else if isFull {
 				delete(limits, "meta:extra_usage")
 			}
 		}
@@ -1152,4 +1153,16 @@ func isFutureRFC3339(raw string, now time.Time) bool {
 	}
 	t, err := time.Parse(time.RFC3339, s)
 	return err == nil && t.After(now)
+}
+
+func hasPositiveCreditsBalance(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "<nil>") {
+		return true
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return true
+	}
+	return v > 0
 }

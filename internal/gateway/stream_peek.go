@@ -1,15 +1,19 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
-const maxSSEPeekBytes = 512 << 10
+const (
+	maxSSEPeekBytes   = 512 << 10
+	defaultSSEPeekTTL = 15 * time.Second
+)
 
 // classifyStreamFailureStatus maps an upstream SSE response.failed / error payload
 // to a canonical HTTP status code, matching Magpie's streamStatus (fallback.go):
@@ -52,20 +56,99 @@ func classifyStreamFailureStatus(errCode, errMsg string) int {
 
 type ssePeekResult struct {
 	buffered []byte
+	rest     io.ReadCloser // non-nil when stream should be replayed from buffered + rest
 	failed   bool
 	status   int
 	errCode  string
 	errMsg   string
 }
 
+type peekChunk struct {
+	data []byte
+	err  error
+}
+
+type chanReadCloser struct {
+	ch     <-chan peekChunk
+	closer io.Closer
+	cur    []byte
+	eof    bool
+	err    error
+}
+
+func (c *chanReadCloser) Read(p []byte) (int, error) {
+	for len(c.cur) == 0 {
+		if c.eof {
+			if c.err != nil {
+				return 0, c.err
+			}
+			return 0, io.EOF
+		}
+		ck, ok := <-c.ch
+		if !ok {
+			c.eof = true
+			return 0, io.EOF
+		}
+		if len(ck.data) > 0 {
+			c.cur = ck.data
+		}
+		if ck.err != nil {
+			c.err = ck.err
+			c.eof = true
+			if len(c.cur) == 0 {
+				return 0, c.err
+			}
+		}
+	}
+	n := copy(p, c.cur)
+	c.cur = c.cur[n:]
+	return n, nil
+}
+
+func (c *chanReadCloser) Close() error {
+	if c.closer != nil {
+		return c.closer.Close()
+	}
+	return nil
+}
+
 // peekSSEBeforeCommit reads leading SSE frames from r before HTTP 200 headers are
 // committed to the caller. If the upstream emits response.failed / error before any
 // substantive assistant content or tool call, it returns failed=true with a classified
-// HTTP status so the gateway can transparently failover/retry (529/429/503) or return
+// HTTP status so the gateway can transparently failover/retry (529/429/503/502) or return
 // an accurate 400 JSON error without poisoning availability metrics.
 func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
-	br := bufio.NewReaderSize(r, 16<<10)
+	rc, ok := r.(io.ReadCloser)
+	if !ok {
+		rc = io.NopCloser(r)
+	}
+	return peekSSEBeforeCommitWithTimeout(context.Background(), rc, defaultSSEPeekTTL)
+}
+
+func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWait time.Duration) ssePeekResult {
+	if maxWait <= 0 {
+		maxWait = defaultSSEPeekTTL
+	}
+	ch := make(chan peekChunk, 16)
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 16<<10)
+		for {
+			n, err := rc.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				ch <- peekChunk{data: cp}
+			}
+			if err != nil {
+				ch <- peekChunk{err: err}
+				return
+			}
+		}
+	}()
+
 	var rawBuf bytes.Buffer
+	var lineCarry []byte
 	var eventName string
 	var dataBuf bytes.Buffer
 
@@ -87,9 +170,9 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 
 		// Inspect JSON event envelope.
 		var env struct {
-			Type     string `json:"type"`
-			Delta    any    `json:"delta"`
-			Error    *struct {
+			Type  string `json:"type"`
+			Delta any    `json:"delta"`
+			Error *struct {
 				Code    string `json:"code"`
 				Type    string `json:"type"`
 				Message string `json:"message"`
@@ -134,10 +217,12 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 			return true, true, "upstream_stream_failed", "upstream stream failed"
 		}
 
-		// 2. Pure framing / reasoning / lead events with no substantive answer or tool call yet -> keep peeking.
-		// Matches Magpie's eventThinking + eventLead (fallback.go): reasoning deltas and
-		// reasoning output_items before any assistant text/tool output are held in the pre-commit
-		// buffer so a server_is_overloaded arriving after reasoning can still failover cleanly.
+		// 2. Pure framing / metadata / reasoning / lead events with no substantive answer or tool call yet -> keep peeking.
+		// Matches Magpie's eventThinking + eventLead (fallback.go:4435-4542), including codex.*
+		// (codex.rate_limits, codex.response.metadata) and response.metadata.
+		if strings.HasPrefix(typ, "codex.") || typ == "response.metadata" {
+			return false, false, "", ""
+		}
 		switch typ {
 		case "response.created", "response.in_progress", "response.queued",
 			"message_start", "ping",
@@ -147,7 +232,6 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 			"response.reasoning_text.delta", "response.reasoning_text.done":
 			return false, false, "", ""
 		case "response.output_item.added", "response.output_item.done":
-			// Tool call items are substantive; reasoning wrappers and empty message items are lead framing.
 			if env.Item != nil && (env.Item.Type == "function_call" || env.Item.Type == "custom_tool_call") {
 				return true, false, "", ""
 			}
@@ -173,21 +257,49 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 			}
 			return true, false, "", ""
 		default:
-			// Any other event (text delta, tool call, response.completed, chat completion chunk, etc.)
-			// is substantive -> stop peeking and commit the stream.
 			return true, false, "", ""
 		}
 	}
 
+	processLine := func(line []byte) (done, failed bool, code, msg string) {
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 {
+			return flushEvent()
+		}
+		if bytes.HasPrefix(trimmed, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(trimmed[len("event:"):]))
+		} else if bytes.HasPrefix(trimmed, []byte("data:")) {
+			d := bytes.TrimPrefix(trimmed[len("data:"):], []byte{' '})
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.Write(d)
+		}
+		return false, false, "", ""
+	}
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	commitStream := func(eof bool, readErr error) ssePeekResult {
+		return ssePeekResult{
+			buffered: rawBuf.Bytes(),
+			rest:     &chanReadCloser{ch: ch, closer: rc, eof: eof, err: readErr},
+		}
+	}
+
 	for rawBuf.Len() < maxSSEPeekBytes {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			rawBuf.Write(line)
-			trimmed := bytes.TrimRight(line, "\r\n")
-			if len(trimmed) == 0 {
-				done, failed, code, msg := flushEvent()
-				if done {
-					if failed {
+		select {
+		case <-ctx.Done():
+			return commitStream(false, ctx.Err())
+		case <-timer.C:
+			// Bounded peek timeout (e.g. long high/xhigh reasoning): commit buffered bytes
+			// now so downstream proxies/clients receive HTTP 200 and keepalives without 499.
+			return commitStream(false, nil)
+		case ck, ok := <-ch:
+			if !ok {
+				if len(lineCarry) > 0 {
+					if done, failed, code, msg := processLine(lineCarry); done && failed {
 						return ssePeekResult{
 							buffered: rawBuf.Bytes(),
 							failed:   true,
@@ -196,44 +308,74 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 							errMsg:   msg,
 						}
 					}
-					break
 				}
-			} else if bytes.HasPrefix(trimmed, []byte("event:")) {
-				eventName = string(bytes.TrimSpace(trimmed[len("event:"):]))
-			} else if bytes.HasPrefix(trimmed, []byte("data:")) {
-				d := bytes.TrimPrefix(trimmed[len("data:"):], []byte{' '})
-				if dataBuf.Len() > 0 {
-					dataBuf.WriteByte('\n')
+				if dataBuf.Len() > 0 || eventName != "" {
+					if done, failed, code, msg := flushEvent(); done && failed {
+						return ssePeekResult{
+							buffered: rawBuf.Bytes(),
+							failed:   true,
+							status:   classifyStreamFailureStatus(code, msg),
+							errCode:  code,
+							errMsg:   msg,
+						}
+					}
 				}
-				dataBuf.Write(d)
+				return commitStream(true, io.EOF)
 			}
-		}
-		if err != nil {
-			// EOF or read error: flush any trailing unterminated event.
-			if dataBuf.Len() > 0 || eventName != "" {
-				done, failed, code, msg := flushEvent()
-				if done && failed {
-					return ssePeekResult{
-						buffered: rawBuf.Bytes(),
-						failed:   true,
-						status:   classifyStreamFailureStatus(code, msg),
-						errCode:  code,
-						errMsg:   msg,
+			if len(ck.data) > 0 {
+				rawBuf.Write(ck.data)
+				lineCarry = append(lineCarry, ck.data...)
+				for {
+					idx := bytes.IndexByte(lineCarry, '\n')
+					if idx < 0 {
+						break
+					}
+					line := lineCarry[:idx+1]
+					lineCarry = lineCarry[idx+1:]
+					done, failed, code, msg := processLine(line)
+					if done {
+						if failed {
+							return ssePeekResult{
+								buffered: rawBuf.Bytes(),
+								failed:   true,
+								status:   classifyStreamFailureStatus(code, msg),
+								errCode:  code,
+								errMsg:   msg,
+							}
+						}
+						return commitStream(ck.err != nil, ck.err)
 					}
 				}
 			}
-			break
+			if ck.err != nil {
+				if len(lineCarry) > 0 {
+					if done, failed, code, msg := processLine(lineCarry); done && failed {
+						return ssePeekResult{
+							buffered: rawBuf.Bytes(),
+							failed:   true,
+							status:   classifyStreamFailureStatus(code, msg),
+							errCode:  code,
+							errMsg:   msg,
+						}
+					}
+				}
+				if dataBuf.Len() > 0 || eventName != "" {
+					if done, failed, code, msg := flushEvent(); done && failed {
+						return ssePeekResult{
+							buffered: rawBuf.Bytes(),
+							failed:   true,
+							status:   classifyStreamFailureStatus(code, msg),
+							errCode:  code,
+							errMsg:   msg,
+						}
+					}
+				}
+				return commitStream(true, ck.err)
+			}
 		}
 	}
 
-	// Preserve any extra bytes already read into bufio.Reader's internal buffer.
-	if br.Buffered() > 0 {
-		rest := make([]byte, br.Buffered())
-		if n, _ := io.ReadFull(br, rest); n > 0 {
-			rawBuf.Write(rest[:n])
-		}
-	}
-	return ssePeekResult{buffered: rawBuf.Bytes()}
+	return commitStream(false, nil)
 }
 
 func firstNonEmpty(vals ...string) string {

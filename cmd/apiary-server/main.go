@@ -549,6 +549,12 @@ func main() {
 							uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 							uResp.Body.Close()
 							uCancel()
+							if uResp.StatusCode == http.StatusUnauthorized {
+								cooldownTracker.ClearAccount(a.ID)
+								_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusAuthExpired, "usage_poller", `{"reason":"usage_401"}`)
+								updated = true
+								continue
+							}
 							if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
 								continue
 							}
@@ -1528,6 +1534,11 @@ func main() {
 			defer uResp.Body.Close()
 			uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 			if uResp.StatusCode != http.StatusOK {
+				if uResp.StatusCode == http.StatusUnauthorized {
+					cooldownTracker.ClearAccount(accountID)
+					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "usage_probe", `{"reason":"usage_401"}`)
+					eventBus.Broadcast("refresh")
+				}
 				var errPayload struct {
 					Error struct {
 						Message string `json:"message"`

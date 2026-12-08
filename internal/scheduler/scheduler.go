@@ -271,7 +271,7 @@ func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
 	)
 	pool := provider.ModelPool(req.Provider, strings.TrimSpace(req.Model))
 	for _, s := range seats {
-		if req.RequiredGroupID != "" && s.GroupID != req.RequiredGroupID {
+		if s.GroupID != req.RequiredGroupID {
 			continue
 		}
 		if req.Provider != "" && s.Provider != req.Provider {
@@ -300,6 +300,10 @@ func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
 				quotaCount++
 				continue
 			}
+		}
+		if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {
+			quotaCount++
+			continue
 		}
 		probeSeat := s
 		probeSeat.ActiveConcurrency = 0
