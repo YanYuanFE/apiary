@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -69,11 +70,13 @@ type peekChunk struct {
 }
 
 type chanReadCloser struct {
-	ch     <-chan peekChunk
-	closer io.Closer
-	cur    []byte
-	eof    bool
-	err    error
+	ch        <-chan peekChunk
+	closer    io.Closer
+	stop      func()
+	closeOnce sync.Once
+	cur       []byte
+	eof       bool
+	err       error
 }
 
 func (c *chanReadCloser) Read(p []byte) (int, error) {
@@ -106,10 +109,16 @@ func (c *chanReadCloser) Read(p []byte) (int, error) {
 }
 
 func (c *chanReadCloser) Close() error {
-	if c.closer != nil {
-		return c.closer.Close()
-	}
-	return nil
+	var err error
+	c.closeOnce.Do(func() {
+		if c.stop != nil {
+			c.stop()
+		}
+		if c.closer != nil {
+			err = c.closer.Close()
+		}
+	})
+	return err
 }
 
 // peekSSEBeforeCommit reads leading SSE frames from r before HTTP 200 headers are
@@ -130,6 +139,13 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		maxWait = defaultSSEPeekTTL
 	}
 	ch := make(chan peekChunk, 16)
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopReader := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+	}
 	go func() {
 		defer close(ch)
 		buf := make([]byte, 16<<10)
@@ -138,10 +154,17 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			if n > 0 {
 				cp := make([]byte, n)
 				copy(cp, buf[:n])
-				ch <- peekChunk{data: cp}
+				select {
+				case ch <- peekChunk{data: cp}:
+				case <-stopCh:
+					return
+				}
 			}
 			if err != nil {
-				ch <- peekChunk{err: err}
+				select {
+				case ch <- peekChunk{err: err}:
+				case <-stopCh:
+				}
 				return
 			}
 		}
@@ -284,14 +307,25 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 	commitStream := func(eof bool, readErr error) ssePeekResult {
 		return ssePeekResult{
 			buffered: rawBuf.Bytes(),
-			rest:     &chanReadCloser{ch: ch, closer: rc, eof: eof, err: readErr},
+			rest:     &chanReadCloser{ch: ch, closer: rc, stop: stopReader, eof: eof, err: readErr},
+		}
+	}
+	failStream := func(code, msg string) ssePeekResult {
+		stopReader()
+		return ssePeekResult{
+			buffered: rawBuf.Bytes(),
+			failed:   true,
+			status:   classifyStreamFailureStatus(code, msg),
+			errCode:  code,
+			errMsg:   msg,
 		}
 	}
 
 	for rawBuf.Len() < maxSSEPeekBytes {
 		select {
 		case <-ctx.Done():
-			return commitStream(false, ctx.Err())
+			stopReader()
+			return commitStream(true, ctx.Err())
 		case <-timer.C:
 			// Bounded peek timeout (e.g. long high/xhigh reasoning): commit buffered bytes
 			// now so downstream proxies/clients receive HTTP 200 and keepalives without 499.
@@ -300,24 +334,12 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			if !ok {
 				if len(lineCarry) > 0 {
 					if done, failed, code, msg := processLine(lineCarry); done && failed {
-						return ssePeekResult{
-							buffered: rawBuf.Bytes(),
-							failed:   true,
-							status:   classifyStreamFailureStatus(code, msg),
-							errCode:  code,
-							errMsg:   msg,
-						}
+						return failStream(code, msg)
 					}
 				}
 				if dataBuf.Len() > 0 || eventName != "" {
 					if done, failed, code, msg := flushEvent(); done && failed {
-						return ssePeekResult{
-							buffered: rawBuf.Bytes(),
-							failed:   true,
-							status:   classifyStreamFailureStatus(code, msg),
-							errCode:  code,
-							errMsg:   msg,
-						}
+						return failStream(code, msg)
 					}
 				}
 				return commitStream(true, io.EOF)
@@ -335,13 +357,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 					done, failed, code, msg := processLine(line)
 					if done {
 						if failed {
-							return ssePeekResult{
-								buffered: rawBuf.Bytes(),
-								failed:   true,
-								status:   classifyStreamFailureStatus(code, msg),
-								errCode:  code,
-								errMsg:   msg,
-							}
+							return failStream(code, msg)
 						}
 						return commitStream(ck.err != nil, ck.err)
 					}
@@ -350,24 +366,12 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			if ck.err != nil {
 				if len(lineCarry) > 0 {
 					if done, failed, code, msg := processLine(lineCarry); done && failed {
-						return ssePeekResult{
-							buffered: rawBuf.Bytes(),
-							failed:   true,
-							status:   classifyStreamFailureStatus(code, msg),
-							errCode:  code,
-							errMsg:   msg,
-						}
+						return failStream(code, msg)
 					}
 				}
 				if dataBuf.Len() > 0 || eventName != "" {
 					if done, failed, code, msg := flushEvent(); done && failed {
-						return ssePeekResult{
-							buffered: rawBuf.Bytes(),
-							failed:   true,
-							status:   classifyStreamFailureStatus(code, msg),
-							errCode:  code,
-							errMsg:   msg,
-						}
+						return failStream(code, msg)
 					}
 				}
 				return commitStream(true, ck.err)

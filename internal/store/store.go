@@ -692,7 +692,7 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 			hasPositiveCredits := rep.Unlimited || (rep.HasCredits && hasPositiveCreditsBalance(rep.CreditsBalance))
 			if hasPositiveCredits {
 				limits["meta:extra_usage"] = "1"
-			} else if isFull {
+			} else if isFull || (rep.CreditsBalance != "" && !hasPositiveCreditsBalance(rep.CreditsBalance)) {
 				delete(limits, "meta:extra_usage")
 			}
 		}

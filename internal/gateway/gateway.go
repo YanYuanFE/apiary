@@ -1276,7 +1276,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		claimedSeat, claimedRelease = nextSeat, nextRel
 	}
 
-	if lastCode < 400 {
+	// Never surface an internal Hive Pod's 401/403 (upstream OAuth expiry or account ban)
+	// as an external 401/403, which would mislead callers into thinking their Gateway Key failed.
+	if lastCode < 400 || lastCode == http.StatusUnauthorized || lastCode == http.StatusForbidden {
 		lastCode = http.StatusServiceUnavailable
 	}
 	writeErr(w, lastCode, "api_error", "all_hives_unavailable",

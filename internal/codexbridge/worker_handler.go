@@ -113,7 +113,10 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	doFetch := func(forceTokenRefresh bool) ([]byte, int, error) {
 		tok, accountID, err := h.tm.Token(ctx, forceTokenRefresh)
 		if err != nil {
-			return nil, http.StatusUnauthorized, err
+			if errors.Is(err, ErrAuthExpired) {
+				return nil, http.StatusUnauthorized, err
+			}
+			return nil, http.StatusBadGateway, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+h.cfg.CodexVersion, nil)
 		if err != nil {
@@ -143,7 +146,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	if statusCode == http.StatusUnauthorized {
 		body, statusCode, err = doFetch(true)
 		if err != nil {
-			return nil, http.StatusUnauthorized, err
+			return nil, statusCode, err
 		}
 	}
 	if statusCode != http.StatusOK {

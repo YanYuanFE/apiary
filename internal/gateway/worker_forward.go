@@ -126,6 +126,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			if v := strings.TrimSpace(origReq.Header.Get("version")); v != "" {
 				req.Header.Set("version", v)
 			}
+			if cs := firstNonEmpty(origReq.Header.Get("Session-Id"), origReq.Header.Get("session-id"), origReq.Header.Get("session_id")); cs != "" {
+				req.Header.Set("Session-Id", cs)
+			}
 			resp, err := client.Do(req)
 			if err != nil {
 				return http.StatusBadGateway, true
@@ -305,7 +308,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				}
 			}
 			restBody := peek.rest
-			if restBody == nil {
+			if restBody != nil {
+				defer restBody.Close()
+			} else {
 				restBody = resp.Body
 			}
 			resp.Body = struct {
