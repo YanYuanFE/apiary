@@ -134,22 +134,42 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 			return true, true, "upstream_stream_failed", "upstream stream failed"
 		}
 
-		// 2. Pure framing / lead events with no substantive output yet -> keep peeking.
+		// 2. Pure framing / reasoning / lead events with no substantive answer or tool call yet -> keep peeking.
+		// Matches Magpie's eventThinking + eventLead (fallback.go): reasoning deltas and
+		// reasoning output_items before any assistant text/tool output are held in the pre-commit
+		// buffer so a server_is_overloaded arriving after reasoning can still failover cleanly.
 		switch typ {
 		case "response.created", "response.in_progress", "response.queued",
-			"message_start", "ping":
+			"message_start", "ping",
+			"response.content_part.added", "response.content_part.done",
+			"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+			"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+			"response.reasoning_text.delta", "response.reasoning_text.done":
 			return false, false, "", ""
-		case "response.output_item.added":
-			// Tool call items are substantive; empty message/reasoning wrappers are lead framing.
+		case "response.output_item.added", "response.output_item.done":
+			// Tool call items are substantive; reasoning wrappers and empty message items are lead framing.
 			if env.Item != nil && (env.Item.Type == "function_call" || env.Item.Type == "custom_tool_call") {
 				return true, false, "", ""
 			}
+			if typ == "response.output_item.done" && env.Item != nil && env.Item.Type == "message" {
+				return true, false, "", ""
+			}
 			return false, false, "", ""
-		case "response.content_part.added", "response.reasoning_summary_part.added":
-			return false, false, "", ""
-		case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		case "response.output_text.delta":
 			if s, ok := env.Delta.(string); ok && s == "" {
 				return false, false, "", ""
+			}
+			return true, false, "", ""
+		case "content_block_start":
+			if env.ContentBlock != nil && (env.ContentBlock.Type == "thinking" || env.ContentBlock.Type == "redacted_thinking") {
+				return false, false, "", ""
+			}
+			return true, false, "", ""
+		case "content_block_delta":
+			if dm, ok := env.Delta.(map[string]any); ok {
+				if dt, _ := dm["type"].(string); dt == "thinking_delta" || dt == "signature_delta" {
+					return false, false, "", ""
+				}
 			}
 			return true, false, "", ""
 		default:

@@ -101,3 +101,32 @@ func TestPeekSSEBeforeCommitCommitsOnFirstContent(t *testing.T) {
 		t.Fatalf("replayed stream mismatch:\ngot:  %q\nwant: %q", string(replayed), stream)
 	}
 }
+
+func TestPeekSSEBeforeCommitOverloadedAfterReasoning(t *testing.T) {
+	stream := strings.Join([]string{
+		"event: response.created",
+		`data: {"type":"response.created","response":{"id":"resp_4","status":"in_progress"}}`,
+		"",
+		"event: response.output_item.added",
+		`data: {"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}`,
+		"",
+		"event: response.reasoning_summary_text.delta",
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"Thinking about the answer..."}`,
+		"",
+		"event: response.output_item.done",
+		`data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning"}}`,
+		"",
+		"event: response.failed",
+		`data: {"type":"response.failed","response":{"id":"resp_4","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`,
+		"",
+		"",
+	}, "\n")
+
+	res := peekSSEBeforeCommit(strings.NewReader(stream))
+	if !res.failed {
+		t.Fatalf("expected failed=true when overloaded happens after reasoning with no assistant text")
+	}
+	if res.status != 529 {
+		t.Fatalf("status = %d, want 529", res.status)
+	}
+}
