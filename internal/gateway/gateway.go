@@ -1048,10 +1048,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2b. Normal Atomic Pick + Bounded Wait Queue (with anti-barging and zero thundering-herd over-allocation).
+	// Also wait for seats in brief cooldown (<= 10s, e.g. 5s vendor overload rest) matching Magpie's
+	// patience behavior so single-account groups don't burst 429s during transient overload rests.
+	const shortCooldownWaitCap = 10 * time.Second
 	if !haveClaim {
+		_, hasShortCD := scheduler.HasShortCooldownSeat(seats, reqCtx, shortCooldownWaitCap)
 		if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, false, nil); ok {
 			claimedSeat, claimedRelease, haveClaim = seat, rel, true
-		} else if gw.QueueLimit >= 0 && (scheduler.HasWaitableSeat(seats, reqCtx) || len(scheduler.Pick(seats, reqCtx, gw.Strategy)) > 0) {
+		} else if gw.QueueLimit >= 0 && (scheduler.HasWaitableSeat(seats, reqCtx) || hasShortCD || len(scheduler.Pick(seats, reqCtx, gw.Strategy)) > 0) {
 			if !tr.TryEnterQueue(reqCtx.RequiredGroupID, qLimit) {
 				w.Header().Set("Retry-After", "2")
 				writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "queue_full",
@@ -1086,9 +1090,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !haveClaim {
+		reason := scheduler.DiagnoseUnavailable(seats, reqCtx)
 		w.Header().Set("Retry-After", "2")
 		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "no_available_hive",
-			"No eligible Hive Pod available for the requested model family.")
+			"No eligible Hive Pod available for the requested model family ("+reason+").")
 		return
 	}
 
@@ -1328,7 +1333,8 @@ func (gw *Gateway) waitForSeatAndAcquire(
 		if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, true, nil); ok {
 			return seat, rel, true, nil
 		}
-		if !scheduler.HasWaitableSeat(seats, reqCtx) && len(scheduler.Pick(seats, reqCtx, gw.Strategy)) == 0 {
+		_, hasShortCD := scheduler.HasShortCooldownSeat(seats, reqCtx, 10*time.Second)
+		if !scheduler.HasWaitableSeat(seats, reqCtx) && !hasShortCD && len(scheduler.Pick(seats, reqCtx, gw.Strategy)) == 0 {
 			return scheduler.Seat{}, nil, false, nil
 		}
 

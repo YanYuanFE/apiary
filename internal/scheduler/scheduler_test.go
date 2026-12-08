@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -157,5 +158,54 @@ func TestGroupIsolationIsStrictForUnboundKeys(t *testing.T) {
 	}
 	if !shared.Eligible(bound) || plain.Eligible(bound) {
 		t.Fatal("bound key must use only its own group's hives")
+	}
+}
+
+func TestHasShortCooldownSeatAndDiagnoseUnavailable(t *testing.T) {
+	now := time.Now()
+	req := RequestContext{
+		Provider:        provider.ProviderCodex,
+		Model:           "gpt-6-luna",
+		RequiredGroupID: "shared:solo",
+		Now:             now,
+	}
+
+	// 1. Short 5s overload cooldown -> waitable via HasShortCooldownSeat.
+	shortCD := Seat{
+		AccountID:       "solo-1",
+		Provider:        provider.ProviderCodex,
+		GroupID:         "shared:solo",
+		Status:          hive.StatusReady,
+		MaxActive:       5,
+		FamilyCooldowns: map[string]time.Time{"gpt": now.Add(5 * time.Second)},
+	}
+	if rem, ok := HasShortCooldownSeat([]Seat{shortCD}, req, 10*time.Second); !ok || rem <= 0 || rem > 5*time.Second {
+		t.Fatalf("expected short cooldown seat to be waitable, got ok=%v rem=%v", ok, rem)
+	}
+	if reason := DiagnoseUnavailable([]Seat{shortCD}, req); !strings.HasPrefix(reason, "cooling_down") {
+		t.Fatalf("DiagnoseUnavailable(shortCD) = %q, want cooling_down*", reason)
+	}
+
+	// 2. Long 30s cooldown -> exceeds 10s cap, not short-waitable.
+	longCD := shortCD
+	longCD.FamilyCooldowns = map[string]time.Time{"gpt": now.Add(30 * time.Second)}
+	if _, ok := HasShortCooldownSeat([]Seat{longCD}, req, 10*time.Second); ok {
+		t.Fatalf("expected 30s cooldown seat NOT to be short-waitable under 10s cap")
+	}
+
+	// 3. Exhausted pool quota -> never short-waitable, diagnosed as quota_exhausted.
+	exhausted := Seat{
+		AccountID:      "solo-2",
+		Provider:       provider.ProviderCodex,
+		GroupID:        "shared:solo",
+		Status:         hive.StatusReady,
+		MaxActive:      5,
+		ExhaustedPools: map[string]time.Time{"gpt": now.Add(24 * time.Hour)},
+	}
+	if _, ok := HasShortCooldownSeat([]Seat{exhausted}, req, 10*time.Second); ok {
+		t.Fatalf("expected exhausted pool seat NOT to be short-waitable")
+	}
+	if reason := DiagnoseUnavailable([]Seat{exhausted}, req); reason != "quota_exhausted" {
+		t.Fatalf("DiagnoseUnavailable(exhausted) = %q, want quota_exhausted", reason)
 	}
 }

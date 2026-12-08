@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -211,6 +212,128 @@ func (s Seat) CooldownProbeEligible(req RequestContext) (time.Time, bool) {
 		until = now
 	}
 	return until, true
+}
+
+// HasShortCooldownSeat reports whether at least one seat in seats is unavailable ONLY because
+// of a brief cooldown/resting window (<= maxCooldown, e.g. 5s vendor overload rest) and will
+// become eligible shortly. Long quota/credit exhaustions (ExhaustedPools) and non-READY accounts
+// return false so callers fail fast instead of waiting.
+func HasShortCooldownSeat(seats []Seat, req RequestContext, maxCooldown time.Duration) (time.Duration, bool) {
+	if maxCooldown <= 0 {
+		return 0, false
+	}
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+		req.Now = now
+	}
+	var soonest time.Duration
+	found := false
+	for _, s := range seats {
+		// Also consider a seat that is both in short cooldown and currently busy:
+		// once its short cooldown expires, it is waitable in the normal queue.
+		probeSeat := s
+		probeSeat.ActiveConcurrency = 0
+		until, ok := probeSeat.CooldownProbeEligible(req)
+		if !ok {
+			continue
+		}
+		rem := until.Sub(now)
+		if rem < 0 {
+			rem = 0
+		}
+		if rem <= maxCooldown {
+			if !found || rem < soonest {
+				soonest = rem
+				found = true
+			}
+		}
+	}
+	return soonest, found
+}
+
+// DiagnoseUnavailable explains why no seat was eligible for req, helping operators distinguish
+// concurrency saturation, cooldowns, quota exhaustion, model mismatch, and missing READY seats.
+func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+		req.Now = now
+	}
+	var (
+		groupMatched  int
+		readyMatched  int
+		modelMatched  int
+		busyCount     int
+		cooldownCount int
+		quotaCount    int
+		soonestCD     time.Duration
+	)
+	pool := provider.ModelPool(req.Provider, strings.TrimSpace(req.Model))
+	for _, s := range seats {
+		if req.RequiredGroupID != "" && s.GroupID != req.RequiredGroupID {
+			continue
+		}
+		if req.Provider != "" && s.Provider != req.Provider {
+			continue
+		}
+		groupMatched++
+		if s.Status != hive.StatusReady && s.Status != hive.StatusCooldown && s.Status != hive.StatusResting {
+			continue
+		}
+		readyMatched++
+		modelCheck := s
+		modelCheck.Status = hive.StatusReady
+		modelCheck.ActiveConcurrency = 0
+		modelCheck.CooldownUntil = time.Time{}
+		modelCheck.RestingUntil = time.Time{}
+		modelCheck.FamilyCooldowns = nil
+		modelCheck.ExhaustedPools = nil
+		modelCheck.Quota5hUsedPct = 0
+		modelCheck.Quota7dUsedPct = 0
+		if !modelCheck.Eligible(req) {
+			continue
+		}
+		modelMatched++
+		if pool != "" && s.ExhaustedPools != nil {
+			if until, ok := s.ExhaustedPools[pool]; ok && until.After(now) {
+				quotaCount++
+				continue
+			}
+		}
+		probeSeat := s
+		probeSeat.ActiveConcurrency = 0
+		if until, ok := probeSeat.CooldownProbeEligible(req); ok {
+			cooldownCount++
+			rem := until.Sub(now)
+			if rem > 0 && (soonestCD == 0 || rem < soonestCD) {
+				soonestCD = rem
+			}
+			continue
+		}
+		if s.Waitable(req) {
+			busyCount++
+		}
+	}
+	switch {
+	case groupMatched == 0:
+		return "no_account_in_group"
+	case readyMatched == 0:
+		return "no_ready_account"
+	case modelMatched == 0:
+		return "model_unsupported"
+	case busyCount > 0:
+		return "concurrency_saturated"
+	case cooldownCount > 0:
+		if soonestCD > 0 {
+			return fmt.Sprintf("cooling_down (%ds)", int(soonestCD.Seconds())+1)
+		}
+		return "cooling_down"
+	case quotaCount > 0:
+		return "quota_exhausted"
+	default:
+		return "unavailable"
+	}
 }
 
 // FindSeat looks up a specific seat by AccountID.
