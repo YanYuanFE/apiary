@@ -246,3 +246,24 @@ func TestPrepareResponsesBodyNormalizesInputAndDropsUnsupportedFields(t *testing
 		t.Fatalf("expected system role to be rewritten to developer: %s", string(out2))
 	}
 }
+
+func TestParseCodexLimitHeadersPreservesPrimary7dOverEmptySecondary(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 42, 0, 0, time.UTC)
+	hdr := http.Header{}
+	hdr.Set("X-Codex-Primary-Used-Percent", "87")
+	hdr.Set("X-Codex-Primary-Window-Minutes", "10080")
+	hdr.Set("X-Codex-Primary-Reset-After-Seconds", "180000")
+	// Placeholder secondary header with 0% and no window/reset must not wipe the 7d primary!
+	hdr.Set("X-Codex-Secondary-Used-Percent", "0")
+
+	rep := ParseCodexLimitHeaders(hdr, now)
+	if rep == nil {
+		t.Fatal("expected non-nil usage report")
+	}
+	if rep.UsageScope != "passive" {
+		t.Fatalf("expected passive scope, got %q", rep.UsageScope)
+	}
+	if rep.Quota7dUsedPct != 87 || rep.Reset7dAt == "" {
+		t.Fatalf("expected 7d=87 with non-empty reset_7d_at, got %.1f %q", rep.Quota7dUsedPct, rep.Reset7dAt)
+	}
+}

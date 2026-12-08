@@ -75,7 +75,7 @@ func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error
 	}
 
 	rep := &provider.UsageReport{
-		UsageScope: "full",
+		UsageScope: "passive",
 		Windows:    []provider.UsageWindow{},
 	}
 	if data.Credits != nil {
@@ -104,7 +104,14 @@ type whamWindow struct {
 }
 
 func addWhamWindow(rep *provider.UsageReport, name, defaultKey string, w *whamWindow, now time.Time) {
+	if w == nil {
+		return
+	}
 	span := w.LimitWindowSecs
+	// Ignore placeholder zero-value windows with no span and no reset timestamp (Magpie codex_limits.go).
+	if span <= 0 && w.UsedPercent <= 0 && w.ResetAt <= 0 && w.ResetAfterSeconds <= 0 {
+		return
+	}
 	key := defaultKey
 	if span >= 24*3600 {
 		key = "7d"
@@ -125,11 +132,19 @@ func addWhamWindow(rep *provider.UsageReport, name, defaultKey string, w *whamWi
 		ResetsAt:    resetsAt,
 	})
 	if key == "7d" {
-		rep.Quota7dUsedPct = w.UsedPercent
-		rep.Reset7dAt = resetsAt
+		if w.UsedPercent > 0 || rep.Quota7dUsedPct == 0 || resetsAt != "" {
+			rep.Quota7dUsedPct = w.UsedPercent
+			if resetsAt != "" {
+				rep.Reset7dAt = resetsAt
+			}
+		}
 	} else {
-		rep.Quota5hUsedPct = w.UsedPercent
-		rep.Reset5hAt = resetsAt
+		if w.UsedPercent > 0 || rep.Quota5hUsedPct == 0 || resetsAt != "" {
+			rep.Quota5hUsedPct = w.UsedPercent
+			if resetsAt != "" {
+				rep.Reset5hAt = resetsAt
+			}
+		}
 	}
 }
 
@@ -137,7 +152,7 @@ func addWhamWindow(rep *provider.UsageReport, name, defaultKey string, w *whamWi
 // ChatGPT Codex response headers (x-codex-primary-*, x-codex-secondary-*, x-codex-credits-*).
 func ParseCodexLimitHeaders(h http.Header, now time.Time) *provider.UsageReport {
 	var rep provider.UsageReport
-	rep.UsageScope = "full"
+	rep.UsageScope = "passive"
 	found := false
 
 	parseWin := func(prefix, name, defaultKey string) {
@@ -149,7 +164,6 @@ func ParseCodexLimitHeaders(h http.Header, now time.Time) *provider.UsageReport 
 		if err != nil {
 			return
 		}
-		found = true
 		var span int64
 		if mins, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-window-minutes")), 10, 64); err == nil && mins > 0 {
 			span = mins * 60
@@ -160,6 +174,12 @@ func ParseCodexLimitHeaders(h http.Header, now time.Time) *provider.UsageReport 
 		} else if ts, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-reset-at")), 10, 64); err == nil && ts > 0 {
 			resetsAt = time.Unix(ts, 0).UTC().Format(time.RFC3339)
 		}
+		// Match Magpie codex_limits.go: ignore empty/placeholder headers (used=0 with no window span
+		// and no reset time), which otherwise overwrite a real 7d primary window with 0%.
+		if span <= 0 && used <= 0 && resetsAt == "" {
+			return
+		}
+		found = true
 		key := defaultKey
 		if span >= 24*3600 {
 			key = "7d"
@@ -174,11 +194,19 @@ func ParseCodexLimitHeaders(h http.Header, now time.Time) *provider.UsageReport 
 			ResetsAt:    resetsAt,
 		})
 		if key == "7d" {
-			rep.Quota7dUsedPct = used
-			rep.Reset7dAt = resetsAt
+			if used > 0 || rep.Quota7dUsedPct == 0 || resetsAt != "" {
+				rep.Quota7dUsedPct = used
+				if resetsAt != "" {
+					rep.Reset7dAt = resetsAt
+				}
+			}
 		} else {
-			rep.Quota5hUsedPct = used
-			rep.Reset5hAt = resetsAt
+			if used > 0 || rep.Quota5hUsedPct == 0 || resetsAt != "" {
+				rep.Quota5hUsedPct = used
+				if resetsAt != "" {
+					rep.Reset5hAt = resetsAt
+				}
+			}
 		}
 	}
 
@@ -221,7 +249,7 @@ func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport 
 		return nil
 	}
 	rep := &provider.UsageReport{
-		UsageScope: "full",
+		UsageScope: "passive",
 		Windows:    []provider.UsageWindow{},
 	}
 	if ev.RateLimits.Primary != nil {

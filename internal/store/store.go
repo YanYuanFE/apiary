@@ -667,13 +667,26 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 				has7d = true
 			}
 		}
+		isFull := strings.EqualFold(strings.TrimSpace(rep.UsageScope), "full")
 		if has5h {
-			cur5h = rep.Quota5hUsedPct
-			curReset5h = strings.TrimSpace(rep.Reset5hAt)
+			newReset := strings.TrimSpace(rep.Reset5hAt)
+			keepExisting := !isFull && rep.Quota5hUsedPct <= 0 && newReset == "" && cur5h > 0 && isFutureRFC3339(curReset5h, now)
+			if !keepExisting {
+				cur5h = rep.Quota5hUsedPct
+				if newReset != "" || isFull {
+					curReset5h = newReset
+				}
+			}
 		}
 		if has7d {
-			cur7d = rep.Quota7dUsedPct
-			curReset7d = strings.TrimSpace(rep.Reset7dAt)
+			newReset := strings.TrimSpace(rep.Reset7dAt)
+			keepExisting := !isFull && rep.Quota7dUsedPct <= 0 && newReset == "" && cur7d > 0 && isFutureRFC3339(curReset7d, now)
+			if !keepExisting {
+				cur7d = rep.Quota7dUsedPct
+				if newReset != "" || isFull {
+					curReset7d = newReset
+				}
+			}
 		}
 	}
 
@@ -1123,4 +1136,13 @@ func (s *Store) ResetHiveIdentity(ctx context.Context, accountID, newEgressNodeI
 		return nil, err
 	}
 	return newID, nil
+}
+
+func isFutureRFC3339(raw string, now time.Time) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	return err == nil && t.After(now)
 }
