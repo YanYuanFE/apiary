@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	vendorOverloadCooldown   = 5 * time.Second
 	overloadCooldownDuration = 30 * time.Second
 	creditExhaustedCooldown  = 30 * time.Minute
 	errorCooldownBase        = 30 * time.Second
@@ -105,8 +106,23 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 		}
 		return e.until.Sub(now), true
 
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
-		// Overload / rate-limit: fixed short rest, never climbs backoff ladder.
+	case 529:
+		// Upstream server overload (e.g. Codex server_is_overloaded): very short 5s rest
+		// (Magpie routing.go overloadRest) so failover prefers another healthy account
+		// immediately without taking good Plus/Pro accounts offline for 30s+.
+		until := now.Add(vendorOverloadCooldown)
+		if e == nil {
+			t.entries[key] = &cooldownEntry{until: until, updated: now}
+			return vendorOverloadCooldown, true
+		}
+		e.updated = now
+		if until.After(e.until) {
+			e.until = until
+		}
+		return e.until.Sub(now), true
+
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		// Rate-limit / 503: fixed short rest, never climbs backoff ladder.
 		until := now.Add(overloadCooldownDuration)
 		if e == nil {
 			t.entries[key] = &cooldownEntry{until: until, updated: now}

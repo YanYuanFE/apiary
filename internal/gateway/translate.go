@@ -631,7 +631,17 @@ func (c *irCollector) buildResponsesObject() map[string]any {
 
 func (c *irCollector) writeFailure(msg string) {
 	if !c.stream {
-		writeErr(c.w, http.StatusBadGateway, "api_error", "upstream_stream_failed", msg)
+		st := classifyStreamFailureStatus("", msg)
+		errType := "api_error"
+		errCode := "upstream_stream_failed"
+		if st == http.StatusBadRequest {
+			errType = "invalid_request_error"
+			errCode = "invalid_request_error"
+		} else if st == 529 {
+			errType = "overloaded_error"
+			errCode = "server_is_overloaded"
+		}
+		writeErr(c.w, st, errType, errCode, msg)
 		return
 	}
 	switch c.from {

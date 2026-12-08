@@ -273,6 +273,36 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
+		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+		if isSSE && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			peek := peekSSEBeforeCommit(resp.Body)
+			if ctx.Err() != nil {
+				return 499, false
+			}
+			if peek.failed {
+				switch peek.status {
+				case 529, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+					// Retryable pre-content stream failure (e.g. Codex server_is_overloaded):
+					// nothing has been written to w yet, so gateway can failover/retry transparently.
+					return peek.status, true
+				case http.StatusBadRequest:
+					writeErr(w, http.StatusBadRequest, "invalid_request_error", firstNonEmpty(peek.errCode, "invalid_request_error"), peek.errMsg)
+					return http.StatusBadRequest, false
+				case http.StatusPaymentRequired:
+					writeErr(w, http.StatusPaymentRequired, "billing_error", firstNonEmpty(peek.errCode, "insufficient_quota"), peek.errMsg)
+					return http.StatusPaymentRequired, false
+				}
+			}
+			origBody := resp.Body
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peek.buffered), origBody),
+				Closer: origBody,
+			}
+		}
+
 		if fromProto != toProto && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
@@ -305,7 +335,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 		w.WriteHeader(resp.StatusCode)
 
-		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		if isSSE {
 			streamWithKeepalive(ctx, w, resp.Body, onParked, onUsage, onQuota)
 			return resp.StatusCode, false
 		}

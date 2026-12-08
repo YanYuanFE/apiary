@@ -1107,6 +1107,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	tried := make(map[string]bool, 4)
 	lastCode := http.StatusServiceUnavailable
+	overloadSameRetries := 0
 
 	for {
 		seat := claimedSeat
@@ -1206,6 +1207,23 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				reqCtx.IsToolWakeup = false
 				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
 			}
+			// Match Magpie's codex_backend.go overload retry: if the upstream returned 529
+			// (server_is_overloaded) before any output and no other account is available,
+			// pause briefly and retry once on the same seat rather than surfacing a raw 529.
+			if !nextOK && code == 529 && overloadSameRetries < 1 && r.Context().Err() == nil {
+				overloadSameRetries++
+				timer := time.NewTimer(1200 * time.Millisecond)
+				select {
+				case <-r.Context().Done():
+					timer.Stop()
+				case <-timer.C:
+					if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
+						reqCtx.Now = time.Now()
+						reqCtx.IsToolWakeup = false
+						nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, nil)
+					}
+				}
+			}
 		}
 
 		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
@@ -1235,12 +1253,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		if gw.OnUpstreamStatus != nil && code != 499 && r.Context().Err() == nil {
 			statusForPolicy := code
 			if isErr && code < 400 {
-				lowErr := strings.ToLower(errCode + " " + errMsg)
-				if strings.Contains(lowErr, "overload") || strings.Contains(lowErr, "rate_limit") || strings.Contains(lowErr, "429") {
-					statusForPolicy = http.StatusServiceUnavailable
-				} else {
-					statusForPolicy = http.StatusBadGateway
-				}
+				statusForPolicy = classifyStreamFailureStatus(errCode, errMsg)
 			}
 			if (statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400 {
 				gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
