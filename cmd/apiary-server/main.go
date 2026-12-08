@@ -553,7 +553,7 @@ func main() {
 								continue
 							}
 							var rep provider.UsageReport
-							if json.Unmarshal(uBody, &rep) == nil && rep.UsageScope == "full" {
+							if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
 								if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
 									updated = true
 								}
@@ -1540,9 +1540,16 @@ func main() {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "解析 /usage 结果失败: " + err.Error()})
 				return
 			}
-			if rep.UsageScope == "full" {
-				_ = st.MergeHiveQuotaReport(r.Context(), accountID, acc.Provider, &rep)
-				eventBus.Broadcast("refresh")
+			if rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0) {
+				if merr := st.MergeHiveQuotaReport(r.Context(), accountID, acc.Provider, &rep); merr == nil {
+					if persisted, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && persisted != nil {
+						rep.Quota5hUsedPct = persisted.Quota5hUsedPct
+						rep.Quota7dUsedPct = persisted.Quota7dUsedPct
+						rep.Reset5hAt = persisted.Reset5hAt
+						rep.Reset7dAt = persisted.Reset7dAt
+					}
+					eventBus.Broadcast("refresh")
+				}
 			}
 			writeJSON(w, http.StatusOK, rep)
 			return
