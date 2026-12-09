@@ -263,7 +263,11 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				}
 			} else if seat.Provider == provider.ProviderAgy && resp.StatusCode == http.StatusTooManyRequests {
 				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-					if secs, perr := strconv.Atoi(ra); perr == nil && secs >= 300 {
+					if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
+						const maxResetSeconds = 7 * 24 * 3600
+						if secs > maxResetSeconds {
+							secs = maxResetSeconds
+						}
 						modelForPool := strippedModel
 						if modelForPool == "" {
 							modelForPool = reqMeta.Model

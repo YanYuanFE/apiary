@@ -39,7 +39,7 @@ type Config struct {
 
 func (c *Config) normalize() {
 	if c.MaxActive <= 0 {
-		c.MaxActive = 2
+		c.MaxActive = 4
 	}
 	if c.MaxParked <= 0 {
 		c.MaxParked = 8
@@ -67,6 +67,9 @@ type WorkerHandler struct {
 	rawModelIDs   map[string]bool
 	modelRoutes   map[string]agyEffortRoute
 
+	helpOnce      sync.Once
+	noDefaultCust bool
+
 	parkedMu sync.Mutex
 	closing  bool
 	parked   map[string]*parkedAgyTurn // sessionID -> live parked turn
@@ -87,6 +90,21 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		sem:    make(chan struct{}, cfg.MaxActive),
 		closed: make(chan struct{}),
 	}
+}
+
+func (h *WorkerHandler) supportsNoDefaultCustomizations() bool {
+	h.helpOnce.Do(func() {
+		if strings.TrimSpace(h.cfg.AgyBin) == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, h.cfg.AgyBin, "--help").CombinedOutput()
+		if err == nil && strings.Contains(string(out), "--include-default-customizations") {
+			h.noDefaultCust = true
+		}
+	})
+	return h.noDefaultCust
 }
 
 func (h *WorkerHandler) Register(mux *http.ServeMux) {
@@ -585,9 +603,19 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	seededConv := false
 	if convID == "" && len(prompt) > maxPasteBytes {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
-		return
+		if steps, lastChunk, ok := buildSeedSteps(req, maxPasteBytes); ok {
+			if seededID, serr := WriteSeededConversation(h.cfg.HomeDir, "", steps); serr == nil && seededID != "" {
+				convID = seededID
+				prompt = lastChunk
+				seededConv = true
+			}
+		}
+		if convID == "" {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
+			return
+		}
 	}
 
 	workDir, err := os.MkdirTemp("", "apiary-agy-turn-*")
@@ -618,17 +646,26 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
 
-	if convID != "" && resumePrompt != "" {
+	if convID != "" && resumePrompt != "" && !seededConv {
 		// Attempt native resume first; if agy rejects/exits early before prompt, transparently
 		// rebuild a fresh conversation from the full transcript (matching Magpie agy-tui).
 		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, resumePrompt, req.Stream, mcpSrv, true, saveSessionKey); ok {
 			return
 		}
+		convID = ""
 		if len(prompt) > maxPasteBytes {
-			writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
-			return
+			// Fall back to a freshly seeded conversation DB when resume fails on an oversized chat.
+			if steps, lastChunk, ok := buildSeedSteps(req, maxPasteBytes); ok {
+				if seededID, serr := WriteSeededConversation(h.cfg.HomeDir, "", steps); serr == nil && seededID != "" {
+					convID = seededID
+					prompt = lastChunk
+				}
+			}
+			if convID == "" {
+				writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
+				return
+			}
 		}
-		// Rebuild fresh workDir + MCP server for cold replay.
 		workDir, err = os.MkdirTemp("", "apiary-agy-turn-*")
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
@@ -649,7 +686,6 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
-		convID = ""
 	}
 
 	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream, mcpSrv, false, saveSessionKey)
@@ -810,11 +846,15 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	args := []string{
 		"--settings", settingsJSON,
-		"--model", agyModel,
 	}
+	if h.supportsNoDefaultCustomizations() {
+		args = append(args, "--include-default-customizations=false")
+	}
+	args = append(args, "--model", agyModel)
 	if convID != "" {
 		args = append(args, "--conversation", convID)
 	}
+	logsBefore := snapshotAgyLogs(h.cfg.HomeDir)
 	cmd := exec.CommandContext(context.Background(), h.cfg.AgyBin, args...)
 	cmd.Dir = workDir
 	env := AgyEnv(turnHome, os.Environ())
@@ -858,6 +898,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	go func() {
 		buf := make([]byte, 8192)
 		readySent := false
+		trustConfirmed := false
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
@@ -872,11 +913,19 @@ func (h *WorkerHandler) runInteractiveTurn(
 				}
 				cur := screenBuf.String()
 				screenMu.Unlock()
-				if !readySent && strings.Contains(cur, readyMarker) {
-					readySent = true
-					select {
-					case readyCh <- struct{}{}:
-					default:
+				if !readySent {
+					clean := stripAgyANSI(cur)
+					if !trustConfirmed && detectAgyPromptKind(cur) == "trust" {
+						// Auto-accept the folder trust prompt for our own isolated temp workDir.
+						trustConfirmed = true
+						_, _ = ptmx.Write([]byte("\r"))
+					}
+					if strings.Contains(clean, readyMarker) {
+						readySent = true
+						select {
+						case readyCh <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}
@@ -908,16 +957,40 @@ func (h *WorkerHandler) runInteractiveTurn(
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", msg)
 		return true
 	case <-startTimer.C:
+		screenMu.Lock()
+		snippet := summarizePTYOutput(screenBuf.String())
+		screenMu.Unlock()
 		turn.cleanup()
 		if allowResumeFallback {
 			return false
 		}
-		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", "timed out waiting for agy TUI prompt")
+		msg := "timed out waiting for agy TUI prompt"
+		if snippet != "" {
+			msg += ": " + snippet
+		}
+		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", msg)
 		return true
 	case <-ctx.Done():
 		startTimer.Stop()
 		turn.cleanup()
 		return true
+	}
+
+	// Bounded experiments settle (matching Magpie agy-tui settle()): wait up to 3s for agy to
+	// finish refreshing experiments after login so AGENTS.md, hooks, and MCP tools are loaded.
+	if len(logsBefore) > 0 {
+		settleDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(settleDeadline) {
+			if agyExperimentsReady(h.cfg.HomeDir, workDir, logsBefore) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				turn.cleanup()
+				return true
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	}
 
 	// Inject sanitized prompt via bracketed paste and press Enter.
@@ -985,6 +1058,9 @@ func (h *WorkerHandler) driveTurnLoop(
 
 	ticker := time.NewTicker(livePollPeriod)
 	defer ticker.Stop()
+
+	var idleSince time.Time
+	var lastApprovalDecline time.Time
 
 	resolveOwnDB := func() string {
 		if turn.dbPath != "" {
@@ -1184,7 +1260,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			goto done
 		case <-ticker.C:
 			// Fail fast on agy terminal warning notices (e.g. "⚠ ... Third-party quota reached ... Resets in ...")
-			// so the caller gets an immediate 429/403/400/503 instead of hanging until 60s/300s timeout.
+			// and handle unexpected approval prompts or idle-return-to-prompt without a reply (matching Magpie agy-tui).
 			if turn.sentText == "" && turn.sentThink == "" {
 				turn.screenMu.Lock()
 				rawScreen := turn.screenBuf.String()
@@ -1192,6 +1268,25 @@ func (h *WorkerHandler) driveTurnLoop(
 				if se := detectAgyScreenNotice(rawScreen); se != nil {
 					writeScreenErr(se)
 					return
+				}
+				if detectAgyPromptKind(rawScreen) == "approval" && time.Since(lastApprovalDecline) > time.Second {
+					// Auto-decline agy's own built-in tool approval prompt (never accept).
+					lastApprovalDecline = time.Now()
+					_, _ = turn.ptmx.Write([]byte("\x1b"))
+				}
+				cleanScreen := stripAgyANSI(rawScreen)
+				lastBusy := strings.LastIndex(cleanScreen, busyMarker)
+				lastReady := strings.LastIndex(cleanScreen, readyMarker)
+				if lastBusy >= 0 && lastReady > lastBusy {
+					if idleSince.IsZero() {
+						idleSince = time.Now()
+					} else if time.Since(idleSince) >= 5*time.Second {
+						// agy returned to its idle prompt after being busy and produced no reply.
+						exitedAbnormal = true
+						goto done
+					}
+				} else {
+					idleSince = time.Time{}
 				}
 			}
 			p := resolveOwnDB()

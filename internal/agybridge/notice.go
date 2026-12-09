@@ -24,14 +24,76 @@ var (
 	agyErrIDLineRe  = regexp.MustCompile(`^Error ID: [\w-]+$`)
 	agyRetriesRe    = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
 	agyResetRe      = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
-	agyQuotaRe      = regexp.MustCompile(`(?i)(?:third-party quota reached|quota reached|quota exceeded|resource_exhausted|rate[ -]?limit|too many requests|code 429|http 429)`)
+	agyQuotaRe      = regexp.MustCompile(`(?i)(?:third-party quota reached|individual quota reached|quota reached|quota exceeded|quota_exhausted|resource_exhausted|model_capacity_exhausted|rate[ -]?limit|too many requests|code 429|http 429)`)
 	agyCreditsRe    = regexp.MustCompile(`(?i)ai credits balance is too low`)
 	agyDisabledRe   = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
 	agyVerifyRe     = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
 	agySafetyRe     = regexp.MustCompile(`(?i)blocked by content safety filters`)
-	agyBusyRe       = regexp.MustCompile(`(?i)(?:no capacity|overloaded|unavailable \(code 503\)|http 503)`)
-	agyAuthRe       = regexp.MustCompile(`(?i)(?:unauthenticated|authentication failed|code 401|http 401)`)
+	agyBusyRe       = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
+	agyAuthRe       = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
+	agyStatusLineRe = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
+
+	agyApprovalRe = regexp.MustCompile(`(?m)^[ \t>]*1\.\s+Yes\b[^\n]*\n(?:[^\n]*\n){0,8}?[ \t>]*\d+\.\s+No,\s*(?:deny|cancel)\b`)
+	agyQuestionRe = regexp.MustCompile(`(?m)^[ \t]*Question \d+/\d+:`)
+	agyTrustRe    = regexp.MustCompile(`Do you trust the contents of this project\?`)
+	agyTrustOptRe = regexp.MustCompile(`^[ \t>]*(?:Yes, I trust this folder|No, exit)\b`)
+	agySkipBackRe = regexp.MustCompile(`esc (?:Skip|Back)`)
+	agyNavigateRe = regexp.MustCompile(`^\s*↑/↓ Navigate · `)
 )
+
+// stripAgyANSI strips ANSI CSI/OSC escape sequences and normalizes CR to LF.
+func stripAgyANSI(raw string) string {
+	clean := agyANSIRe.ReplaceAllString(raw, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	return strings.ReplaceAll(clean, "\r", "\n")
+}
+
+// detectAgyPromptKind mirrors Magpie agy-tui's promptKind(screen), classifying
+// interactive agy prompts ("trust", "approval", "question", "choice") so the
+// worker can respond or fail fast instead of hanging until timeout.
+func detectAgyPromptKind(rawScreen string) string {
+	s := stripAgyANSI(rawScreen)
+	if strings.Contains(s, readyMarker) {
+		return ""
+	}
+	if agyApprovalRe.MatchString(s) {
+		return "approval"
+	}
+	rawLines := strings.Split(s, "\n")
+	var nonEmpty []string
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty = append(nonEmpty, l)
+		}
+	}
+	foot := nonEmpty
+	if len(foot) > 4 {
+		foot = foot[len(foot)-4:]
+	}
+	if agyQuestionRe.MatchString(s) {
+		for _, l := range foot {
+			if agySkipBackRe.MatchString(l) {
+				return "question"
+			}
+		}
+	}
+	if agyTrustRe.MatchString(s) {
+		for _, l := range foot {
+			if agyTrustOptRe.MatchString(l) {
+				return "trust"
+			}
+		}
+	}
+	if !strings.Contains(s, busyMarker) {
+		return ""
+	}
+	for _, l := range foot {
+		if agyNavigateRe.MatchString(l) && !strings.Contains(l, "tab Complete") {
+			return "choice"
+		}
+	}
+	return ""
+}
 
 // parseAgyResetSeconds parses durations like "Resets in 152h20m17s" or "reset after 1d2h30m"
 // (matching Magpie agy-tui's resetSeconds).
@@ -140,6 +202,40 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 	case agyAuthRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: said}
 	default:
+		if m := agyStatusLineRe.FindStringSubmatch(said); len(m) == 4 {
+			code, _ := strconv.Atoi(m[2])
+			if code == http.StatusTooManyRequests || agyQuotaRe.MatchString(said) {
+				return &agyScreenError{
+					Status:            http.StatusTooManyRequests,
+					ErrType:           "rate_limit_error",
+					ErrCode:           "agy_quota_reached",
+					Message:           "Antigravity quota or rate limit reached: " + said,
+					RetryAfterSeconds: parseAgyResetSeconds(said),
+				}
+			}
+			if code == http.StatusUnauthorized {
+				return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: said}
+			}
+			if code == http.StatusForbidden {
+				return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_forbidden", Message: said}
+			}
+			status := code
+			if status < 400 || status >= 600 {
+				status = http.StatusBadGateway
+			}
+			errType := "api_error"
+			switch {
+			case status == http.StatusNotFound:
+				errType = "not_found_error"
+			case status == http.StatusRequestEntityTooLarge:
+				errType = "request_too_large"
+			case status == http.StatusServiceUnavailable || status == 529:
+				errType = "overloaded_error"
+			case status >= 400 && status < 500:
+				errType = "invalid_request_error"
+			}
+			return &agyScreenError{Status: status, ErrType: errType, ErrCode: "agy_upstream_error", Message: said}
+		}
 		return nil
 	}
 }
