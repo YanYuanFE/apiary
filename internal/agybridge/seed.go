@@ -129,10 +129,16 @@ func chunkPromptText(text string, maxBytes int) []string {
 }
 
 // buildSeedSteps converts an OpenAI chat request into agy conversation steps + a final
-// prompt chunk guaranteed to fit within budget bytes (matching Magpie index.mjs seedSteps).
+// prompt chunk guaranteed to fit within budget bytes, extracting any inline image/video
+// attachments in order (matching Magpie index.mjs seedSteps).
 func buildSeedSteps(req chatReq, budget int) (steps []agySeedStep, finalPrompt string, ok bool) {
+	steps, finalPrompt, _, err := buildSeedStepsWithMedia(req, budget)
+	return steps, finalPrompt, err == nil && len(steps) > 0
+}
+
+func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, finalPrompt string, media []agyMedia, err error) {
 	if len(req.Messages) == 0 {
-		return nil, "", false
+		return nil, "", nil, nil
 	}
 	var systemParts []string
 	var groups []agySeedStep
@@ -149,7 +155,11 @@ func buildSeedSteps(req chatReq, budget int) (steps []agySeedStep, finalPrompt s
 	}
 
 	for _, m := range req.Messages {
-		text := strings.TrimSpace(extractMsgText(m.Content))
+		partText, perr := extractMsgParts(m.Content, &media)
+		if perr != nil {
+			return nil, "", nil, perr
+		}
+		text := strings.TrimSpace(partText)
 		switch strings.ToLower(strings.TrimSpace(m.Role)) {
 		case "system", "developer":
 			if text != "" {
@@ -176,7 +186,7 @@ func buildSeedSteps(req chatReq, budget int) (steps []agySeedStep, finalPrompt s
 		}
 	}
 	if len(groups) == 0 {
-		return nil, "", false
+		return nil, "", media, nil
 	}
 	if groups[len(groups)-1].Role != "user" {
 		// Ensure the final typed prompt is a user turn.
@@ -219,10 +229,7 @@ func buildSeedSteps(req chatReq, budget int) (steps []agySeedStep, finalPrompt s
 	for _, part := range typed[:len(typed)-1] {
 		steps = append(steps, agySeedStep{Role: "user", Text: part})
 	}
-	if len(steps) == 0 {
-		return nil, finalPrompt, false
-	}
-	return steps, finalPrompt, true
+	return steps, finalPrompt, media, nil
 }
 
 func agyWorkspaceURI(dir string) string {

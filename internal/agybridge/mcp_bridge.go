@@ -354,8 +354,16 @@ func writeHomeMCPConfig(homeDir, serverURL string) error {
 	return os.Rename(tmp, cfgPath)
 }
 
+type agySpareReturnMeta struct {
+	agyModel  string
+	toolsHash string
+	scopeKey  string
+}
+
 type parkedAgyTurn struct {
 	sessionID string
+	term      *agyLiveTerminal
+	spareMeta *agySpareReturnMeta
 	workDir   string
 	ptmx      *os.File
 	cmd       *exec.Cmd
@@ -391,6 +399,10 @@ func (p *parkedAgyTurn) cleanup() {
 		p.mu.Lock()
 		p.closed = true
 		p.mu.Unlock()
+		if p.term != nil {
+			p.term.cleanup()
+			return
+		}
 		if p.mcpSrv != nil {
 			p.mcpSrv.Close()
 		}

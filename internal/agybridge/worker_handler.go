@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/creack/pty"
-
 	"github.com/apiary-dev/apiary/internal/provider"
 )
 
@@ -75,6 +73,7 @@ type WorkerHandler struct {
 	parked   map[string]*parkedAgyTurn // sessionID -> live parked turn
 
 	sessions agySessionCache
+	spares   agySparePool
 }
 
 type agyEffortRoute struct {
@@ -117,6 +116,7 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 func (h *WorkerHandler) Close() {
 	h.once.Do(func() {
 		close(h.closed)
+		h.spares.closeAll()
 		h.parkedMu.Lock()
 		h.closing = true
 		all := make([]*parkedAgyTurn, 0, len(h.parked))
@@ -569,19 +569,26 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	prompt := buildTranscriptPrompt(req)
-	if strings.TrimSpace(prompt) == "" {
+	prompt, media, mediaErr := buildTranscriptPromptWithMedia(req)
+	if mediaErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", mediaErr.Error())
+		return
+	}
+	if strings.TrimSpace(prompt) == "" && len(media) == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages cannot be empty")
 		return
 	}
 
 	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
+	parsedTools := parseOpenAITools(req.Tools)
+	toolsHash := agyToolsHash(parsedTools)
 
 	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey
 	// BEFORE enforcing the 180 KiB single-paste limit on the full replayed transcript, so long
 	// conversations that only send a small new user message can still resume natively.
 	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
 	var resumePrompt string
+	var resumeMedia []agyMedia
 	var saveSessionKey func(convUUID, replyText string)
 	if scopeKey != "" {
 		saveSessionKey = func(convUUID, replyText string) {
@@ -594,10 +601,13 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
 			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
 			if reusedUUID, ok := h.sessions.Take(prefixKey, h.cfg.HomeDir, time.Now()); ok {
-				lastText := strings.TrimSpace(extractMsgText(req.Messages[len(req.Messages)-1].Content))
-				if lastText != "" && len(lastText) <= maxPasteBytes {
+				var rMedia []agyMedia
+				lastPart, rerr := extractMsgParts(req.Messages[len(req.Messages)-1].Content, &rMedia)
+				lastText := strings.TrimSpace(lastPart)
+				if rerr == nil && (lastText != "" || len(rMedia) > 0) && len(lastText) <= maxPasteBytes {
 					convID = reusedUUID
 					resumePrompt = lastText
+					resumeMedia = rMedia
 				}
 			}
 		}
@@ -605,10 +615,12 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 
 	seededConv := false
 	if convID == "" && len(prompt) > maxPasteBytes {
-		if steps, lastChunk, ok := buildSeedSteps(req, maxPasteBytes); ok {
-			if seededID, serr := WriteSeededConversation(h.cfg.HomeDir, "", steps); serr == nil && seededID != "" {
+		steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
+		if serr == nil && len(steps) > 0 {
+			if seededID, werr := WriteSeededConversation(h.cfg.HomeDir, "", steps); werr == nil && seededID != "" {
 				convID = seededID
 				prompt = lastChunk
+				media = seedMedia
 				seededConv = true
 			}
 		}
@@ -618,47 +630,23 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	workDir, err := os.MkdirTemp("", "apiary-agy-turn-*")
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
-		return
-	}
-
-	_ = SettleHome(h.cfg.HomeDir)
-	parsedTools := parseOpenAITools(req.Tools)
-	settingsJSON, err := WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
-	if err != nil {
-		_ = os.RemoveAll(workDir)
-		writeErr(w, http.StatusInternalServerError, "api_error", "workspace_setup_error", err.Error())
-		return
-	}
-
-	var mcpSrv *agyMCPServer
-	if len(parsedTools) > 0 {
-		mcpSrv, err = newAgyMCPServer(parsedTools)
-		if err != nil {
-			_ = os.RemoveAll(workDir)
-			writeErr(w, http.StatusInternalServerError, "api_error", "mcp_bridge_error", err.Error())
-			return
-		}
-	}
-
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
 
-	if convID != "" && resumePrompt != "" && !seededConv {
-		// Attempt native resume first; if agy rejects/exits early before prompt, transparently
-		// rebuild a fresh conversation from the full transcript (matching Magpie agy-tui).
-		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, resumePrompt, req.Stream, mcpSrv, true, saveSessionKey); ok {
+	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0) && !seededConv {
+		// Attempt native resume first (reusing warm spare PTY if available); if agy rejects/exits
+		// early before prompt, transparently rebuild a fresh conversation from the full transcript.
+		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, true, saveSessionKey); ok {
 			return
 		}
 		convID = ""
 		if len(prompt) > maxPasteBytes {
-			// Fall back to a freshly seeded conversation DB when resume fails on an oversized chat.
-			if steps, lastChunk, ok := buildSeedSteps(req, maxPasteBytes); ok {
-				if seededID, serr := WriteSeededConversation(h.cfg.HomeDir, "", steps); serr == nil && seededID != "" {
+			steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
+			if serr == nil && len(steps) > 0 {
+				if seededID, werr := WriteSeededConversation(h.cfg.HomeDir, "", steps); werr == nil && seededID != "" {
 					convID = seededID
 					prompt = lastChunk
+					media = seedMedia
 				}
 			}
 			if convID == "" {
@@ -666,29 +654,9 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
-		workDir, err = os.MkdirTemp("", "apiary-agy-turn-*")
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
-			return
-		}
-		settingsJSON, err = WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
-		if err != nil {
-			_ = os.RemoveAll(workDir)
-			writeErr(w, http.StatusInternalServerError, "api_error", "workspace_setup_error", err.Error())
-			return
-		}
-		mcpSrv = nil
-		if len(parsedTools) > 0 {
-			mcpSrv, err = newAgyMCPServer(parsedTools)
-			if err != nil {
-				_ = os.RemoveAll(workDir)
-				writeErr(w, http.StatusInternalServerError, "api_error", "mcp_bridge_error", err.Error())
-				return
-			}
-		}
 	}
 
-	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, workDir, settingsJSON, convID, prompt, req.Stream, mcpSrv, false, saveSessionKey)
+	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, prompt, media, req.Stream, parsedTools, toolsHash, false, saveSessionKey)
 }
 
 func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
@@ -803,203 +771,173 @@ func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
 func (h *WorkerHandler) runInteractiveTurn(
 	ctx context.Context,
 	w http.ResponseWriter,
-	clientModel, agyModel, workDir, settingsJSON, convID, prompt string,
+	clientModel, agyModel, scopeKey, convID, prompt string,
+	media []agyMedia,
 	stream bool,
-	mcpSrv *agyMCPServer,
+	parsedTools []agyMCPTool,
+	toolsHash string,
 	allowResumeFallback bool,
 	onCompleted func(convUUID, replyText string),
 ) bool {
-	// Bind this turn strictly to its own conversation DB and starting step cursor so concurrent
-	// turns on the same Hive Pod can never read another caller's conversation or reply.
-	var dbPath string
-	var knownDBs map[string]bool
+	// Try reusing a warm spare PTY first (conversation-bound spare if convID != "", or
+	// pre-warmed fresh spare if convID == ""), matching Magpie agy-tui startTurn/spares.
+	spareLookupScope := ""
+	if convID != "" {
+		spareLookupScope = scopeKey
+	}
+	spareKey := agySpareKey(agyModel, toolsHash, convID, spareLookupScope)
+	term := h.spares.take(ctx, spareKey)
+
+	if term == nil {
+		var err error
+		term, err = h.launchAgyTerminal(agyModel, convID, parsedTools)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, "api_error", "agy_pty_start_error", err.Error())
+			return true
+		}
+		select {
+		case <-term.bootDone:
+		case <-ctx.Done():
+			term.cleanup()
+			return true
+		}
+		if term.bootErr != nil {
+			status := term.bootStatus
+			if status == 0 {
+				status = http.StatusBadGateway
+			}
+			code := term.bootErrCode
+			if code == "" {
+				code = "agy_exited_early"
+			}
+			errMsg := term.bootErr.Error()
+			term.cleanup()
+			if allowResumeFallback {
+				return false
+			}
+			writeErr(w, status, "api_error", code, errMsg)
+			return true
+		}
+	}
+
+	// Pre-warm a fresh spare for the next new request with the same (model, tools).
+	if convID == "" {
+		go h.prewarmFreshSpare(agyModel, parsedTools, toolsHash)
+	}
+
+	// Reset rolling screen buffer before this turn so reused spare PTYs start with a clean screen.
+	term.screenMu.Lock()
+	term.screenBuf.Reset()
+	term.screenMu.Unlock()
+
+	// Refresh SQLite step & gen_metadata baselines right before pasting this turn's prompt.
+	dbPath := term.dbPath
+	knownDBs := term.knownDBs
 	stepBase := int64(-1)
 	genMetaBase := int64(-1)
 	baselineKnown := true
-	if convID != "" {
+	if dbPath != "" {
+		stepBase, baselineKnown = LastStepIndex(dbPath)
+		if gIdx, ok := LastGenMetaIndex(dbPath); ok {
+			genMetaBase = gIdx
+		}
+	} else if convID != "" {
 		dbPath = ConversationDBPath(h.cfg.HomeDir, convID)
+		term.dbPath = dbPath
 		stepBase, baselineKnown = LastStepIndex(dbPath)
 		if gIdx, ok := LastGenMetaIndex(dbPath); ok {
 			genMetaBase = gIdx
 		}
 	} else {
 		knownDBs = SnapshotConversationDBs(h.cfg.HomeDir)
+		term.knownDBs = knownDBs
 	}
-
-	// Isolate each turn's HOME/mcp_config.json under workDir/.turn-home so concurrent tool
-	// turns never overwrite each other and non-tool turns never inherit stale MCP ports.
-	turnHome := h.cfg.HomeDir
-	var isoErr error
-	if mcpSrv != nil {
-		turnHome, isoErr = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, mcpSrv.url)
-	} else {
-		turnHome, isoErr = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, "")
-	}
-	if isoErr != nil {
-		if mcpSrv != nil {
-			mcpSrv.Close()
-		}
-		_ = os.RemoveAll(workDir)
-		writeErr(w, http.StatusInternalServerError, "api_error", "mcp_config_error", isoErr.Error())
-		return true
-	}
-
-	args := []string{
-		"--settings", settingsJSON,
-	}
-	if h.supportsNoDefaultCustomizations() {
-		args = append(args, "--include-default-customizations=false")
-	}
-	args = append(args, "--model", agyModel)
-	if convID != "" {
-		args = append(args, "--conversation", convID)
-	}
-	logsBefore := snapshotAgyLogs(h.cfg.HomeDir)
-	cmd := exec.CommandContext(context.Background(), h.cfg.AgyBin, args...)
-	cmd.Dir = workDir
-	env := AgyEnv(turnHome, os.Environ())
-	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
-		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
-	}
-	cmd.Env = env
-
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 50, Cols: 200})
-	if err != nil {
-		if mcpSrv != nil {
-			mcpSrv.Close()
-		}
-		_ = os.RemoveAll(workDir)
-		writeErr(w, http.StatusBadGateway, "api_error", "agy_pty_start_error", err.Error())
-		return true
-	}
-
-	screenMu := &sync.Mutex{}
-	screenBuf := &strings.Builder{}
-	readyCh := make(chan struct{}, 1)
-	exitedCh := make(chan error, 1)
 
 	turn := &parkedAgyTurn{
 		sessionID: newAgySessionID(),
-		workDir:   workDir,
-		ptmx:      ptmx,
-		cmd:       cmd,
-		mcpSrv:    mcpSrv,
-		exitedCh:  exitedCh,
-		screenMu:  screenMu,
-		screenBuf: screenBuf,
+		term:      term,
+		spareMeta: &agySpareReturnMeta{
+			agyModel:  agyModel,
+			toolsHash: toolsHash,
+			scopeKey:  scopeKey,
+		},
+		workDir:     term.workDir,
+		ptmx:        term.ptmx,
+		cmd:         term.cmd,
+		mcpSrv:      term.mcpSrv,
+		exitedCh:    term.exitedCh,
+		screenMu:    term.screenMu,
+		screenBuf:   term.screenBuf,
 		dbPath:      dbPath,
 		knownDBs:    knownDBs,
 		stepBase:    stepBase,
 		genMetaBase: genMetaBase,
 		baseKnown:   baselineKnown,
+		onCompleted: onCompleted,
 	}
 
-	// Read PTY output, answer terminal capability queries (DA2 / OSC 10 / OSC 11), and detect readiness.
-	go func() {
-		buf := make([]byte, 8192)
-		readySent := false
-		trustConfirmed := false
-		for {
-			n, rerr := ptmx.Read(buf)
-			if n > 0 {
-				chunk := string(buf[:n])
-				answerTerminalQueries(ptmx, chunk)
-				screenMu.Lock()
-				screenBuf.WriteString(chunk)
-				if screenBuf.Len() > 64<<10 {
-					s := screenBuf.String()
-					screenBuf.Reset()
-					screenBuf.WriteString(s[len(s)-(32<<10):])
+	// Attach inline image/video media files via bracketed path paste (matching Magpie index.mjs).
+	if len(media) > 0 {
+		attachDir := filepath.Join(term.workDir, fmt.Sprintf("attachments-%d", time.Now().UnixNano()))
+		files, merr := writeAgyMedia(attachDir, media)
+		if merr != nil {
+			turn.cleanup()
+			writeErr(w, http.StatusInternalServerError, "api_error", "media_write_error", merr.Error())
+			return true
+		}
+		sent := 0
+		for _, paste := range agyAttachmentPastes(files) {
+			_, _ = term.ptmx.Write([]byte(paste))
+			sent += agyPasteLines
+			if sent > len(files) {
+				sent = len(files)
+			}
+			attachDeadline := time.Now().Add(15 * time.Second)
+			attachedOK := false
+			for time.Now().Before(attachDeadline) {
+				term.screenMu.Lock()
+				cur := term.screenBuf.String()
+				term.screenMu.Unlock()
+				if countAgyAttached(cur) >= sent {
+					attachedOK = true
+					break
 				}
-				cur := screenBuf.String()
-				screenMu.Unlock()
-				if !readySent {
-					clean := stripAgyANSI(cur)
-					if !trustConfirmed && detectAgyPromptKind(cur) == "trust" {
-						// Auto-accept the folder trust prompt for our own isolated temp workDir.
-						trustConfirmed = true
-						_, _ = ptmx.Write([]byte("\r"))
-					}
-					if strings.Contains(clean, readyMarker) {
-						readySent = true
-						select {
-						case readyCh <- struct{}{}:
-						default:
-						}
-					}
+				select {
+				case <-ctx.Done():
+					turn.cleanup()
+					return true
+				case <-term.exitedCh:
+					turn.cleanup()
+					writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", "agy exited while attaching media")
+					return true
+				case <-time.After(100 * time.Millisecond):
 				}
 			}
-			if rerr != nil {
-				exitedCh <- rerr
-				return
-			}
-		}
-	}()
-
-	// Wait for agy interactive prompt to draw `? for shortcuts`.
-	startTimer := time.NewTimer(h.cfg.StartWait)
-	select {
-	case <-readyCh:
-		startTimer.Stop()
-	case <-exitedCh:
-		startTimer.Stop()
-		screenMu.Lock()
-		snippet := summarizePTYOutput(screenBuf.String())
-		screenMu.Unlock()
-		turn.cleanup()
-		if allowResumeFallback {
-			return false
-		}
-		msg := "agy exited before showing prompt"
-		if snippet != "" {
-			msg += ": " + snippet
-		}
-		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", msg)
-		return true
-	case <-startTimer.C:
-		screenMu.Lock()
-		snippet := summarizePTYOutput(screenBuf.String())
-		screenMu.Unlock()
-		turn.cleanup()
-		if allowResumeFallback {
-			return false
-		}
-		msg := "timed out waiting for agy TUI prompt"
-		if snippet != "" {
-			msg += ": " + snippet
-		}
-		writeErr(w, http.StatusGatewayTimeout, "api_error", "agy_start_timeout", msg)
-		return true
-	case <-ctx.Done():
-		startTimer.Stop()
-		turn.cleanup()
-		return true
-	}
-
-	// Bounded experiments settle (matching Magpie agy-tui settle()): wait up to 3s for agy to
-	// finish refreshing experiments after login so AGENTS.md, hooks, and MCP tools are loaded.
-	if len(logsBefore) > 0 {
-		settleDeadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(settleDeadline) {
-			if agyExperimentsReady(h.cfg.HomeDir, workDir, logsBefore) {
-				break
-			}
-			select {
-			case <-ctx.Done():
+			if !attachedOK {
+				term.screenMu.Lock()
+				cur := term.screenBuf.String()
+				term.screenMu.Unlock()
+				got := countAgyAttached(cur)
+				snippet := summarizePTYOutput(cur)
 				turn.cleanup()
+				msg := fmt.Sprintf("agy didn't attach %d media file(s) (it shows %d)", len(files), got)
+				if snippet != "" {
+					msg += ": " + snippet
+				}
+				writeErr(w, http.StatusBadGateway, "api_error", "agy_attach_failed", msg)
 				return true
-			case <-time.After(100 * time.Millisecond):
 			}
 		}
 	}
 
 	// Inject sanitized prompt via bracketed paste and press Enter.
 	pasted := sanitizePaste(prompt)
-	_, _ = ptmx.Write([]byte("\x1b[200~" + pasted + "\x1b[201~"))
-	time.Sleep(150 * time.Millisecond)
-	_, _ = ptmx.Write([]byte("\r"))
+	if pasted != "" {
+		_, _ = term.ptmx.Write([]byte("\x1b[200~" + pasted + "\x1b[201~"))
+		time.Sleep(150 * time.Millisecond)
+	}
+	_, _ = term.ptmx.Write([]byte("\r"))
 
-	turn.onCompleted = onCompleted
 	h.driveTurnLoop(ctx, w, clientModel, stream, turn)
 	return true
 }
@@ -1347,8 +1285,18 @@ done:
 		return
 	}
 	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
-		if uuid := agyConversationUUIDFromDB(turn.dbPath); uuid != "" {
-			turn.onCompleted(uuid, turn.sentText)
+		if convUUID := agyConversationUUIDFromDB(turn.dbPath); convUUID != "" {
+			turn.onCompleted(convUUID, turn.sentText)
+			// Retain the live agy terminal in the spares pool so the next turn of this conversation
+			// skips cold-start latency (matching Magpie agy-tui leaveSpare).
+			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil {
+				turn.term.convID = convUUID
+				turn.term.dbPath = turn.dbPath
+				sKey := agySpareKey(turn.spareMeta.agyModel, turn.spareMeta.toolsHash, convUUID, turn.spareMeta.scopeKey)
+				if h.spares.put(sKey, turn.term) {
+					keptParked = true
+				}
+			}
 		}
 	}
 	if stream {
@@ -1417,12 +1365,23 @@ func sanitizePaste(s string) string {
 }
 
 func buildTranscriptPrompt(req chatReq) string {
+	p, _, _ := buildTranscriptPromptWithMedia(req)
+	return p
+}
+
+func buildTranscriptPromptWithMedia(req chatReq) (string, []agyMedia, error) {
+	var media []agyMedia
 	if len(req.Messages) == 1 && strings.EqualFold(req.Messages[0].Role, "user") {
-		return extractMsgText(req.Messages[0].Content)
+		txt, err := extractMsgParts(req.Messages[0].Content, &media)
+		return txt, media, err
 	}
 	var parts []string
 	for _, m := range req.Messages {
-		txt := strings.TrimSpace(extractMsgText(m.Content))
+		rawTxt, err := extractMsgParts(m.Content, &media)
+		if err != nil {
+			return "", nil, err
+		}
+		txt := strings.TrimSpace(rawTxt)
 		if txt == "" {
 			continue
 		}
@@ -1435,7 +1394,7 @@ func buildTranscriptPrompt(req chatReq) string {
 			parts = append(parts, "[User]\n"+txt)
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), media, nil
 }
 
 func extractMsgText(v any) string {

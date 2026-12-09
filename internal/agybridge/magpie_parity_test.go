@@ -1,7 +1,10 @@
 package agybridge
 
 import (
+	"context"
 	"database/sql"
+	"encoding/base64"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -182,5 +185,114 @@ func TestDetectAgyPromptKindAndStripANSI(t *testing.T) {
 	}
 	if got := detectAgyPromptKind(trustScreen + "\n" + readyWithANSI); got != "" {
 		t.Fatalf("expected empty prompt kind once readyMarker is shown, got %q", got)
+	}
+}
+
+func TestMediaExtractionWritePasteAndAttached(t *testing.T) {
+	pngData := base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', 1, 2, 3})
+	mp4Data := base64.StdEncoding.EncodeToString([]byte("fake-mp4-bytes"))
+	jpgData := base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xe0})
+
+	var media []agyMedia
+	content := []any{
+		map[string]any{"type": "text", "text": "Describe these:"},
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + pngData}},
+		map[string]any{"type": "video_url", "video_url": map[string]any{"url": "data:video/mp4;base64," + mp4Data}},
+		map[string]any{"type": "file", "file": map[string]any{"filename": "photo.jpg", "file_data": jpgData}},
+	}
+	text, err := extractMsgParts(content, &media)
+	if err != nil {
+		t.Fatalf("extractMsgParts failed: %v", err)
+	}
+	wantText := "Describe these:\n[Image 1]\n[Video 1]\n[Image 2]"
+	if text != wantText {
+		t.Fatalf("text = %q, want %q", text, wantText)
+	}
+	if len(media) != 3 {
+		t.Fatalf("expected 3 media items, got %d", len(media))
+	}
+
+	dir := filepath.Join(t.TempDir(), "att")
+	files, err := writeAgyMedia(dir, media)
+	if err != nil {
+		t.Fatalf("writeAgyMedia failed: %v", err)
+	}
+	if filepath.Base(files[0]) != "image-1.png" || filepath.Base(files[1]) != "video-1.mp4" || filepath.Base(files[2]) != "image-2.jpg" {
+		t.Fatalf("unexpected written filenames: %v", files)
+	}
+
+	// Verify >20 files split into multiple bracketed pastes and quote spaces.
+	var many []string
+	for i := 0; i < 25; i++ {
+		many = append(many, fmt.Sprintf("/tmp/my folder/img-%d.png", i))
+	}
+	pastes := agyAttachmentPastes(many)
+	if len(pastes) != 2 {
+		t.Fatalf("expected 2 paste batches for 25 files, got %d", len(pastes))
+	}
+	if !strings.HasPrefix(pastes[0], "\x1b[200~'/tmp/my folder/img-0.png'") || !strings.HasSuffix(pastes[0], "\x1b[201~") {
+		t.Fatalf("unexpected paste batch formatting: %q", pastes[0][:80])
+	}
+
+	// Reject remote URL, PDF, and audio.
+	for _, bad := range []any{
+		[]any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}}},
+		[]any{map[string]any{"type": "file", "file": map[string]any{"filename": "doc.pdf", "file_data": pngData}}},
+		[]any{map[string]any{"type": "input_audio", "input_audio": map[string]any{"format": "wav"}}},
+	} {
+		var m []agyMedia
+		if _, err := extractMsgParts(bad, &m); err == nil {
+			t.Fatalf("expected error for unsupported media %#v", bad)
+		}
+	}
+
+	// countAgyAttached reads the latest attachment count across ANSI codes.
+	screen := "\x1b[2m📎 1 media attached\x1b[0m\n...\n\x1b[32m📎 3 media attached\x1b[0m"
+	if got := countAgyAttached(screen); got != 3 {
+		t.Fatalf("countAgyAttached = %d, want 3", got)
+	}
+}
+
+func TestAgySparePoolPutTakeEvictionAndClose(t *testing.T) {
+	newReadyTerm := func(dir string) *agyLiveTerminal {
+		term := &agyLiveTerminal{
+			workDir:  dir,
+			bootDone: make(chan struct{}),
+		}
+		term.alive.Store(true)
+		close(term.bootDone)
+		return term
+	}
+
+	var pool agySparePool
+	t1 := newReadyTerm(t.TempDir())
+	t2 := newReadyTerm(t.TempDir())
+	t3 := newReadyTerm(t.TempDir())
+	t4 := newReadyTerm(t.TempDir())
+
+	if !pool.put("k1", t1) || !pool.put("k2", t2) || !pool.put("k3", t3) {
+		t.Fatal("expected first 3 spares to fit")
+	}
+	// Putting a 4th spare evicts k1 (FIFO, maxAgySpares = 3).
+	if !pool.put("k4", t4) {
+		t.Fatal("expected 4th spare to be accepted after evicting oldest")
+	}
+	if got := pool.take(context.Background(), "k1"); got != nil {
+		t.Fatal("expected k1 to have been evicted")
+	}
+	got2 := pool.take(context.Background(), "k2")
+	if got2 != t2 {
+		t.Fatalf("expected to take t2, got %v", got2)
+	}
+	if pool.take(context.Background(), "k2") != nil {
+		t.Fatal("expected second take of k2 to return nil")
+	}
+
+	pool.closeAll()
+	if t3.alive.Load() || t4.alive.Load() {
+		t.Fatal("expected closeAll to clean up remaining spares")
+	}
+	if pool.put("k5", newReadyTerm(t.TempDir())) {
+		t.Fatal("expected put after closeAll to return false")
 	}
 }
