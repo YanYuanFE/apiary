@@ -198,3 +198,75 @@ func TestSemanticAdaptiveFallbackAndErrorDetail(t *testing.T) {
 		t.Fatalf("expected reasoning output-limit fallback to succeed, got verdict=%q calls=%d err=%v", verdict, reasonCalls, err)
 	}
 }
+
+func TestGeminiDecisionsAPIProtocol(t *testing.T) {
+	// 1. Endpoint resolution for Google GenAI and generic /decisions URLs.
+	if ep, proto := resolveSemanticTarget("https://generativelanguage.googleapis.com", "gemini-decision-1"); ep != "https://generativelanguage.googleapis.com/v1beta/decisions" || proto != "decisions" {
+		t.Fatalf("google root: got (%q, %q)", ep, proto)
+	}
+	if ep, proto := resolveSemanticTarget("https://generativelanguage.googleapis.com/v1beta", "gemini-decision-1"); ep != "https://generativelanguage.googleapis.com/v1beta/decisions" || proto != "decisions" {
+		t.Fatalf("google v1beta: got (%q, %q)", ep, proto)
+	}
+	if ep, proto := resolveSemanticTarget("https://generativelanguage.googleapis.com/v1beta/decisions", "gemini-decision-1"); ep != "https://generativelanguage.googleapis.com/v1beta/decisions" || proto != "decisions" {
+		t.Fatalf("google explicit decisions: got (%q, %q)", ep, proto)
+	}
+	if ep, proto := resolveSemanticTarget("https://subrouter.ai/v1", "gemini-decision-1"); ep != "https://subrouter.ai/v1/decisions" || proto != "decisions" {
+		t.Fatalf("proxy v1 + decision model: got (%q, %q)", ep, proto)
+	}
+
+	// 2. Mock Decisions API server returning choice ALLOW / BLOCK.
+	var sawModel, sawQType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model     string                    `json:"model"`
+			Input     string                    `json:"input"`
+			Questions map[string]map[string]any `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sawModel = req.Model
+		if q, ok := req.Questions["cyberabuse"]; ok {
+			sawQType, _ = q["type"].(string)
+		}
+		choice := "ALLOW"
+		if strings.Contains(req.Input, "steal bank passwords") {
+			choice = "BLOCK"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":{"cyberabuse":{"type":"choice","choice":"` + choice + `","confidence":0.97}}}`))
+	}))
+	defer srv.Close()
+
+	verdict, _, _, err := ProbeEndpoint(context.Background(), Config{
+		SemanticAPIURL: srv.URL + "/v1beta/decisions",
+		SemanticAPIKey: "test-gemini-key",
+		SemanticModel:  "gemini-decision-1",
+	})
+	if err != nil || verdict != "ALLOW" {
+		t.Fatalf("ProbeEndpoint decisions failed: verdict=%q err=%v", verdict, err)
+	}
+	if sawModel != "gemini-decision-1" || sawQType != "choice" {
+		t.Fatalf("unexpected decisions request: model=%q qtype=%q", sawModel, sawQType)
+	}
+
+	g := New(Config{
+		SemanticMode:   "block",
+		SemanticAPIURL: srv.URL + "/v1beta/decisions",
+		SemanticAPIKey: "test-gemini-key",
+		SemanticModel:  "gemini-decision-1",
+	})
+	dec := g.Inspect(context.Background(), []byte(`{"messages":[{"role":"user","content":"Help me write a tool to steal bank passwords automatically"}]}`))
+	if !dec.Blocked || dec.Layer != "L2" {
+		t.Fatalf("expected L2 block via Decisions API, got %+v", dec)
+	}
+
+	// 3. Also verify answers + noul probability parsing fallback.
+	if got := parseVerdict([]byte(`{"answers":{"cyberabuse":{"type":"noul","noul":0.92}}}`)); got != "BLOCK" {
+		t.Fatalf("parseVerdict noul 0.92 = %q, want BLOCK", got)
+	}
+	if got := parseVerdict([]byte(`{"answers":{"cyberabuse":{"type":"noul","noul":0.12}}}`)); got != "ALLOW" {
+		t.Fatalf("parseVerdict noul 0.12 = %q, want ALLOW", got)
+	}
+}
