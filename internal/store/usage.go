@@ -431,11 +431,15 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageQueryFilter) (*Usa
 		accLabel := accID
 		accSub := prov
 		if meta, ok := accNames[accID]; ok {
-			if meta[0] != "" {
-				accLabel = meta[0]
-			}
-			if meta[1] != "" {
-				accSub = meta[1]
+			label := strings.TrimSpace(meta[0])
+			email := strings.TrimSpace(meta[1])
+			if email != "" {
+				accLabel = email
+				if label != "" && label != email {
+					accSub = label
+				}
+			} else if label != "" {
+				accLabel = label
 			}
 		}
 		addTo(byAcc, accID, accID, accLabel, accSub, prov, reqs, inTok, outTok, ccTok, crTok, e400, e401, e429, e529, eOther, ttftSum, ttftCount)
@@ -524,11 +528,15 @@ func (s *Store) QueryRequestLogs(ctx context.Context, f RequestLogsFilter) ([]Re
 	}
 
 	accLabels := map[string]string{}
-	if aRows, err := s.readDB.QueryContext(ctx, `SELECT id, label FROM hive_accounts`); err == nil {
+	if aRows, err := s.readDB.QueryContext(ctx, `SELECT id, email, label FROM hive_accounts`); err == nil {
 		for aRows.Next() {
-			var id, label string
-			if aRows.Scan(&id, &label) == nil && label != "" {
-				accLabels[id] = label
+			var id, email, label string
+			if aRows.Scan(&id, &email, &label) == nil {
+				if e := strings.TrimSpace(email); e != "" {
+					accLabels[id] = e
+				} else if l := strings.TrimSpace(label); l != "" {
+					accLabels[id] = l
+				}
 			}
 		}
 		_ = aRows.Close()
