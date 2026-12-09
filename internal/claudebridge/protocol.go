@@ -53,6 +53,9 @@ type CanonicalTurn struct {
 	HasImage            bool
 	Images              []ImageInput
 	UnsupportedImageErr string
+	Effort              string
+	ThinkingDisabled    bool
+	OutputSchema        json.RawMessage
 	Tools               []mcpTool
 	ToolResults         []ToolResultInput
 }
@@ -69,12 +72,21 @@ type UsageMetrics struct {
 // preserving system prompts, array content blocks, multi-turn context, and tool_result blocks.
 func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	var raw struct {
-		Model        string    `json:"model"`
-		Stream       bool      `json:"stream"`
-		System       any       `json:"system"`
-		Instructions any       `json:"instructions"`
-		Tools        []mcpTool `json:"tools"`
-		Messages     []struct {
+		Model           string          `json:"model"`
+		Stream          bool            `json:"stream"`
+		System          any             `json:"system"`
+		Instructions    any             `json:"instructions"`
+		Tools           []mcpTool       `json:"tools"`
+		ReasoningEffort string          `json:"reasoning_effort"`
+		Thinking        *struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+		OutputConfig *struct {
+			Effort string          `json:"effort"`
+			Format json.RawMessage `json:"format"`
+		} `json:"output_config"`
+		ResponseFormat json.RawMessage `json:"response_format"`
+		Messages       []struct {
 			Role       string `json:"role"`
 			Content    any    `json:"content"`
 			ToolCallID string `json:"tool_call_id"`
@@ -99,6 +111,19 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	if turn.Model == "" {
 		turn.Model = "claude-sonnet-4-5"
 	}
+	if raw.Thinking != nil && strings.EqualFold(strings.TrimSpace(raw.Thinking.Type), "disabled") {
+		turn.ThinkingDisabled = true
+	}
+	if raw.OutputConfig != nil && strings.TrimSpace(raw.OutputConfig.Effort) != "" {
+		turn.Effort = strings.ToLower(strings.TrimSpace(raw.OutputConfig.Effort))
+	} else if strings.TrimSpace(raw.ReasoningEffort) != "" {
+		turn.Effort = strings.ToLower(strings.TrimSpace(raw.ReasoningEffort))
+	}
+	if raw.OutputConfig != nil && strings.TrimSpace(string(raw.OutputConfig.Format)) != "" {
+		turn.OutputSchema = raw.OutputConfig.Format
+	} else if strings.TrimSpace(string(raw.ResponseFormat)) != "" {
+		turn.OutputSchema = raw.ResponseFormat
+	}
 
 	var sysParts []string
 	if s := renderContentWithImages(raw.System, &turn); s != "" {
@@ -106,6 +131,9 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	}
 	if s := renderContentWithImages(raw.Instructions, &turn); s != "" {
 		sysParts = append(sysParts, s)
+	}
+	if len(turn.OutputSchema) > 0 && strings.Contains(string(turn.OutputSchema), "json") {
+		sysParts = append(sysParts, "Respond strictly with valid JSON matching this schema/format specification (no markdown fences): "+strings.TrimSpace(string(turn.OutputSchema)))
 	}
 
 	var historyParts []string
@@ -424,6 +452,26 @@ func renderContentWithImages(raw any, turn *CanonicalTurn) string {
 				case "image", "image_url", "input_image":
 					if turn != nil {
 						extractImageElement(elem, turn)
+					}
+				case "document":
+					if src, ok := elem["source"].(map[string]any); ok {
+						srcType, _ := src["type"].(string)
+						switch strings.ToLower(srcType) {
+						case "text":
+							if data, _ := src["data"].(string); strings.TrimSpace(data) != "" {
+								parts = append(parts, strings.TrimSpace(data))
+							}
+						case "base64":
+							mt, _ := src["media_type"].(string)
+							data, _ := src["data"].(string)
+							if strings.TrimSpace(data) != "" && turn != nil {
+								turn.HasImage = true
+								turn.Images = append(turn.Images, ImageInput{
+									MediaType:  mt,
+									Base64Data: strings.TrimSpace(data),
+								})
+							}
+						}
 					}
 				}
 			}

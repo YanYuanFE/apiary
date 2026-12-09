@@ -760,11 +760,12 @@ func (s *TUISession) UpdateTools(tools []mcpTool) {
 }
 
 var supportedTUIImageExts = map[string]string{
-	"image/png":  ".png",
-	"image/jpeg": ".jpg",
-	"image/jpg":  ".jpg",
-	"image/gif":  ".gif",
-	"image/webp": ".webp",
+	"image/png":       ".png",
+	"image/jpeg":      ".jpg",
+	"image/jpg":       ".jpg",
+	"image/gif":       ".gif",
+	"image/webp":      ".webp",
+	"application/pdf": ".pdf",
 }
 
 func stageTurnImages(images []ImageInput) (dir string, paths []string, err error) {
@@ -792,11 +793,18 @@ func stageTurnImages(images []ImageInput) (dir string, paths []string, err error
 		if mt == "" {
 			mt = strings.ToLower(http.DetectContentType(decoded))
 		}
+		if strings.HasPrefix(mt, "image/") {
+			decoded, mt = normalizeClaudeImage(decoded, mt)
+		}
 		ext, ok := supportedTUIImageExts[mt]
 		if !ok {
 			ext = ".png"
 		}
-		p := filepath.Join(dir, fmt.Sprintf("image-%d%s", i+1, ext))
+		prefix := "image"
+		if mt == "application/pdf" {
+			prefix = "document"
+		}
+		p := filepath.Join(dir, fmt.Sprintf("%s-%d%s", prefix, i+1, ext))
 		if werr := os.WriteFile(p, decoded, 0o600); werr != nil {
 			_ = os.RemoveAll(dir)
 			return "", nil, werr

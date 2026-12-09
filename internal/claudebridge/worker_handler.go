@@ -350,6 +350,7 @@ func resumedLeaseRelease(lease *ActiveLease, sess *TUISession, pool *TUISessionP
 }
 
 func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseWriter, turn CanonicalTurn, sessionID string, sess *TUISession, lease *ActiveLease, resumed bool) (parked bool, fallbackPrint bool) {
+	sess.SetEffort(turn.Effort)
 	if turn.Stream {
 		sw := newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
 		sess.SetThinkingHandler(sw.WriteThinkingDelta)
@@ -447,7 +448,14 @@ func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWri
 		mcpPath, _, _ = WriteMCPConfig(cwd, h.cfg.MCPHelperBin, cbURL, turn.Tools)
 	}
 
-	args := BuildClaudeArgs(ModePrintFallback, turn.Model, mcpPath)
+	cliModel := normalizeClaudeCLIModel(turn.Model, len(turn.Prompt))
+	args := BuildClaudeArgs(ModePrintFallback, cliModel, mcpPath)
+	if turn.Effort != "" {
+		args = append(args, "--effort", turn.Effort)
+	}
+	if turn.ThinkingDisabled {
+		args = append(args, "--thinking", "disabled")
+	}
 	var stdinReader io.Reader
 	if len(turn.Images) > 0 {
 		args = append(args, "--input-format", "stream-json")
