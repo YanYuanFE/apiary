@@ -16,7 +16,7 @@ import (
 
 func TestBuildClaudeArgsHardening(t *testing.T) {
 	tuiArgs := BuildClaudeArgs(ModeInteractiveTUI, "claude-sonnet-4-5", "/tmp/mcp.json")
-	for _, req := range []string{"--tools", "--strict-mcp-config", "--setting-sources", "--dangerously-skip-permissions"} {
+	for _, req := range []string{"--tools", "--strict-mcp-config", "--setting-sources", "--permission-mode", "--no-chrome"} {
 		if !slices.Contains(tuiArgs, req) {
 			t.Fatalf("missing required hardening flag %q in %v", req, tuiArgs)
 		}

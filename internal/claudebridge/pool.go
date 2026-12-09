@@ -31,7 +31,13 @@ func BuildClaudeArgs(mode RunMode, model, mcpConfigPath string) []string {
 		"--tools", "",
 		"--strict-mcp-config",
 		"--setting-sources", "",
-		"--dangerously-skip-permissions",
+	}
+	if mode == ModeInteractiveTUI {
+		// Match Magpie claudetui/tui.go: avoid --dangerously-skip-permissions in interactive TUI
+		// (which triggers extra Bypass Permissions confirmation modals) and disable Chrome bridge.
+		args = append(args, "--permission-mode", "default", "--allowedTools", "mcp__apiary_tools", "--no-chrome")
+	} else {
+		args = append(args, "--dangerously-skip-permissions")
 	}
 	if mcpConfigPath != "" {
 		args = append(args, "--mcp-config", mcpConfigPath)

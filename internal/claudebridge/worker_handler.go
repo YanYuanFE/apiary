@@ -149,13 +149,22 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Meta      map[string]any  `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &params); err != nil || strings.TrimSpace(params.Name) == "" {
 		http.Error(w, "invalid mcp tools/call params", http.StatusBadRequest)
 		return
 	}
 
-	callID := newToolCallID()
+	callID := ""
+	if params.Meta != nil {
+		if id, ok := params.Meta["claudecode/toolUseId"].(string); ok {
+			callID = strings.TrimSpace(id)
+		}
+	}
+	if callID == "" {
+		callID = newToolCallID()
+	}
 	parkCtx, cancel := context.WithTimeout(r.Context(), h.pool.parkLongest)
 	defer cancel()
 
@@ -372,6 +381,11 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 				return false, false
 			}
 			sw.WriteTextDelta("\n[Error: " + res.APIError + "]")
+		} else if !sw.started && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+			// Match Magpie claude_subscription.go: never return HTTP 200 on an empty reply;
+			// surface 502 before headers commit so the gateway can fail over cleanly.
+			writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
+			return false, false
 		}
 		sw.Finish(sessionID, res)
 		return len(res.ToolCalls) > 0, false
@@ -400,6 +414,10 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 	}
 	if res.APIStatus >= 400 {
 		writeWorkerErr(w, res.APIStatus, "api_error", "upstream_error", res.APIError)
+		return false, false
+	}
+	if strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+		writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
 		return false, false
 	}
 	writeJSONTurnResponse(w, turn.Endpoint, turn.Model, sessionID, res)
@@ -585,11 +603,32 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeS
 func inferUpstreamStatusFromText(msg string) int {
 	low := strings.ToLower(msg)
 	switch {
-	case strings.Contains(low, "401") || strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid bearer") || strings.Contains(low, "oauth token has expired"):
+	case strings.Contains(low, "401") ||
+		strings.Contains(low, "unauthorized") ||
+		strings.Contains(low, "invalid bearer") ||
+		strings.Contains(low, "oauth token has expired") ||
+		strings.Contains(low, "oauth session expired") ||
+		strings.Contains(low, "oauth token revoked") ||
+		strings.Contains(low, "token has been revoked") ||
+		strings.Contains(low, "not logged in") ||
+		strings.Contains(low, "please run /login") ||
+		strings.Contains(low, "requires login"):
 		return http.StatusUnauthorized
-	case strings.Contains(low, "403") || strings.Contains(low, "forbidden") || strings.Contains(low, "organization has been disabled"):
+	case strings.Contains(low, "403") ||
+		strings.Contains(low, "forbidden") ||
+		strings.Contains(low, "organization has been disabled") ||
+		strings.Contains(low, "account is on hold") ||
+		strings.Contains(low, "disabled claude subscription access") ||
+		strings.Contains(low, "oauth authentication is currently not allowed") ||
+		strings.Contains(low, "receive replies from claude") ||
+		strings.Contains(low, "receive responses from claude"):
 		return http.StatusForbidden
-	case strings.Contains(low, "429") || strings.Contains(low, "rate limit") || strings.Contains(low, "usage limit"):
+	case strings.Contains(low, "429") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "usage limit") ||
+		strings.Contains(low, "hit your limit") ||
+		strings.Contains(low, "out of extra usage") ||
+		(strings.Contains(low, "limit") && strings.Contains(low, "resets ")):
 		return http.StatusTooManyRequests
 	case strings.Contains(low, "529") || strings.Contains(low, "overloaded"):
 		return 529

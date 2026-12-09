@@ -310,6 +310,10 @@ func (s *TUISession) readPTYLoop() {
 			}
 		}
 		if err != nil {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
 			return
 		}
 	}
@@ -321,6 +325,10 @@ func (s *TUISession) waitReady(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	answeredTrust := false
 	answeredBypass := false
+	answeredSecurity := false
+	answeredTerminal := false
+	answeredChrome := false
+	answeredStyle := false
 
 	for time.Now().Before(deadline) {
 		select {
@@ -333,8 +341,11 @@ func (s *TUISession) waitReady(timeout time.Duration) error {
 		scr := stripANSI(string(s.screenBuf))
 		s.screenMu.Unlock()
 
+		// Fast-fail if Claude Code dropped into the interactive login picker (expired/missing auth).
+		if strings.Contains(scr, "Select login method") || strings.Contains(scr, "Claude account with subscription") {
+			return errors.New("claude interactive TUI requires login (oauth session expired)")
+		}
 		if !answeredBypass && strings.Contains(scr, "Bypass Permissions") && strings.Contains(scr, "Yes, I accept") {
-			// Select "Yes, I accept" (down arrow + Enter if default is No, or Enter when Yes is highlighted)
 			if strings.Contains(scr, "❯ No") || strings.Index(scr, "No, exit") < strings.Index(scr, "Yes, I accept") {
 				_, _ = io.WriteString(s.ptmx, "\x1b[B")
 				time.Sleep(150 * time.Millisecond)
@@ -343,8 +354,25 @@ func (s *TUISession) waitReady(timeout time.Duration) error {
 			answeredBypass = true
 		}
 		if !answeredTrust && strings.Contains(scr, "trust this folder") && strings.Contains(scr, "Yes, I trust") {
+			time.Sleep(150 * time.Millisecond) // trustSettle: avoid key swallowed during initial Ink redraw
 			_, _ = io.WriteString(s.ptmx, "\r")
 			answeredTrust = true
+		}
+		if !answeredSecurity && strings.Contains(scr, "Security notes") && strings.Contains(scr, "Press Enter to continue") {
+			_, _ = io.WriteString(s.ptmx, "\r")
+			answeredSecurity = true
+		}
+		if !answeredTerminal && strings.Contains(scr, "terminal setup") && strings.Contains(scr, "Esc to skip") {
+			_, _ = io.WriteString(s.ptmx, "\x1b")
+			answeredTerminal = true
+		}
+		if !answeredChrome && strings.Contains(scr, "Claude in Chrome") {
+			_, _ = io.WriteString(s.ptmx, "\x1b")
+			answeredChrome = true
+		}
+		if !answeredStyle && strings.Contains(scr, "Choose the text style") {
+			_, _ = io.WriteString(s.ptmx, "\r")
+			answeredStyle = true
 		}
 
 		promptShown := strings.Contains(scr, "─") && (strings.Contains(scr, "❯") || strings.Contains(scr, "? for shortcuts"))
@@ -443,7 +471,7 @@ func (s *TUISession) parseTranscriptRow(raw []byte) {
 		if r.IsAPIError || m.Model == "<synthetic>" {
 			status := r.APIStatus
 			if status == 0 {
-				status = 502
+				status = inferUpstreamStatusFromText(text.String())
 			}
 			s.txEventCh <- transcriptEvent{
 				kind:      "error",
@@ -479,9 +507,10 @@ func sanitizePasteText(s string) string {
 		}
 	}
 	out := strings.TrimSpace(b.String())
-	// `/` = slash command, `!` = bash mode, `#` = memory write; all are TUI prefixes.
-	if strings.HasPrefix(out, "/") || strings.HasPrefix(out, "!") || strings.HasPrefix(out, "#") {
-		out = " " + out
+	// Match Magpie claudetui/tui.go: `/`, `!`, `#`, `&` are TUI command/mode prefixes;
+	// neutralize with a leading newline (leading space gets trimmed by Claude Code's input box).
+	if strings.HasPrefix(out, "/") || strings.HasPrefix(out, "!") || strings.HasPrefix(out, "#") || strings.HasPrefix(out, "&") {
+		out = "\n" + out
 	}
 	return out
 }
@@ -743,18 +772,32 @@ func (s *TUISession) SendTurnWithImages(ctx context.Context, prompt string, imag
 			}
 		}
 		if cleanPrompt != "" {
-			if len(imgPaths) > 0 {
-				if _, err := io.WriteString(s.ptmx, "\x1b[200~"+cleanPrompt+"\x1b[201~"); err != nil {
-					return nil, fmt.Errorf("write prompt to pty: %w", err)
+			if _, err := io.WriteString(s.ptmx, "\x1b[200~"+cleanPrompt+"\x1b[201~"); err != nil {
+				return nil, fmt.Errorf("write prompt to pty: %w", err)
+			}
+			// For large pastes or image+text prompts, give Ink time to finish processing the
+			// bracketed paste (watching for [Pasted text echo on large payloads) before submitting Enter.
+			if len(cleanPrompt) > 1024 {
+				pasteDeadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(pasteDeadline) {
+					s.screenMu.Lock()
+					hasEcho := bytes.Contains(s.screenBuf, []byte("[Pasted text"))
+					s.screenMu.Unlock()
+					if hasEcho {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-s.screenSignal:
+					case <-time.After(80 * time.Millisecond):
+					}
 				}
+			} else if len(imgPaths) > 0 {
 				time.Sleep(150 * time.Millisecond)
-				if _, err := io.WriteString(s.ptmx, "\r"); err != nil {
-					return nil, fmt.Errorf("submit enter to pty: %w", err)
-				}
-			} else {
-				if _, err := io.WriteString(s.ptmx, "\x1b[200~"+cleanPrompt+"\x1b[201~\r"); err != nil {
-					return nil, fmt.Errorf("write prompt to pty: %w", err)
-				}
+			}
+			if _, err := io.WriteString(s.ptmx, "\r"); err != nil {
+				return nil, fmt.Errorf("submit enter to pty: %w", err)
 			}
 		}
 	} else if cleanPrompt != "" || len(imgPaths) > 0 {

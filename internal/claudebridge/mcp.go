@@ -123,12 +123,52 @@ func RunMCP(args []string, in io.Reader, out io.Writer) error {
 		readyFile = strings.TrimSpace(args[2])
 	}
 
-	client := &http.Client{Timeout: DefaultParkTimeout + 10*time.Second}
+	directTransport := http.DefaultTransport.(*http.Transport).Clone()
+	directTransport.Proxy = nil
+	client := &http.Client{
+		Transport: directTransport,
+		Timeout:   DefaultParkTimeout + 10*time.Second,
+	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 
 	var outMu sync.Mutex
 	var inFlight sync.WaitGroup
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+
+	writeNotification := func(method string) {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
+		outMu.Lock()
+		_, _ = out.Write(append(b, '\n'))
+		outMu.Unlock()
+	}
+
+	if toolsFile != "" {
+		var lastMod time.Time
+		if fi, err := os.Stat(toolsFile); err == nil {
+			lastMod = fi.ModTime()
+		}
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopWatch:
+					return
+				case <-ticker.C:
+					fi, err := os.Stat(toolsFile)
+					if err != nil {
+						continue
+					}
+					if fi.ModTime().After(lastMod) {
+						lastMod = fi.ModTime()
+						writeNotification("notifications/tools/list_changed")
+					}
+				}
+			}
+		}()
+	}
 
 	writeResp := func(id json.RawMessage, result any, rpcErr any) {
 		if len(id) == 0 {
