@@ -403,6 +403,9 @@ type Gateway struct {
 	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait             time.Duration // default 30s
 	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
+	OverloadPatience      time.Duration // default 60s (Magpie PatienceDefault; < 0 disables 529 patience retries)
+	OverloadRetryBase     time.Duration // default 1s (Magpie retryPause)
+	OverloadMaxRounds     int           // default 6 (pauses 1s -> 2s -> 4s -> 8s -> 16s within patience budget)
 	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
 	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
 	OnUnforbid            func(ctx context.Context, accountID, model string)
@@ -1113,9 +1116,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		gw.Traffic.RecordRequest(time.Now())
 	}
 	tried := make(map[string]bool, 4)
+	busy529Seats := make(map[string]bool, 4)
 	var plainForbiddenSeats []string
+	var patienceDeadline time.Time
 	lastCode := http.StatusServiceUnavailable
-	overloadSameRetries := 0
+	overloadRounds := 0
 
 	for {
 		seat := claimedSeat
@@ -1227,8 +1232,13 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		isOverload529 := code == 529 || statusForPolicy == 529
+		if isOverload529 {
+			busy529Seats[seat.AccountID] = true
+		}
+
 		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
-		// so a 429 rescued by failover counts as 1 successful user request (while preserving each
+		// so a 429/529 rescued by failover counts as 1 successful user request (while preserving each
 		// per-account attempt in request_logs).
 		var (
 			nextSeat scheduler.Seat
@@ -1242,20 +1252,49 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				reqCtx.IsToolWakeup = false
 				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
 			}
-			// Match Magpie's codex_backend.go overload retry: if the upstream returned 529
-			// (server_is_overloaded) before any output and no other account is available,
-			// pause briefly and retry once on the same seat rather than surfacing a raw 529.
-			if !nextOK && code == 529 && overloadSameRetries < 1 && r.Context().Err() == nil {
-				overloadSameRetries++
-				timer := time.NewTimer(1200 * time.Millisecond)
-				select {
-				case <-r.Context().Done():
-					timer.Stop()
-				case <-timer.C:
-					if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
-						reqCtx.Now = time.Now()
-						reqCtx.IsToolWakeup = false
-						nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, nil)
+			// Match Magpie's fallback.go + patience.go 529 overload retry:
+			// when every seat in the pool has returned 529 (server_is_overloaded) before any output,
+			// wait with exponential backoff (1s -> 2s -> 4s -> 8s -> 16s) within the patience budget
+			// (default 60s) and re-walk all overloaded seats rather than failing out after 1 try.
+			if !nextOK && isOverload529 && r.Context().Err() == nil {
+				patience := gw.OverloadPatience
+				if patience == 0 {
+					patience = 60 * time.Second
+				}
+				base := gw.OverloadRetryBase
+				if base <= 0 {
+					base = time.Second
+				}
+				maxRounds := gw.OverloadMaxRounds
+				if maxRounds <= 0 {
+					maxRounds = 6
+				}
+				if patience > 0 && overloadRounds < maxRounds {
+					if patienceDeadline.IsZero() {
+						patienceDeadline = time.Now().Add(patience)
+					}
+					if remaining := time.Until(patienceDeadline); remaining > 0 {
+						wait := base << min(overloadRounds, 4)
+						if wait > remaining {
+							wait = remaining
+						}
+						overloadRounds++
+						timer := time.NewTimer(wait)
+						select {
+						case <-r.Context().Done():
+							timer.Stop()
+						case <-timer.C:
+							if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
+								// Start a fresh round over all seats in the pool.
+								tried = make(map[string]bool, 4)
+								reqCtx.Now = time.Now()
+								reqCtx.IsToolWakeup = false
+								nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, nil)
+								if !nextOK {
+									nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats)
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1347,6 +1386,33 @@ func pickAndAcquire(
 		}
 	}
 	return scheduler.Seat{}, nil, false
+}
+
+// pickOverloadRetrySeatAndAcquire re-evaluates seats that previously returned 529 on this
+// request during a Magpie-style patience round, ignoring their short 5s overload family
+// cooldown while still strictly enforcing status, quota, exhausted pools, and concurrency.
+func pickOverloadRetrySeatAndAcquire(
+	seats []scheduler.Seat,
+	reqCtx scheduler.RequestContext,
+	strategy scheduler.Strategy,
+	tr *PodLoadTracker,
+	busy529Seats map[string]bool,
+) (scheduler.Seat, func(), bool) {
+	if len(busy529Seats) == 0 {
+		return scheduler.Seat{}, nil, false
+	}
+	retrySeats := make([]scheduler.Seat, 0, len(busy529Seats))
+	for _, s := range seats {
+		if !busy529Seats[s.AccountID] {
+			continue
+		}
+		s.FamilyCooldowns = nil
+		retrySeats = append(retrySeats, s)
+	}
+	if len(retrySeats) == 0 {
+		return scheduler.Seat{}, nil, false
+	}
+	return pickAndAcquire(retrySeats, reqCtx, strategy, tr, true, nil)
 }
 
 func (gw *Gateway) waitForSeatAndAcquire(

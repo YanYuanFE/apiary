@@ -195,3 +195,21 @@ func TestParseCodexRateLimitEventWindowMinutesAndTopLevelCredits(t *testing.T) {
 		t.Fatalf("expected non-codex metered_limit_name to be ignored, got %#v", got)
 	}
 }
+
+func TestWorkerHandlerCachesAndReplaysTurnStatePerCacheKey(t *testing.T) {
+	h := NewWorkerHandler(Config{})
+	if got := h.loadTurnState("conv-a"); got != "" {
+		t.Fatalf("expected empty initial turn state, got %q", got)
+	}
+	h.saveTurnState("conv-a", "ts-token-1")
+	if got := h.loadTurnState("conv-a"); got != "ts-token-1" {
+		t.Fatalf("expected ts-token-1, got %q", got)
+	}
+	if got := h.loadTurnState("conv-b"); got != "" {
+		t.Fatalf("expected turn state to be isolated per cacheKey, got %q", got)
+	}
+	h.saveTurnState("conv-a", "ts-token-2")
+	if got := h.loadTurnState("conv-a"); got != "ts-token-2" {
+		t.Fatalf("expected updated ts-token-2, got %q", got)
+	}
+}

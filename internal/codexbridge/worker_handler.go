@@ -18,6 +18,16 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	codexTurnStateTTL        = 2 * time.Hour
+	codexTurnStateMaxEntries = 512
+)
+
+type codexTurnStateEntry struct {
+	state string
+	at    time.Time
+}
+
 // WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
 // inside a Codex Hive Pod over the pod-isolated network.
 type WorkerHandler struct {
@@ -28,6 +38,9 @@ type WorkerHandler struct {
 	modelsFetched time.Time
 	cachedModels  []provider.ModelOption
 	basePrompts   map[string]string
+
+	turnStateMu sync.Mutex
+	turnStates  map[string]codexTurnStateEntry
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -36,7 +49,63 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		cfg:         cfg,
 		tm:          NewTokenManager(cfg),
 		basePrompts: make(map[string]string),
+		turnStates:  make(map[string]codexTurnStateEntry),
 	}
+}
+
+// loadTurnState returns the cached per-account x-codex-turn-state for cacheKey if fresh (Magpie codex_turnstate.go).
+func (h *WorkerHandler) loadTurnState(cacheKey string) string {
+	if cacheKey == "" {
+		return ""
+	}
+	now := time.Now()
+	h.turnStateMu.Lock()
+	defer h.turnStateMu.Unlock()
+	ent, ok := h.turnStates[cacheKey]
+	if !ok {
+		return ""
+	}
+	if now.Sub(ent.at) > codexTurnStateTTL {
+		delete(h.turnStates, cacheKey)
+		return ""
+	}
+	ent.at = now
+	h.turnStates[cacheKey] = ent
+	return ent.state
+}
+
+// saveTurnState stores the latest per-account x-codex-turn-state returned by the ChatGPT backend.
+func (h *WorkerHandler) saveTurnState(cacheKey, state string) {
+	if cacheKey == "" || state == "" {
+		return
+	}
+	now := time.Now()
+	h.turnStateMu.Lock()
+	defer h.turnStateMu.Unlock()
+	if h.turnStates == nil {
+		h.turnStates = make(map[string]codexTurnStateEntry)
+	}
+	if len(h.turnStates) >= codexTurnStateMaxEntries {
+		for k, v := range h.turnStates {
+			if now.Sub(v.at) > codexTurnStateTTL {
+				delete(h.turnStates, k)
+			}
+		}
+		if len(h.turnStates) >= codexTurnStateMaxEntries {
+			// Evict oldest entry.
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range h.turnStates {
+				if oldestKey == "" || v.at.Before(oldestAt) {
+					oldestKey, oldestAt = k, v.at
+				}
+			}
+			if oldestKey != "" {
+				delete(h.turnStates, oldestKey)
+			}
+		}
+	}
+	h.turnStates[cacheKey] = codexTurnStateEntry{state: state, at: now}
 }
 
 func (h *WorkerHandler) Register(mux *http.ServeMux) {
@@ -516,9 +585,18 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, c
 		// ChatGPT backend locates prompt cache by session-id / thread-id headers (not underscored).
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
+		if ts := h.loadTurnState(cacheKey); ts != "" {
+			req.Header.Set("x-codex-turn-state", ts)
+		}
 	}
 	applyCodexZstdBody(req, body)
-	return h.cfg.HTTPClient.Do(req)
+	resp, err := h.cfg.HTTPClient.Do(req)
+	if err == nil && resp != nil && cacheKey != "" {
+		if ts := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); ts != "" {
+			h.saveTurnState(cacheKey, ts)
+		}
+	}
+	return resp, err
 }
 
 func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response, onCompleted func([]byte)) {
