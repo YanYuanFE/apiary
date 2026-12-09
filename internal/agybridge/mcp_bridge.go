@@ -19,10 +19,11 @@ import (
 const agyParkTimeout = 5 * time.Minute
 
 type agyMCPTool struct {
-	OrigName    string
-	ShortName   string
-	Description string
-	InputSchema json.RawMessage
+	OrigName       string
+	ShortName      string
+	Description    string
+	InputSchema    json.RawMessage
+	HasToolSummary bool
 }
 
 type agyPendingCall struct {
@@ -38,14 +39,15 @@ type agyToolResult struct {
 }
 
 type agyMCPServer struct {
-	url         string
-	ln          net.Listener
-	srv         *http.Server
-	tools       []agyMCPTool
-	shortToOrig map[string]string
-	parkCh      chan *agyPendingCall
-	done        chan struct{}
-	closeOnce   sync.Once
+	url            string
+	ln             net.Listener
+	srv            *http.Server
+	tools          []agyMCPTool
+	shortToOrig    map[string]string
+	hasToolSummary map[string]bool
+	parkCh         chan *agyPendingCall
+	done           chan struct{}
+	closeOnce      sync.Once
 }
 
 func parseOpenAITools(raw []any) []agyMCPTool {
@@ -117,16 +119,21 @@ func newAgyMCPServer(tools []agyMCPTool) (*agyMCPServer, error) {
 		return nil, err
 	}
 	shortToOrig := make(map[string]string, len(tools))
+	hasToolSummary := make(map[string]bool, len(tools))
 	for _, t := range tools {
 		shortToOrig[t.ShortName] = t.OrigName
+		if t.HasToolSummary {
+			hasToolSummary[t.OrigName] = true
+		}
 	}
 	s := &agyMCPServer{
-		url:         "http://" + ln.Addr().String() + "/mcp",
-		ln:          ln,
-		tools:       tools,
-		shortToOrig: shortToOrig,
-		parkCh:      make(chan *agyPendingCall, 16),
-		done:        make(chan struct{}),
+		url:            "http://" + ln.Addr().String() + "/mcp",
+		ln:             ln,
+		tools:          tools,
+		shortToOrig:    shortToOrig,
+		hasToolSummary: hasToolSummary,
+		parkCh:         make(chan *agyPendingCall, 16),
+		done:           make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleRPC)
@@ -229,6 +236,22 @@ func (s *agyMCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 		argsStr := strings.TrimSpace(string(params.Arguments))
 		if argsStr == "" || argsStr == "null" {
 			argsStr = "{}"
+		}
+		// Restore toolSummary when the client's tool declared it (agy strips toolSummary before calling MCP).
+		if s.hasToolSummary[origName] {
+			var obj map[string]any
+			if json.Unmarshal([]byte(argsStr), &obj) == nil && obj != nil {
+				if _, exists := obj["toolSummary"]; !exists {
+					if origName == "run_command" {
+						obj["toolSummary"] = "Run command"
+					} else {
+						obj["toolSummary"] = origName
+					}
+					if b, err := json.Marshal(obj); err == nil {
+						argsStr = string(b)
+					}
+				}
+			}
 		}
 		call := &agyPendingCall{
 			CallID:    newAgyCallID(),
@@ -376,13 +399,17 @@ type parkedAgyTurn struct {
 	stepBase    int64
 	genMetaBase int64
 	baseKnown   bool
-	sentText  string
-	sentThink string
-	inTok       int64
-	outTok      int64
-	ccTok       int64
-	crTok       int64
-	onCompleted func(convUUID, replyText string)
+	sentText      string
+	rawText       string
+	sentThink     string
+	offeredTools  map[string]bool
+	parallelTools bool
+	seededConvID  string
+	inTok         int64
+	outTok        int64
+	ccTok         int64
+	crTok         int64
+	onCompleted   func(convUUID, replyText, workDir string)
 
 	mu           sync.Mutex
 	pendingCalls map[string]*agyPendingCall
@@ -419,27 +446,45 @@ func (p *parkedAgyTurn) cleanup() {
 	})
 }
 
-func extractTrailingToolResults(req chatReq) []struct {
+type agyIncomingToolResult struct {
 	CallID  string
 	Content string
-} {
-	var results []struct {
-		CallID  string
-		Content string
+	IsError bool
+}
+
+func extractTrailingToolResults(req chatReq) []agyIncomingToolResult {
+	// Support trailing user notes immediately following trailing tool results (matching Magpie resultOf).
+	end := len(req.Messages) - 1
+	var trailingNotes []string
+	for end >= 0 && req.Messages[end].Role == "user" {
+		if txt := strings.TrimSpace(extractMsgText(req.Messages[end].Content)); txt != "" {
+			trailingNotes = append([]string{txt}, trailingNotes...)
+		}
+		end--
 	}
-	for i := len(req.Messages) - 1; i >= 0; i-- {
+	if end < 0 || req.Messages[end].Role != "tool" {
+		return nil
+	}
+	var results []agyIncomingToolResult
+	for i := end; i >= 0; i-- {
 		m := req.Messages[i]
 		if m.Role != "tool" {
 			break
 		}
 		if strings.TrimSpace(m.ToolCallID) != "" {
-			results = append(results, struct {
-				CallID  string
-				Content string
-			}{
+			results = append(results, agyIncomingToolResult{
 				CallID:  strings.TrimSpace(m.ToolCallID),
 				Content: extractMsgText(m.Content),
+				IsError: m.IsError,
 			})
+		}
+	}
+	if len(results) > 0 && len(trailingNotes) > 0 {
+		noteBlock := strings.Join(trailingNotes, "\n\n")
+		if strings.TrimSpace(results[0].Content) != "" {
+			results[0].Content = results[0].Content + "\n\n" + noteBlock
+		} else {
+			results[0].Content = noteBlock
 		}
 	}
 	return results

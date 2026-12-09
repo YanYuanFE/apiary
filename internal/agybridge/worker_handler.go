@@ -510,15 +510,58 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 type chatReq struct {
-	Model           string `json:"model"`
-	Stream          bool   `json:"stream"`
-	ReasoningEffort string `json:"reasoning_effort"`
-	Messages        []struct {
+	Model                string `json:"model"`
+	Stream               bool   `json:"stream"`
+	ReasoningEffort      string `json:"reasoning_effort"`
+	ReasoningEffortCamel string `json:"reasoningEffort"`
+	Reasoning            *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+	Thinking *struct {
+		Type string `json:"type"`
+	} `json:"thinking"`
+	ToolChoice        any   `json:"tool_choice"`
+	ParallelToolCalls *bool `json:"parallel_tool_calls"`
+	Messages          []struct {
 		Role       string `json:"role"`
 		Content    any    `json:"content"`
 		ToolCallID string `json:"tool_call_id"`
+		IsError    bool   `json:"is_error"`
 	} `json:"messages"`
 	Tools []any `json:"tools"`
+}
+
+// extractAgyEffort resolves requested reasoning effort across header, snake/camel body fields,
+// reasoning.effort, thinking.type=="disabled", and aliases ("none"/"off"->minimal, "ultra"->max),
+// matching Magpie efforts.mjs effortOf.
+func extractAgyEffort(req chatReq, headerEffort string) string {
+	candidates := []string{
+		headerEffort,
+		req.ReasoningEffort,
+		req.ReasoningEffortCamel,
+	}
+	if req.Reasoning != nil {
+		candidates = append(candidates, req.Reasoning.Effort)
+	}
+	for _, raw := range candidates {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" {
+			continue
+		}
+		if e == "none" || e == "off" {
+			return "minimal"
+		}
+		if e == "ultra" {
+			return "max"
+		}
+		if agyEffortRank(e) >= 0 {
+			return e
+		}
+	}
+	if req.Thinking != nil && strings.EqualFold(strings.TrimSpace(req.Thinking.Type), "disabled") {
+		return "minimal"
+	}
+	return ""
 }
 
 func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -579,9 +622,34 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	agyModel := h.resolveModelForTurn(r.Context(), req.Model, req.ReasoningEffort)
-	parsedTools := parseOpenAITools(req.Tools)
+	effort := extractAgyEffort(req, r.Header.Get("X-Magpie-Effort"))
+	agyModel := h.resolveModelForTurn(r.Context(), req.Model, effort)
+	parsedTools, toolErr := parseOpenAIToolsWithChoice(req.Tools, req.ToolChoice)
+	if toolErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_tools", toolErr.Error())
+		return
+	}
 	toolsHash := agyToolsHash(parsedTools)
+	parallelTools := true
+	if req.ParallelToolCalls != nil {
+		parallelTools = *req.ParallelToolCalls
+	}
+
+	// agy attaches video for any model, but only Gemini models can see video (Magpie index.mjs:3504).
+	hasVideo := func(list []agyMedia) bool {
+		for _, m := range list {
+			if agyMediaKind(m.Type) == "video" {
+				return true
+			}
+		}
+		return false
+	}
+	isGeminiModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini-") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(agyModel)), "gemini-")
+	if hasVideo(media) && !isGeminiModel {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", fmt.Sprintf("%s takes no video; a Gemini model does", req.Model))
+		return
+	}
 
 	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey
 	// BEFORE enforcing the 180 KiB single-paste limit on the full replayed transcript, so long
@@ -589,23 +657,25 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
 	var resumePrompt string
 	var resumeMedia []agyMedia
-	var saveSessionKey func(convUUID, replyText string)
+	var preferWorkDir string
+	var saveSessionKey func(convUUID, replyText, workDir string)
 	if scopeKey != "" {
-		saveSessionKey = func(convUUID, replyText string) {
+		saveSessionKey = func(convUUID, replyText, workDir string) {
 			if convUUID == "" || strings.TrimSpace(replyText) == "" {
 				return
 			}
 			nextKey := fingerprintChatPrefix(scopeKey, agyModel, req, false, replyText)
-			h.sessions.Put(nextKey, convUUID, time.Now())
+			h.sessions.PutWithWorkDir(nextKey, convUUID, workDir, time.Now())
 		}
 		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
 			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
-			if reusedUUID, ok := h.sessions.Take(prefixKey, h.cfg.HomeDir, time.Now()); ok {
+			if reusedUUID, reusedDir, ok := h.sessions.TakeWithWorkDir(prefixKey, h.cfg.HomeDir, time.Now()); ok {
 				var rMedia []agyMedia
 				lastPart, rerr := extractMsgParts(req.Messages[len(req.Messages)-1].Content, &rMedia)
 				lastText := strings.TrimSpace(lastPart)
 				if rerr == nil && (lastText != "" || len(rMedia) > 0) && len(lastText) <= maxPasteBytes {
 					convID = reusedUUID
+					preferWorkDir = reusedDir
 					resumePrompt = lastText
 					resumeMedia = rMedia
 				}
@@ -634,12 +704,13 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	defer cancel()
 
 	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0) && !seededConv {
-		// Attempt native resume first (reusing warm spare PTY if available); if agy rejects/exits
-		// early before prompt, transparently rebuild a fresh conversation from the full transcript.
-		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, true, saveSessionKey); ok {
+		// Attempt native resume first (reusing warm spare PTY or prior workDir if available);
+		// if agy rejects/exits early before prompt, transparently rebuild from the full transcript.
+		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, parallelTools, true, false, saveSessionKey); ok {
 			return
 		}
 		convID = ""
+		preferWorkDir = ""
 		if len(prompt) > maxPasteBytes {
 			steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
 			if serr == nil && len(steps) > 0 {
@@ -647,6 +718,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 					convID = seededID
 					prompt = lastChunk
 					media = seedMedia
+					seededConv = true
 				}
 			}
 			if convID == "" {
@@ -656,7 +728,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, prompt, media, req.Stream, parsedTools, toolsHash, false, saveSessionKey)
+	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, prompt, media, req.Stream, parsedTools, toolsHash, parallelTools, false, seededConv, saveSessionKey)
 }
 
 func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
@@ -711,10 +783,7 @@ func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool
 	return true
 }
 
-func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
-	CallID  string
-	Content string
-}) *parkedAgyTurn {
+func (h *WorkerHandler) claimParkedTurn(sessionID string, results []agyIncomingToolResult) *parkedAgyTurn {
 	// Strictly require the Gateway-verified X-Apiary-Session-Id AND atomically verify that at
 	// least one incoming tool_call_id matches the session's current pendingCalls BEFORE removing
 	// it from h.parked (preventing late duplicate callbacks from hijacking a newer tool batch).
@@ -751,7 +820,7 @@ func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
 		if c, ok := pending[res.CallID]; ok {
 			delivered[res.CallID] = true
 			select {
-			case c.ResultCh <- agyToolResult{Content: res.Content}:
+			case c.ResultCh <- agyToolResult{Content: res.Content, IsError: res.IsError}:
 			default:
 			}
 		}
@@ -771,13 +840,15 @@ func (h *WorkerHandler) claimParkedTurn(sessionID string, results []struct {
 func (h *WorkerHandler) runInteractiveTurn(
 	ctx context.Context,
 	w http.ResponseWriter,
-	clientModel, agyModel, scopeKey, convID, prompt string,
+	clientModel, agyModel, scopeKey, convID, preferWorkDir, prompt string,
 	media []agyMedia,
 	stream bool,
 	parsedTools []agyMCPTool,
 	toolsHash string,
+	parallelTools bool,
 	allowResumeFallback bool,
-	onCompleted func(convUUID, replyText string),
+	seededConv bool,
+	onCompleted func(convUUID, replyText, workDir string),
 ) bool {
 	// Try reusing a warm spare PTY first (conversation-bound spare if convID != "", or
 	// pre-warmed fresh spare if convID == ""), matching Magpie agy-tui startTurn/spares.
@@ -790,8 +861,11 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	if term == nil {
 		var err error
-		term, err = h.launchAgyTerminal(agyModel, convID, parsedTools)
+		term, err = h.launchAgyTerminal(agyModel, convID, preferWorkDir, parsedTools)
 		if err != nil {
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
 			writeErr(w, http.StatusBadGateway, "api_error", "agy_pty_start_error", err.Error())
 			return true
 		}
@@ -799,6 +873,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 		case <-term.bootDone:
 		case <-ctx.Done():
 			term.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
 			return true
 		}
 		if term.bootErr != nil {
@@ -812,6 +889,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 			}
 			errMsg := term.bootErr.Error()
 			term.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
 			if allowResumeFallback {
 				return false
 			}
@@ -853,6 +933,15 @@ func (h *WorkerHandler) runInteractiveTurn(
 		term.knownDBs = knownDBs
 	}
 
+	offered := make(map[string]bool, len(parsedTools))
+	for _, t := range parsedTools {
+		offered[t.OrigName] = true
+	}
+	var seededID string
+	if seededConv {
+		seededID = convID
+	}
+
 	turn := &parkedAgyTurn{
 		sessionID: newAgySessionID(),
 		term:      term,
@@ -861,19 +950,22 @@ func (h *WorkerHandler) runInteractiveTurn(
 			toolsHash: toolsHash,
 			scopeKey:  scopeKey,
 		},
-		workDir:     term.workDir,
-		ptmx:        term.ptmx,
-		cmd:         term.cmd,
-		mcpSrv:      term.mcpSrv,
-		exitedCh:    term.exitedCh,
-		screenMu:    term.screenMu,
-		screenBuf:   term.screenBuf,
-		dbPath:      dbPath,
-		knownDBs:    knownDBs,
-		stepBase:    stepBase,
-		genMetaBase: genMetaBase,
-		baseKnown:   baselineKnown,
-		onCompleted: onCompleted,
+		workDir:       term.workDir,
+		ptmx:          term.ptmx,
+		cmd:           term.cmd,
+		mcpSrv:        term.mcpSrv,
+		exitedCh:      term.exitedCh,
+		screenMu:      term.screenMu,
+		screenBuf:     term.screenBuf,
+		dbPath:        dbPath,
+		knownDBs:      knownDBs,
+		stepBase:      stepBase,
+		genMetaBase:   genMetaBase,
+		baseKnown:     baselineKnown,
+		offeredTools:  offered,
+		parallelTools: parallelTools,
+		seededConvID:  seededID,
+		onCompleted:   onCompleted,
 	}
 
 	// Attach inline image/video media files via bracketed path paste (matching Magpie index.mjs).
@@ -1212,6 +1304,16 @@ func (h *WorkerHandler) driveTurnLoop(
 					lastApprovalDecline = time.Now()
 					_, _ = turn.ptmx.Write([]byte("\x1b"))
 				}
+				if detectAgyPromptKind(rawScreen) == "question" {
+					// agy triggered its built-in ask_question prompt; return the question text
+					// cleanly as the assistant reply instead of hanging until timeout.
+					if qText := strings.TrimSpace(summarizePTYOutput(rawScreen)); qText != "" {
+						turn.rawText = qText
+						emitChunk(map[string]any{"role": "assistant", "content": qText}, nil)
+						turn.sentText = qText
+						goto done
+					}
+				}
 				cleanScreen := stripAgyANSI(rawScreen)
 				lastBusy := strings.LastIndex(cleanScreen, busyMarker)
 				lastReady := strings.LastIndex(cleanScreen, readyMarker)
@@ -1242,9 +1344,16 @@ func (h *WorkerHandler) driveTurnLoop(
 				emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
 				turn.sentThink = step.Thinking
 			}
-			if len(step.Text) > len(turn.sentText) {
-				emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):]}, nil)
-				turn.sentText = step.Text
+			if len(step.Text) > len(turn.rawText) {
+				turn.rawText = step.Text
+				safeEnd := len(step.Text)
+				if len(turn.offeredTools) > 0 && !step.Done {
+					safeEnd = heldAgyTextCallIndex(step.Text)
+				}
+				if safeEnd > len(turn.sentText) {
+					emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):safeEnd]}, nil)
+					turn.sentText = step.Text[:safeEnd]
+				}
 			}
 			if step.Done {
 				goto done
@@ -1254,6 +1363,9 @@ func (h *WorkerHandler) driveTurnLoop(
 
 done:
 	if exitedAbnormal {
+		if turn.seededConvID != "" {
+			forgetAgyConversation(h.cfg.HomeDir, turn.seededConvID)
+		}
 		turn.screenMu.Lock()
 		rawScreen := turn.screenBuf.String()
 		turn.screenMu.Unlock()
@@ -1284,9 +1396,87 @@ done:
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_empty", msg)
 		return
 	}
+
+	fullText := turn.rawText
+	if fullText == "" {
+		fullText = turn.sentText
+	}
+	if prefix, textCalls, isTextCalls := parseAgyTextCalls(fullText, turn.offeredTools, turn.parallelTools); isTextCalls {
+		// Emit fallback text-encoded tool calls as standard OpenAI tool_calls (Magpie index.mjs textCalls).
+		if stream {
+			if len(prefix) > len(turn.sentText) {
+				emitChunk(map[string]any{"role": "assistant", "content": prefix[len(turn.sentText):]}, nil)
+				turn.sentText = prefix
+			}
+			for i, tc := range textCalls {
+				emitChunk(map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"index": i,
+						"id":    tc.ID,
+						"type":  "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": tc.Arguments,
+						},
+					}},
+				}, nil)
+			}
+			emitChunk(map[string]any{}, "tool_calls")
+			if turn.inTok > 0 || turn.outTok > 0 || turn.ccTok > 0 || turn.crTok > 0 {
+				_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n", turn.inTok, turn.outTok, turn.ccTok, turn.crTok)
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		toolCallsPayload := make([]map[string]any, 0, len(textCalls))
+		for _, tc := range textCalls {
+			toolCallsPayload = append(toolCallsPayload, map[string]any{
+				"id":   tc.ID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      tc.Name,
+					"arguments": tc.Arguments,
+				},
+			})
+		}
+		if turn.inTok > 0 || turn.outTok > 0 || turn.ccTok > 0 || turn.crTok > 0 {
+			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", turn.inTok, turn.outTok, turn.ccTok, turn.crTok))
+		}
+		msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": toolCallsPayload}
+		if prefix != "" {
+			msg["content"] = prefix
+		}
+		if turn.sentThink != "" {
+			msg["reasoning_content"] = turn.sentThink
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      chatID,
+			"object":  "chat.completion",
+			"created": created,
+			"model":   clientModel,
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       msg,
+				"finish_reason": "tool_calls",
+			}},
+		})
+		return
+	}
+	// Flush any held trailing text that turned out not to be a text tool call.
+	if len(fullText) > len(turn.sentText) {
+		emitChunk(map[string]any{"role": "assistant", "content": fullText[len(turn.sentText):]}, nil)
+		turn.sentText = fullText
+	}
+
 	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
 		if convUUID := agyConversationUUIDFromDB(turn.dbPath); convUUID != "" {
-			turn.onCompleted(convUUID, turn.sentText)
+			turn.onCompleted(convUUID, turn.sentText, turn.workDir)
 			// Retain the live agy terminal in the spares pool so the next turn of this conversation
 			// skips cold-start latency (matching Magpie agy-tui leaveSpare).
 			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil {

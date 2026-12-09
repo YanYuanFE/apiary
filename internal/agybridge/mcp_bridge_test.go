@@ -92,18 +92,12 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 	}
 
 	// Late/mismatched callback ID must NOT hijack or evict the parked session.
-	if stale := h.claimParkedTurn(sessID, []struct {
-		CallID  string
-		Content string
-	}{{CallID: "call_stale_from_prev_turn", Content: "old"}}); stale != nil {
+	if stale := h.claimParkedTurn(sessID, []agyIncomingToolResult{{CallID: "call_stale_from_prev_turn", Content: "old"}}); stale != nil {
 		t.Fatal("stale tool_call_id should not claim active parked turn")
 	}
 
 	// Turn 2: caller resumes with tool result -> MCP tools/call unblocks with result.
-	claimed := h.claimParkedTurn(sessID, []struct {
-		CallID  string
-		Content string
-	}{{CallID: callID, Content: "Sunny, 24C"}})
+	claimed := h.claimParkedTurn(sessID, []agyIncomingToolResult{{CallID: callID, Content: "Sunny, 24C"}})
 	if claimed != turn {
 		t.Fatalf("expected to claim parked turn")
 	}

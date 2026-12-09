@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,10 +227,27 @@ func (p *agySparePool) removeOrderLocked(key string) {
 	}
 }
 
+// allocateAgyWorkDir reuses preferWorkDir when it is a safe, currently-unused temp folder
+// from an earlier turn of the same conversation (preserving agy's prompt cache, Magpie folderAt),
+// otherwise allocates a fresh temp directory.
+func allocateAgyWorkDir(preferWorkDir string) (string, error) {
+	if preferWorkDir != "" {
+		tmpRoot := filepath.Clean(os.TempDir())
+		cleaned := filepath.Clean(preferWorkDir)
+		base := filepath.Base(cleaned)
+		if filepath.Dir(cleaned) == tmpRoot && strings.HasPrefix(base, "apiary-agy-turn-") && !strings.Contains(base, "..") {
+			if err := os.Mkdir(cleaned, 0o700); err == nil {
+				return cleaned, nil
+			}
+		}
+	}
+	return os.MkdirTemp("", "apiary-agy-turn-*")
+}
+
 // launchAgyTerminal spawns a fresh `agy` PTY process and asynchronously waits for it to reach
 // `? for shortcuts` + experiments settle, signaling term.bootDone when ready or failed.
-func (h *WorkerHandler) launchAgyTerminal(agyModel, convID string, parsedTools []agyMCPTool) (*agyLiveTerminal, error) {
-	workDir, err := os.MkdirTemp("", "apiary-agy-turn-*")
+func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string, parsedTools []agyMCPTool) (*agyLiveTerminal, error) {
+	workDir, err := allocateAgyWorkDir(preferWorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("tempdir_error: %w", err)
 	}
@@ -426,7 +444,7 @@ func (h *WorkerHandler) prewarmFreshSpare(agyModel string, parsedTools []agyMCPT
 	if skip {
 		return
 	}
-	term, err := h.launchAgyTerminal(agyModel, "", parsedTools)
+	term, err := h.launchAgyTerminal(agyModel, "", "", parsedTools)
 	if err != nil {
 		return
 	}

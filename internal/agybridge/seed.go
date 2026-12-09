@@ -422,3 +422,18 @@ func snapshotAgyLogs(homeDir string) map[string]bool {
 	}
 	return out
 }
+
+// forgetAgyConversation removes a temporary/failed conversation's SQLite files and brain
+// folder so abandoned sessions do not accumulate on disk (matching Magpie index.mjs forget).
+func forgetAgyConversation(homeDir, convID string) {
+	id := strings.TrimSpace(convID)
+	if id == "" || strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
+		return
+	}
+	acDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	_ = os.RemoveAll(filepath.Join(acDir, "brain", id))
+	base := filepath.Join(acDir, "conversations", id+".db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		_ = os.Remove(base + suffix)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -48,6 +49,7 @@ func TestSeedStepsAndWriteSeededConversation(t *testing.T) {
 			Role       string `json:"role"`
 			Content    any    `json:"content"`
 			ToolCallID string `json:"tool_call_id"`
+			IsError    bool   `json:"is_error"`
 		}{
 			{Role: "system", Content: "You are a concise assistant."},
 			{Role: "user", Content: "first question"},
@@ -294,5 +296,196 @@ func TestAgySparePoolPutTakeEvictionAndClose(t *testing.T) {
 	}
 	if pool.put("k5", newReadyTerm(t.TempDir())) {
 		t.Fatal("expected put after closeAll to return false")
+	}
+}
+
+func TestToolSchemaSanitizationBudgetAndToolChoice(t *testing.T) {
+	rawTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "run_command",
+				"description": "Execute a shell command. Examples: ls -la",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"cmd": map[string]any{
+							"type":    []any{"string", "number", "null"},
+							"pattern": `^(?!rm\s+-rf).*$`, // ECMA-262 negative lookahead invalid in RE2
+							"items":   map[string]any{"type": "string"},
+						},
+						"tags": map[string]any{
+							"type": "array", // missing items -> should get {"type":"string"}
+						},
+						"meta": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{}, // empty open object -> additionalProperties: true
+						},
+						"code": map[string]any{
+							"type": "integer",
+							"enum": []any{1, 2, 3}, // non-string enum -> dropped with hint
+						},
+						"toolSummary": map[string]any{
+							"type": "string",
+						},
+					},
+					"required": []any{"cmd", "toolSummary", "nonexistent"},
+				},
+			},
+		},
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "other_tool",
+				"description": "Another tool",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		},
+	}
+
+	// tool_choice: "none" drops all tools.
+	noneTools, err := parseOpenAIToolsWithChoice(rawTools, "none")
+	if err != nil || len(noneTools) != 0 {
+		t.Fatalf("tool_choice none = (%d, %v), want (0, nil)", len(noneTools), err)
+	}
+
+	// tool_choice: specific function filters to that tool only.
+	selected, err := parseOpenAIToolsWithChoice(rawTools, map[string]any{
+		"type":     "function",
+		"function": map[string]any{"name": "run_command"},
+	})
+	if err != nil || len(selected) != 1 || selected[0].OrigName != "run_command" {
+		t.Fatalf("tool_choice function = (%+v, %v)", selected, err)
+	}
+	if !selected[0].HasToolSummary {
+		t.Fatal("expected HasToolSummary=true for run_command")
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(selected[0].InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	reqList, _ := schema["required"].([]any)
+	if len(reqList) != 1 || reqList[0] != "cmd" {
+		t.Fatalf("required = %#v, want [cmd] (toolSummary & nonexistent stripped)", reqList)
+	}
+	props := schema["properties"].(map[string]any)
+	cmdProp := props["cmd"].(map[string]any)
+	if _, hasPat := cmdProp["pattern"]; hasPat {
+		t.Fatal("expected invalid RE2 lookahead pattern to be stripped")
+	}
+	if _, hasItems := cmdProp["items"]; hasItems {
+		t.Fatal("expected stale items on non-array cmd to be stripped")
+	}
+	tagsProp := props["tags"].(map[string]any)
+	if tagsProp["items"] == nil {
+		t.Fatal("expected missing items on array property to be filled")
+	}
+	metaProp := props["meta"].(map[string]any)
+	if metaProp["additionalProperties"] != true {
+		t.Fatalf("expected empty open object to get additionalProperties=true, got %#v", metaProp)
+	}
+	codeProp := props["code"].(map[string]any)
+	if _, hasEnum := codeProp["enum"]; hasEnum {
+		t.Fatal("expected non-string enum to be stripped")
+	}
+
+	// 18K token budget trimming shrinks oversized descriptions without dropping tools.
+	var huge []agyMCPTool
+	bigDesc := strings.Repeat("Detailed tool usage documentation sentence. ", 400)
+	for i := 0; i < 15; i++ {
+		huge = append(huge, agyMCPTool{
+			OrigName:    fmt.Sprintf("tool_%d", i),
+			ShortName:   fmt.Sprintf("tool_%d", i),
+			Description: bigDesc,
+			InputSchema: json.RawMessage(`{"type":"object","title":"T","properties":{"x":{"type":"string","description":"` + strings.Repeat("prop desc. ", 150) + `"}}}`),
+		})
+	}
+	if agyEstimateToolTokens(huge) <= agyToolTokenBudget {
+		t.Fatalf("test fixture should exceed budget, got %d", agyEstimateToolTokens(huge))
+	}
+	fitted := fitAgyToolsBudget(huge, agyToolTokenBudget)
+	if len(fitted) != len(huge) {
+		t.Fatalf("expected all %d tools preserved, got %d", len(huge), len(fitted))
+	}
+	if tokens := agyEstimateToolTokens(fitted); tokens > agyToolTokenBudget {
+		t.Fatalf("fitted tokens %d > budget %d", tokens, agyToolTokenBudget)
+	}
+}
+
+func TestExtractAgyEffortAndTextCallsAndWorkDirForget(t *testing.T) {
+	var r1 chatReq
+	r1.Reasoning = &struct {
+		Effort string `json:"effort"`
+	}{Effort: "ultra"}
+	if got := extractAgyEffort(r1, ""); got != "max" {
+		t.Fatalf("ultra effort = %q, want max", got)
+	}
+
+	var r2 chatReq
+	r2.Thinking = &struct {
+		Type string `json:"type"`
+	}{Type: "disabled"}
+	if got := extractAgyEffort(r2, ""); got != "minimal" {
+		t.Fatalf("thinking disabled effort = %q, want minimal", got)
+	}
+
+	if got := extractAgyEffort(chatReq{}, "off"); got != "minimal" {
+		t.Fatalf("header off effort = %q, want minimal", got)
+	}
+
+	// Text tool call parsing & streaming holdback.
+	offered := map[string]bool{"read_file": true}
+	text := "Let me check that.\n[called read_file {\"path\":\"a.go\"} as c1]"
+	prefix, calls, ok := parseAgyTextCalls(text, offered, true)
+	if !ok || prefix != "Let me check that." || len(calls) != 1 || calls[0].Name != "read_file" {
+		t.Fatalf("parseAgyTextCalls = (%q, %+v, %v)", prefix, calls, ok)
+	}
+	partial := "Hello world\n[called read"
+	if idx := heldAgyTextCallIndex(partial); partial[:idx] != "Hello world" {
+		t.Fatalf("heldAgyTextCallIndex held %q, want %q", partial[:idx], "Hello world")
+	}
+
+	// Trailing tool result with is_error and trailing user note.
+	var r3 chatReq
+	r3.Messages = []struct {
+		Role       string `json:"role"`
+		Content    any    `json:"content"`
+		ToolCallID string `json:"tool_call_id"`
+		IsError    bool   `json:"is_error"`
+	}{
+		{Role: "user", Content: "run it"},
+		{Role: "tool", ToolCallID: "call_1", Content: "exit 1", IsError: true},
+		{Role: "user", Content: "please fix the error"},
+	}
+	tr := extractTrailingToolResults(r3)
+	if len(tr) != 1 || !tr[0].IsError || !strings.Contains(tr[0].Content, "please fix the error") {
+		t.Fatalf("extractTrailingToolResults = %+v", tr)
+	}
+
+	// allocateAgyWorkDir reuses a freed apiary-agy-turn-* dir path.
+	dir1, err := allocateAgyWorkDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(dir1)
+	dir2, err := allocateAgyWorkDir(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir2)
+	if dir2 != dir1 {
+		t.Fatalf("expected workDir reuse %q, got %q", dir1, dir2)
+	}
+
+	// forgetAgyConversation removes seeded DB + brain folder.
+	home := t.TempDir()
+	cid, err := WriteSeededConversation(home, "", []agySeedStep{{Role: "user", Text: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgetAgyConversation(home, cid)
+	if _, err := os.Stat(ConversationDBPath(home, cid)); !os.IsNotExist(err) {
+		t.Fatalf("expected seeded DB to be removed by forgetAgyConversation")
 	}
 }

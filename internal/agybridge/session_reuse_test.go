@@ -28,6 +28,7 @@ func TestAgySessionReuseCacheAndLegacyModelAliases(t *testing.T) {
 			Role       string `json:"role"`
 			Content    any    `json:"content"`
 			ToolCallID string `json:"tool_call_id"`
+			IsError    bool   `json:"is_error"`
 		}{
 			{Role: "user", Content: "hi"},
 		},
@@ -42,6 +43,7 @@ func TestAgySessionReuseCacheAndLegacyModelAliases(t *testing.T) {
 			Role       string `json:"role"`
 			Content    any    `json:"content"`
 			ToolCallID string `json:"tool_call_id"`
+			IsError    bool   `json:"is_error"`
 		}{
 			{Role: "user", Content: "hi"},
 			{Role: "assistant", Content: "hello!"},

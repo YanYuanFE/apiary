@@ -17,6 +17,7 @@ const (
 
 type agySessionEntry struct {
 	convUUID  string
+	workDir   string
 	expiresAt time.Time
 }
 
@@ -29,8 +30,13 @@ type agySessionCache struct {
 }
 
 func (c *agySessionCache) Take(key, homeDir string, now time.Time) (string, bool) {
+	id, _, ok := c.TakeWithWorkDir(key, homeDir, now)
+	return id, ok
+}
+
+func (c *agySessionCache) TakeWithWorkDir(key, homeDir string, now time.Time) (string, string, bool) {
 	if c == nil || key == "" {
-		return "", false
+		return "", "", false
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -42,19 +48,23 @@ func (c *agySessionCache) Take(key, homeDir string, now time.Time) (string, bool
 	}
 	c.mu.Unlock()
 	if !ok || now.After(ent.expiresAt) || ent.convUUID == "" {
-		return "", false
+		return "", "", false
 	}
 	dbPath := ConversationDBPath(homeDir, ent.convUUID)
 	if dbPath == "" {
-		return "", false
+		return "", "", false
 	}
 	if _, err := os.Stat(dbPath); err != nil {
-		return "", false
+		return "", "", false
 	}
-	return ent.convUUID, true
+	return ent.convUUID, ent.workDir, true
 }
 
 func (c *agySessionCache) Put(key, convUUID string, now time.Time) {
+	c.PutWithWorkDir(key, convUUID, "", now)
+}
+
+func (c *agySessionCache) PutWithWorkDir(key, convUUID, workDir string, now time.Time) {
 	if c == nil || key == "" || strings.TrimSpace(convUUID) == "" {
 		return
 	}
@@ -87,6 +97,7 @@ func (c *agySessionCache) Put(key, convUUID string, now time.Time) {
 	}
 	c.entries[key] = agySessionEntry{
 		convUUID:  strings.TrimSpace(convUUID),
+		workDir:   strings.TrimSpace(workDir),
 		expiresAt: now.Add(agySessionReuseTTL),
 	}
 }
