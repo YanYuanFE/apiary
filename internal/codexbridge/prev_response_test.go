@@ -42,12 +42,19 @@ func TestPreviousResponseRestoreAndReject(t *testing.T) {
 	if _, exists := out["previous_response_id"]; exists {
 		t.Fatal("previous_response_id should be stripped before upstream")
 	}
-	if out["instructions"] != "be concise" {
-		t.Fatalf("instructions not restored: %v", out["instructions"])
+	if p2.instructions != "be concise" {
+		t.Fatalf("client instructions not restored: %v", p2.instructions)
+	}
+	if out["instructions"] == "" {
+		t.Fatalf("expected Codex base instructions in top-level instructions, got %v", out["instructions"])
 	}
 	items, _ := out["input"].([]any)
-	if len(items) != 3 {
-		t.Fatalf("expected 3 reconstructed input items (turn1 user + turn1 assistant + turn2 user), got %d: %s", len(items), string(p2.body))
+	if len(items) != 4 {
+		t.Fatalf("expected 4 reconstructed input items (developer restored instructions + turn1 user + turn1 assistant + turn2 user), got %d: %s", len(items), string(p2.body))
+	}
+	devMsg, _ := items[0].(map[string]any)
+	if devMsg["role"] != "developer" {
+		t.Fatalf("expected input[0] to be developer message with restored instructions, got %#v", devMsg)
 	}
 
 	// 3. Different gateway key cannot access key-a's previous_response_id -> explicit error.

@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -446,8 +448,9 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 // Fields rejected by ChatGPT Codex backend (/backend-api/codex/responses).
 var codexDroppedFields = []string{
 	"background", "conversation", "max_output_tokens", "max_tool_calls", "metadata",
-	"moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier",
-	"temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id",
+	"moderation", "multi_agent", "prompt", "prompt_cache_options", "prompt_cache_retention",
+	"safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user",
+	"previous_response_id",
 }
 
 // OpenAI hosted tools refused for ChatGPT subscription tokens.
@@ -569,6 +572,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		inputSlice = combined
 	}
 	inputSlice = sanitizeCodexInputCalls(inputSlice)
+	savedInputItems := inputSlice
 	m["input"] = inputSlice
 	sanitizeCodexEncryptedContent(m, false)
 	if tools, ok := m["tools"].([]any); ok {
@@ -584,14 +588,45 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		model = stripped
 		m["model"] = stripped
 	}
-	inst, _ := m["instructions"].(string)
-	if strings.TrimSpace(inst) == "" {
-		if strings.TrimSpace(restoredInst) != "" {
-			inst = restoredInst
+	own, _ := m["instructions"].(string)
+	if strings.TrimSpace(own) == "" && strings.TrimSpace(restoredInst) != "" {
+		own = restoredInst
+	}
+	savedInstructions := own
+
+	// Align with Magpie codex_request.go:
+	// Client instructions go first as a developer message, and Codex's base
+	// instructions stay in their place — unless the client already sent Codex's
+	// own instructions (matched by first line). A Responses Lite turn carries its
+	// system prompt as developer items in input and no top-level instructions;
+	// adding Codex's prompt to it would double-send ~4K tokens.
+	lite := strings.TrimSpace(own) == "" && isCodexLite(m, inputSlice)
+	codex := ""
+	if !lite {
+		codex = h.defaultInstructions(ctx, model)
+	}
+	if strings.TrimSpace(own) != "" {
+		if firstLine(own) == firstLine(codex) {
+			codex = own
 		} else {
-			inst = h.defaultInstructions(ctx, model)
+			inputSlice = append([]any{codexDeveloperMessage(own)}, inputSlice...)
 		}
-		m["instructions"] = inst
+	}
+	if codex != "" && instructionsAfterInput(model) {
+		// GPT-6.2+ reads top-level instructions after input, leaving them uncached
+		// on every turn. Put them first in input as a developer message instead.
+		inputSlice = append([]any{codexDeveloperMessage(codex)}, inputSlice...)
+		codex = ""
+		delete(m, "instructions")
+	}
+	if inputSlice == nil {
+		inputSlice = []any{}
+	}
+	m["input"] = inputSlice
+	if codex != "" {
+		m["instructions"] = codex
+	} else {
+		delete(m, "instructions")
 	}
 	// ChatGPT Codex backend requires store=false and stream=true.
 	m["store"] = false
@@ -605,9 +640,59 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		clientStream: clientStream,
 		cacheKey:     cacheKey,
 		turnID:       turnID,
-		instructions: inst,
-		inputItems:   inputSlice,
+		instructions: savedInstructions,
+		inputItems:   savedInputItems,
 	}, nil
+}
+
+var gptVersionRE = regexp.MustCompile(`^gpt-(\d+)(?:\.(\d+))?(?:$|-)`)
+
+// instructionsAfterInput reports whether model appends top-level instructions
+// after input (GPT-6.2+), so instructions should be placed first in input as a
+// developer message for prompt caching.
+func instructionsAfterInput(model string) bool {
+	if i := strings.LastIndexByte(model, '/'); i >= 0 {
+		model = model[i+1:]
+	}
+	g := gptVersionRE.FindStringSubmatch(strings.ToLower(model))
+	if g == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(g[1])
+	minor, _ := strconv.Atoi(g[2])
+	return major > 6 || (major == 6 && minor >= 2)
+}
+
+// isCodexLite reports whether m is a Responses Lite turn (tools in an
+// additional_tools input item or reasoning.context == "all_turns").
+func isCodexLite(m map[string]any, input []any) bool {
+	if r, _ := m["reasoning"].(map[string]any); r["context"] == "all_turns" {
+		return true
+	}
+	for _, raw := range input {
+		if it, _ := raw.(map[string]any); it["type"] == "additional_tools" {
+			return true
+		}
+	}
+	return false
+}
+
+func codexDeveloperMessage(text string) map[string]any {
+	return map[string]any{
+		"type": "message",
+		"role": "developer",
+		"content": []any{
+			map[string]any{"type": "input_text", "text": text},
+		},
+	}
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return s
 }
 
 func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, turnKey, incomingTurnState, clientVer string, forceRefresh bool) (*http.Response, error) {
