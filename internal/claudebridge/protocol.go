@@ -618,12 +618,20 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 	}
 	w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d",
 		res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheCreationTokens, res.Usage.CacheReadTokens))
+	if res.Quota != nil {
+		if qb, err := json.Marshal(res.Quota); err == nil {
+			w.Header().Set("X-Apiary-Quota", string(qb))
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 
 	switch kind {
 	case EndpointChatCompletions:
 		finish := "stop"
 		msg := map[string]any{"role": "assistant", "content": res.Text}
+		if res.Thinking != "" {
+			msg["reasoning_content"] = res.Thinking
+		}
 		if len(res.ToolCalls) > 0 {
 			finish = "tool_calls"
 			tcs := make([]map[string]any, 0, len(res.ToolCalls))
@@ -693,8 +701,18 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 		})
 
 	default: // EndpointMessages (Anthropic /v1/messages)
-		content := make([]map[string]any, 0, 1+len(res.ToolCalls))
-		if res.Text != "" || len(res.ToolCalls) == 0 {
+		content := make([]map[string]any, 0, 2+len(res.RedactedThinking)+len(res.ToolCalls))
+		if res.Thinking != "" {
+			tb := map[string]any{"type": "thinking", "thinking": res.Thinking}
+			if res.ThinkingSig != "" {
+				tb["signature"] = res.ThinkingSig
+			}
+			content = append(content, tb)
+		}
+		for _, rd := range res.RedactedThinking {
+			content = append(content, map[string]any{"type": "redacted_thinking", "data": rd})
+		}
+		if res.Text != "" || (len(res.ToolCalls) == 0 && res.Thinking == "" && len(res.RedactedThinking) == 0) {
 			content = append(content, map[string]any{"type": "text", "text": res.Text})
 		}
 		for _, tc := range res.ToolCalls {
@@ -727,14 +745,15 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 
 // sseWriter emits spec-compliant SSE streams for Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses.
 type sseWriter struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	kind       EndpointKind
-	model      string
-	msgID      string
-	started    bool
-	textOpened bool
-	blockIdx   int
+	w             http.ResponseWriter
+	flusher       http.Flusher
+	kind          EndpointKind
+	model         string
+	msgID         string
+	started       bool
+	thinkOpened   bool
+	textOpened    bool
+	blockIdx      int
 }
 
 func newSSEWriter(w http.ResponseWriter, kind EndpointKind, model, sessionID string) *sseWriter {
@@ -785,11 +804,58 @@ func (s *sseWriter) ensureStarted() {
 	}
 }
 
+func (s *sseWriter) WriteThinkingDelta(delta string) {
+	if delta == "" {
+		return
+	}
+	s.ensureStarted()
+	switch s.kind {
+	case EndpointChatCompletions:
+		s.writeDataOnly(map[string]any{
+			"id":      "chatcmpl_" + s.msgID,
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"model":   s.model,
+			"choices": []map[string]any{{
+				"index": 0,
+				"delta": map[string]any{"reasoning_content": delta},
+			}},
+		})
+	case EndpointResponses:
+		s.writeEvent("response.reasoning_summary_text.delta", map[string]any{
+			"type":  "response.reasoning_summary_text.delta",
+			"delta": delta,
+		})
+	default:
+		if !s.thinkOpened {
+			s.thinkOpened = true
+			s.writeEvent("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         s.blockIdx,
+				"content_block": map[string]any{"type": "thinking", "thinking": ""},
+			})
+		}
+		s.writeEvent("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": s.blockIdx,
+			"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
+		})
+	}
+}
+
 func (s *sseWriter) WriteTextDelta(delta string) {
 	if delta == "" {
 		return
 	}
 	s.ensureStarted()
+	if s.thinkOpened && s.kind == EndpointMessages {
+		s.writeEvent("content_block_stop", map[string]any{
+			"type":  "content_block_stop",
+			"index": s.blockIdx,
+		})
+		s.blockIdx++
+		s.thinkOpened = false
+	}
 	switch s.kind {
 	case EndpointChatCompletions:
 		s.writeDataOnly(map[string]any{
@@ -826,6 +892,21 @@ func (s *sseWriter) WriteTextDelta(delta string) {
 
 func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 	s.ensureStarted()
+	if s.thinkOpened && s.kind == EndpointMessages {
+		if res.ThinkingSig != "" {
+			s.writeEvent("content_block_delta", map[string]any{
+				"type":  "content_block_delta",
+				"index": s.blockIdx,
+				"delta": map[string]any{"type": "signature_delta", "signature": res.ThinkingSig},
+			})
+		}
+		s.writeEvent("content_block_stop", map[string]any{
+			"type":  "content_block_stop",
+			"index": s.blockIdx,
+		})
+		s.blockIdx++
+		s.thinkOpened = false
+	}
 	if s.textOpened && s.kind == EndpointMessages {
 		s.writeEvent("content_block_stop", map[string]any{
 			"type":  "content_block_stop",
@@ -833,6 +914,20 @@ func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 		})
 		s.blockIdx++
 		s.textOpened = false
+	}
+	if s.kind == EndpointMessages {
+		for _, rd := range res.RedactedThinking {
+			s.writeEvent("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         s.blockIdx,
+				"content_block": map[string]any{"type": "redacted_thinking", "data": rd},
+			})
+			s.writeEvent("content_block_stop", map[string]any{
+				"type":  "content_block_stop",
+				"index": s.blockIdx,
+			})
+			s.blockIdx++
+		}
 	}
 
 	// Emit server-side SSE metadata comment BEFORE tool_use blocks so gateway worker_forward
@@ -842,6 +937,11 @@ func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 	}
 	_, _ = fmt.Fprintf(s.w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n",
 		res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheCreationTokens, res.Usage.CacheReadTokens)
+	if res.Quota != nil {
+		if qb, err := json.Marshal(res.Quota); err == nil {
+			_, _ = fmt.Fprintf(s.w, ": apiary-quota %s\n\n", string(qb))
+		}
+	}
 
 	switch s.kind {
 	case EndpointChatCompletions:

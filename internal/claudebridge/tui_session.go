@@ -39,24 +39,31 @@ type ToolCallEvent struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// TurnResult captures the structured output of one turn (text, tool_use calls, usage, or upstream API error).
+// TurnResult captures the structured output of one turn (text, thinking, tool_use calls, usage, quota, or upstream API error).
 type TurnResult struct {
-	Text       string
-	ToolCall   *ToolCallEvent  // first tool call (compat)
-	ToolCalls  []ToolCallEvent // all parallel tool calls in this turn
-	StopReason string          // "end_turn" | "tool_use"
-	Usage      UsageMetrics
-	APIError   string
-	APIStatus  int
+	Text             string
+	Thinking         string
+	ThinkingSig      string
+	RedactedThinking []string
+	ToolCall         *ToolCallEvent  // first tool call (compat)
+	ToolCalls        []ToolCallEvent // all parallel tool calls in this turn
+	StopReason       string          // "end_turn" | "tool_use"
+	Usage            UsageMetrics
+	Quota            *UsageReport
+	APIError         string
+	APIStatus        int
 }
 
 type transcriptEvent struct {
-	kind      string // "text" | "done" | "error"
-	msgID     string
-	text      string
-	usage     UsageMetrics
-	errText   string
-	errStatus int
+	kind             string // "text" | "done" | "error"
+	msgID            string
+	text             string
+	thinking         string
+	thinkingSig      string
+	redactedThinking []string
+	usage            UsageMetrics
+	errText          string
+	errStatus        int
 }
 
 // TUISession owns one long-lived official Claude Code interactive PTY process (1x quota)
@@ -68,6 +75,8 @@ type TUISession struct {
 	Model          string
 	Cwd            string
 	TranscriptPath string
+	TapLogPath     string
+	GuardPath      string
 	MCPConfigPath  string
 	MCPReadyPath   string
 	IsRealClaude   bool
@@ -76,6 +85,7 @@ type TUISession struct {
 	ptmx       *os.File
 	ptyChunkCh chan string
 	txEventCh  chan transcriptEvent
+	tapEventCh chan tapEvent
 	toolCallCh chan ToolCallEvent
 	done       chan struct{}
 
@@ -83,11 +93,14 @@ type TUISession struct {
 	screenBuf    []byte
 	screenSignal chan struct{}
 
-	txMu     sync.Mutex
-	txOffset int64
+	txMu      sync.Mutex
+	txOffset  int64
+	tapMu     sync.Mutex
+	tapOffset int64
 
 	mu             sync.Mutex
 	turnMu         sync.Mutex
+	onThinking     func(string)
 	turnsSent      int
 	busyTurns      int
 	acceptingTools bool
@@ -194,8 +207,12 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 
 	txUUID := newUUIDv4()
 	args := BuildClaudeArgs(ModeInteractiveTUI, model, mcpPath)
+	var tapScriptPath, tapLogPath, guardPath string
 	if isReal {
-		args = append(args, "--session-id", txUUID)
+		args = append(args, "--session-id", txUUID, "--settings", `{"showThinkingSummaries":true}`)
+		if sp, lp, gp, terr := stageTapFiles(cwd); terr == nil {
+			tapScriptPath, tapLogPath, guardPath = sp, lp, gp
+		}
 	}
 
 	cfgDir := claudeConfigDirFromEnv()
@@ -203,7 +220,15 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 
 	cmd := exec.Command(claudeBin, args...)
 	cmd.Dir = cwd
-	cmd.Env = append(cleanTUIEnv(), "TERM=xterm-256color")
+	env := append(cleanTUIEnv(), "TERM=xterm-256color")
+	if tapScriptPath != "" && tapLogPath != "" {
+		env = append(env,
+			"APIARY_CLAUDE_TAP="+tapLogPath,
+			"APIARY_CLAUDE_GUARD="+guardPath,
+			"BUN_OPTIONS=--preload="+tapScriptPath,
+		)
+	}
+	cmd.Env = env
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 160})
 	if err != nil {
@@ -217,6 +242,8 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 		Model:          model,
 		Cwd:            cwd,
 		TranscriptPath: txPath,
+		TapLogPath:     tapLogPath,
+		GuardPath:      guardPath,
 		MCPConfigPath:  mcpPath,
 		MCPReadyPath:   readyPath,
 		IsRealClaude:   isReal,
@@ -224,6 +251,7 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 		ptmx:           ptmx,
 		ptyChunkCh:     make(chan string, 256),
 		txEventCh:      make(chan transcriptEvent, 256),
+		tapEventCh:     make(chan tapEvent, 512),
 		toolCallCh:     make(chan ToolCallEvent, 16),
 		done:           make(chan struct{}),
 		screenSignal:   make(chan struct{}, 1),
@@ -233,6 +261,9 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 	go s.readPTYLoop()
 	if isReal {
 		go s.tailTranscriptLoop()
+		if tapLogPath != "" {
+			go s.tailTapLoop()
+		}
 		if err := s.waitReady(30 * time.Second); err != nil {
 			s.Close()
 			return nil, err
@@ -454,18 +485,36 @@ func (s *TUISession) parseTranscriptRow(raw []byte) {
 			ID      string `json:"id"`
 			Model   string `json:"model"`
 			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type      string `json:"type"`
+				Text      string `json:"text"`
+				Thinking  string `json:"thinking"`
+				Signature string `json:"signature"`
+				Data      string `json:"data"`
 			} `json:"content"`
 			Usage UsageMetrics `json:"usage"`
 		}
 		if json.Unmarshal(r.Message, &m) != nil {
 			return
 		}
-		var text strings.Builder
+		var text, thinking, sig strings.Builder
+		var redacted []string
 		for _, c := range m.Content {
-			if c.Type == "text" && c.Text != "" {
-				text.WriteString(c.Text)
+			switch c.Type {
+			case "text":
+				if c.Text != "" {
+					text.WriteString(c.Text)
+				}
+			case "thinking":
+				if c.Thinking != "" {
+					thinking.WriteString(c.Thinking)
+				}
+				if c.Signature != "" {
+					sig.WriteString(c.Signature)
+				}
+			case "redacted_thinking":
+				if c.Data != "" {
+					redacted = append(redacted, c.Data)
+				}
 			}
 		}
 		if r.IsAPIError || m.Model == "<synthetic>" {
@@ -481,12 +530,15 @@ func (s *TUISession) parseTranscriptRow(raw []byte) {
 			return
 		}
 		hasUsage := m.Usage.InputTokens > 0 || m.Usage.OutputTokens > 0 || m.Usage.CacheCreationTokens > 0 || m.Usage.CacheReadTokens > 0
-		if text.Len() > 0 || hasUsage {
+		if text.Len() > 0 || thinking.Len() > 0 || len(redacted) > 0 || hasUsage {
 			s.txEventCh <- transcriptEvent{
-				kind:  "text",
-				msgID: m.ID,
-				text:  text.String(),
-				usage: m.Usage,
+				kind:             "text",
+				msgID:            m.ID,
+				text:             text.String(),
+				thinking:         thinking.String(),
+				thinkingSig:      sig.String(),
+				redactedThinking: redacted,
+				usage:            m.Usage,
 			}
 		}
 	case "system":
@@ -519,6 +571,76 @@ func (s *TUISession) SetActiveLease(l *ActiveLease) {
 	s.mu.Lock()
 	s.activeLease = l
 	s.mu.Unlock()
+}
+
+func (s *TUISession) SetThinkingHandler(fn func(string)) {
+	s.mu.Lock()
+	s.onThinking = fn
+	s.mu.Unlock()
+}
+
+func (s *TUISession) SetEffort(effort string) {
+	if s.GuardPath == "" {
+		return
+	}
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		_ = os.Remove(s.GuardPath)
+		return
+	}
+	if b, err := json.Marshal(map[string]string{"effort": effort}); err == nil {
+		_ = os.WriteFile(s.GuardPath, b, 0o600)
+	}
+}
+
+func (s *TUISession) tailTapLoop() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-time.After(35 * time.Millisecond):
+		}
+		s.flushTapOnce()
+	}
+}
+
+func (s *TUISession) flushTapOnce() {
+	if s.TapLogPath == "" {
+		return
+	}
+	s.tapMu.Lock()
+	defer s.tapMu.Unlock()
+	f, err := os.Open(s.TapLogPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if s.tapOffset > 0 {
+		if _, err := f.Seek(s.tapOffset, io.SeekStart); err != nil {
+			return
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	lastNL := bytes.LastIndexByte(raw, '\n')
+	if lastNL < 0 {
+		return
+	}
+	s.tapOffset += int64(lastNL + 1)
+	for _, line := range bytes.Split(raw[:lastNL], []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if ev := parseTapLine(line); ev != nil {
+			select {
+			case s.tapEventCh <- *ev:
+			default:
+			}
+		}
+	}
 }
 
 func (s *TUISession) ActiveLease() *ActiveLease {
@@ -910,9 +1032,55 @@ func recordTranscriptUsage(byMsg map[string]UsageMetrics, anon *UsageMetrics, ms
 }
 
 func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(string)) (*TurnResult, error) {
-	var out strings.Builder
+	var out, thinkBuf, sigBuf strings.Builder
+	var redacted []string
+	var latestQuota *UsageReport
+	tapStreamedText := false
+	tapStreamedThink := false
 	byMsg := make(map[string]UsageMetrics, 4)
 	var anonUsage UsageMetrics
+
+	s.mu.Lock()
+	onThinking := s.onThinking
+	s.mu.Unlock()
+
+	applyTap := func(ev tapEvent) {
+		switch ev.kind {
+		case "text_delta":
+			tapStreamedText = true
+			out.WriteString(ev.text)
+			if onChunk != nil {
+				onChunk(ev.text)
+			}
+		case "thinking_delta":
+			tapStreamedThink = true
+			thinkBuf.WriteString(ev.text)
+			if onThinking != nil {
+				onThinking(ev.text)
+			}
+		case "signature_delta":
+			sigBuf.WriteString(ev.text)
+		case "redacted_thinking":
+			if ev.redactedThinking != "" {
+				redacted = append(redacted, ev.redactedThinking)
+			}
+		case "quota":
+			if ev.quota != nil {
+				latestQuota = ev.quota
+			}
+		}
+	}
+
+	drainTapEvents := func() {
+		for {
+			select {
+			case ev := <-s.tapEventCh:
+				applyTap(ev)
+			default:
+				return
+			}
+		}
+	}
 
 	drainTxEvents := func() (*TurnResult, bool) {
 		for {
@@ -920,7 +1088,7 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 			case tx := <-s.txEventCh:
 				switch tx.kind {
 				case "text":
-					if tx.text != "" {
+					if !tapStreamedText && tx.text != "" {
 						if out.Len() > 0 {
 							out.WriteString("\n")
 						}
@@ -929,11 +1097,24 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 							onChunk(tx.text)
 						}
 					}
+					if !tapStreamedThink && tx.thinking != "" {
+						thinkBuf.WriteString(tx.thinking)
+						if onThinking != nil {
+							onThinking(tx.thinking)
+						}
+					}
+					if sigBuf.Len() == 0 && tx.thinkingSig != "" {
+						sigBuf.WriteString(tx.thinkingSig)
+					}
+					if len(redacted) == 0 && len(tx.redactedThinking) > 0 {
+						redacted = append(redacted, tx.redactedThinking...)
+					}
 					recordTranscriptUsage(byMsg, &anonUsage, tx.msgID, tx.usage)
 				case "error":
 					return &TurnResult{
 						APIError:  tx.errText,
 						APIStatus: tx.errStatus,
+						Quota:     latestQuota,
 					}, true
 				}
 			default:
@@ -948,8 +1129,12 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 			return nil, ctx.Err()
 		case <-s.done:
 			return nil, errors.New("claude interactive TUI exited before turn completed")
+		case ev := <-s.tapEventCh:
+			applyTap(ev)
 		case ev := <-s.toolCallCh:
 			calls := s.coalesceParallelToolCalls(ev)
+			s.flushTapOnce()
+			drainTapEvents()
 			// Synchronously flush transcript once so tool-use turns capture input/cache/output tokens!
 			s.flushTranscriptOnce()
 			if errRes, isErr := drainTxEvents(); isErr {
@@ -957,16 +1142,20 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 			}
 			first := calls[0]
 			return &TurnResult{
-				Text:       strings.TrimSpace(out.String()),
-				ToolCall:   &first,
-				ToolCalls:  calls,
-				StopReason: "tool_use",
-				Usage:      sumMessageUsages(byMsg, anonUsage),
+				Text:             strings.TrimSpace(out.String()),
+				Thinking:         thinkBuf.String(),
+				ThinkingSig:      sigBuf.String(),
+				RedactedThinking: redacted,
+				ToolCall:         &first,
+				ToolCalls:        calls,
+				StopReason:       "tool_use",
+				Usage:            sumMessageUsages(byMsg, anonUsage),
+				Quota:            latestQuota,
 			}, nil
 		case tx := <-s.txEventCh:
 			switch tx.kind {
 			case "text":
-				if tx.text != "" {
+				if !tapStreamedText && tx.text != "" {
 					if out.Len() > 0 {
 						out.WriteString("\n")
 					}
@@ -975,17 +1164,36 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 						onChunk(tx.text)
 					}
 				}
+				if !tapStreamedThink && tx.thinking != "" {
+					thinkBuf.WriteString(tx.thinking)
+					if onThinking != nil {
+						onThinking(tx.thinking)
+					}
+				}
+				if sigBuf.Len() == 0 && tx.thinkingSig != "" {
+					sigBuf.WriteString(tx.thinkingSig)
+				}
+				if len(redacted) == 0 && len(tx.redactedThinking) > 0 {
+					redacted = append(redacted, tx.redactedThinking...)
+				}
 				recordTranscriptUsage(byMsg, &anonUsage, tx.msgID, tx.usage)
 			case "error":
 				return &TurnResult{
 					APIError:  tx.errText,
 					APIStatus: tx.errStatus,
+					Quota:     latestQuota,
 				}, nil
 			case "done":
+				s.flushTapOnce()
+				drainTapEvents()
 				return &TurnResult{
-					Text:       strings.TrimSpace(out.String()),
-					StopReason: "end_turn",
-					Usage:      sumMessageUsages(byMsg, anonUsage),
+					Text:             strings.TrimSpace(out.String()),
+					Thinking:         thinkBuf.String(),
+					ThinkingSig:      sigBuf.String(),
+					RedactedThinking: redacted,
+					StopReason:       "end_turn",
+					Usage:            sumMessageUsages(byMsg, anonUsage),
+					Quota:            latestQuota,
 				}, nil
 			}
 		}

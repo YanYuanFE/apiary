@@ -352,6 +352,8 @@ func resumedLeaseRelease(lease *ActiveLease, sess *TUISession, pool *TUISessionP
 func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseWriter, turn CanonicalTurn, sessionID string, sess *TUISession, lease *ActiveLease, resumed bool) (parked bool, fallbackPrint bool) {
 	if turn.Stream {
 		sw := newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+		sess.SetThinkingHandler(sw.WriteThinkingDelta)
+		defer sess.SetThinkingHandler(nil)
 		var (
 			res *TurnResult
 			err error
@@ -381,7 +383,7 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 				return false, false
 			}
 			sw.WriteTextDelta("\n[Error: " + res.APIError + "]")
-		} else if !sw.started && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+		} else if !sw.started && strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Thinking) == "" && len(res.ToolCalls) == 0 {
 			// Match Magpie claude_subscription.go: never return HTTP 200 on an empty reply;
 			// surface 502 before headers commit so the gateway can fail over cleanly.
 			writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
@@ -416,7 +418,7 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 		writeWorkerErr(w, res.APIStatus, "api_error", "upstream_error", res.APIError)
 		return false, false
 	}
-	if strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+	if strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Thinking) == "" && len(res.ToolCalls) == 0 {
 		writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
 		return false, false
 	}
