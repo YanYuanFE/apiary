@@ -40,7 +40,7 @@ func TestOverload529PatienceRetriesAcrossCooldownSeats(t *testing.T) {
 		Strategy:          scheduler.StrategyLeastUsed,
 		OverloadPatience:  2 * time.Second,
 		OverloadRetryBase: 20 * time.Millisecond,
-		OverloadMaxRounds: 4,
+		OverloadMaxRounds: 1, // Only 1 patience round: must walk BOTH codex-1 and codex-2 in Round 1!
 		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
 			mu.Lock()
 			defer mu.Unlock()

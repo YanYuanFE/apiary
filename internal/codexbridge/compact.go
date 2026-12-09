@@ -62,7 +62,9 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 	if cacheKey == "" {
 		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
 	}
-	resp, err := h.doUpstream(r.Context(), triggerBody, cacheKey, r.Header.Get("version"), false)
+	turnKey := extractCodexTurnKey(r.Header, cacheKey, prepared.turnID)
+	incomingTurnState := strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
+	resp, err := h.doUpstream(r.Context(), triggerBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
 	if err != nil {
 		if errors.Is(err, ErrAuthExpired) {
 			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
@@ -73,7 +75,7 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), triggerBody, cacheKey, r.Header.Get("version"), true)
+		retryResp, rerr := h.doUpstream(r.Context(), triggerBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), true)
 		if rerr != nil {
 			if errors.Is(rerr, ErrAuthExpired) {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())

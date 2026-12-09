@@ -226,6 +226,12 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if cs := firstNonEmpty(origReq.Header.Get("Session-Id"), origReq.Header.Get("session-id"), origReq.Header.Get("session_id")); cs != "" {
 			req.Header.Set("Session-Id", cs)
 		}
+		if tm := strings.TrimSpace(origReq.Header.Get("X-Codex-Turn-Metadata")); tm != "" {
+			req.Header.Set("X-Codex-Turn-Metadata", tm)
+		}
+		if ts := strings.TrimSpace(origReq.Header.Get("X-Codex-Turn-State")); ts != "" {
+			req.Header.Set("X-Codex-Turn-State", ts)
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {

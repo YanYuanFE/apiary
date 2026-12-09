@@ -198,18 +198,29 @@ func TestParseCodexRateLimitEventWindowMinutesAndTopLevelCredits(t *testing.T) {
 
 func TestWorkerHandlerCachesAndReplaysTurnStatePerCacheKey(t *testing.T) {
 	h := NewWorkerHandler(Config{})
-	if got := h.loadTurnState("conv-a"); got != "" {
+	hdr1 := http.Header{"X-Codex-Turn-Metadata": []string{`{"turn_id":"turn-1"}`}}
+	hdr2 := http.Header{"X-Codex-Turn-Metadata": []string{`{"turn_id":"turn-2"}`}}
+
+	k1 := extractCodexTurnKey(hdr1, "conv-a", "")
+	k2 := extractCodexTurnKey(hdr2, "conv-a", "")
+	if k1 == k2 {
+		t.Fatalf("expected distinct turn keys for turn-1 vs turn-2, got %q", k1)
+	}
+	if got := h.loadTurnState(k1, ""); got != "" {
 		t.Fatalf("expected empty initial turn state, got %q", got)
 	}
-	h.saveTurnState("conv-a", "ts-token-1")
-	if got := h.loadTurnState("conv-a"); got != "ts-token-1" {
-		t.Fatalf("expected ts-token-1, got %q", got)
+	h.saveTurnState(k1, "ts-token-1")
+	if got := h.loadTurnState(k1, ""); got != "ts-token-1" {
+		t.Fatalf("expected ts-token-1 for same turn, got %q", got)
 	}
-	if got := h.loadTurnState("conv-b"); got != "" {
-		t.Fatalf("expected turn state to be isolated per cacheKey, got %q", got)
+	if got := h.loadTurnState(k2, ""); got != "" {
+		t.Fatalf("expected new turn in same thread not to inherit stale turn state, got %q", got)
 	}
-	h.saveTurnState("conv-a", "ts-token-2")
-	if got := h.loadTurnState("conv-a"); got != "ts-token-2" {
-		t.Fatalf("expected updated ts-token-2, got %q", got)
+	// Foreign incoming turn state must be rejected; own issued state must be accepted.
+	if got := h.loadTurnState(k2, "ts-foreign"); got != "" {
+		t.Fatalf("expected foreign incoming turn state to be rejected, got %q", got)
+	}
+	if got := h.loadTurnState(k2, "ts-token-1"); got != "ts-token-1" {
+		t.Fatalf("expected own issued turn state to be accepted, got %q", got)
 	}
 }

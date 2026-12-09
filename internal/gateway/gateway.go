@@ -403,9 +403,9 @@ type Gateway struct {
 	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait             time.Duration // default 30s
 	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
-	OverloadPatience      time.Duration // default 60s (Magpie PatienceDefault; < 0 disables 529 patience retries)
+	OverloadPatience      time.Duration // default 30s (Magpie patience.go bounded for gateway TTFT; < 0 disables patience retries)
 	OverloadRetryBase     time.Duration // default 1s (Magpie retryPause)
-	OverloadMaxRounds     int           // default 6 (pauses 1s -> 2s -> 4s -> 8s -> 16s within patience budget)
+	OverloadMaxRounds     int           // default 4 (pauses 1s -> 2s -> 4s -> 8s within patience budget)
 	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
 	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
 	OnUnforbid            func(ctx context.Context, accountID, model string)
@@ -1232,8 +1232,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		isOverload529 := code == 529 || statusForPolicy == 529
-		if isOverload529 {
+		isBusyRetryable := isPatienceBusyStatus(code, errCode, errMsg) || isPatienceBusyStatus(statusForPolicy, errCode, errMsg)
+		if isBusyRetryable {
 			busy529Seats[seat.AccountID] = true
 		}
 
@@ -1251,15 +1251,20 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				reqCtx.Now = time.Now()
 				reqCtx.IsToolWakeup = false
 				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
+				// When already inside a patience round, finish walking all remaining untried busy seats
+				// for the current round (ignoring their short 5s overload cooldown) before sleeping again.
+				if !nextOK && overloadRounds > 0 {
+					nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats, tried)
+				}
 			}
-			// Match Magpie's fallback.go + patience.go 529 overload retry:
-			// when every seat in the pool has returned 529 (server_is_overloaded) before any output,
-			// wait with exponential backoff (1s -> 2s -> 4s -> 8s -> 16s) within the patience budget
-			// (default 60s) and re-walk all overloaded seats rather than failing out after 1 try.
-			if !nextOK && isOverload529 && r.Context().Err() == nil {
+			// Match Magpie's fallback.go + patience.go busy retry:
+			// when every seat in the pool has failed with a transient busy status (529/502/503/504)
+			// before any output, wait with exponential backoff (1s -> 2s -> 4s -> 8s) within the
+			// patience budget (default 30s) and re-walk all busy seats in the pool.
+			if !nextOK && isBusyRetryable && r.Context().Err() == nil {
 				patience := gw.OverloadPatience
 				if patience == 0 {
-					patience = 60 * time.Second
+					patience = 30 * time.Second
 				}
 				base := gw.OverloadRetryBase
 				if base <= 0 {
@@ -1267,7 +1272,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				}
 				maxRounds := gw.OverloadMaxRounds
 				if maxRounds <= 0 {
-					maxRounds = 6
+					maxRounds = 4
 				}
 				if patience > 0 && overloadRounds < maxRounds {
 					if patienceDeadline.IsZero() {
@@ -1291,7 +1296,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 								reqCtx.IsToolWakeup = false
 								nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, nil)
 								if !nextOK {
-									nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats)
+									nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats, nil)
 								}
 							}
 						}
@@ -1388,22 +1393,36 @@ func pickAndAcquire(
 	return scheduler.Seat{}, nil, false
 }
 
-// pickOverloadRetrySeatAndAcquire re-evaluates seats that previously returned 529 on this
-// request during a Magpie-style patience round, ignoring their short 5s overload family
-// cooldown while still strictly enforcing status, quota, exhausted pools, and concurrency.
+// isPatienceBusyStatus matches Magpie vendorOverloaded (529, or 5xx explicitly reporting overload)
+// so dead worker sockets / bare 503 dial errors fail fast while upstream overload triggers patience retries.
+func isPatienceBusyStatus(status int, errCode, errMsg string) bool {
+	if status == 529 {
+		return true
+	}
+	if status == http.StatusServiceUnavailable || status == http.StatusBadGateway || status == http.StatusGatewayTimeout {
+		combined := strings.ToLower(errCode + " " + errMsg)
+		return strings.Contains(combined, "overload") || strings.Contains(combined, "too busy")
+	}
+	return false
+}
+
+// pickOverloadRetrySeatAndAcquire re-evaluates seats that previously returned a busy status
+// on this request during a Magpie-style patience round, ignoring their short overload family
+// cooldown while still strictly enforcing status, quota, exhausted pools, concurrency, and exclude.
 func pickOverloadRetrySeatAndAcquire(
 	seats []scheduler.Seat,
 	reqCtx scheduler.RequestContext,
 	strategy scheduler.Strategy,
 	tr *PodLoadTracker,
-	busy529Seats map[string]bool,
+	busySeats map[string]bool,
+	exclude map[string]bool,
 ) (scheduler.Seat, func(), bool) {
-	if len(busy529Seats) == 0 {
+	if len(busySeats) == 0 {
 		return scheduler.Seat{}, nil, false
 	}
-	retrySeats := make([]scheduler.Seat, 0, len(busy529Seats))
+	retrySeats := make([]scheduler.Seat, 0, len(busySeats))
 	for _, s := range seats {
-		if !busy529Seats[s.AccountID] {
+		if !busySeats[s.AccountID] || (exclude != nil && exclude[s.AccountID]) {
 			continue
 		}
 		s.FamilyCooldowns = nil
@@ -1412,7 +1431,7 @@ func pickOverloadRetrySeatAndAcquire(
 	if len(retrySeats) == 0 {
 		return scheduler.Seat{}, nil, false
 	}
-	return pickAndAcquire(retrySeats, reqCtx, strategy, tr, true, nil)
+	return pickAndAcquire(retrySeats, reqCtx, strategy, tr, true, exclude)
 }
 
 func (gw *Gateway) waitForSeatAndAcquire(

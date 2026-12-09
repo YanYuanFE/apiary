@@ -39,44 +39,76 @@ type WorkerHandler struct {
 	cachedModels  []provider.ModelOption
 	basePrompts   map[string]string
 
-	turnStateMu sync.Mutex
-	turnStates  map[string]codexTurnStateEntry
+	turnStateMu     sync.Mutex
+	turnStates      map[string]codexTurnStateEntry // turnKey -> state
+	knownTurnStates map[string]time.Time           // state -> last seen (account-ownership validation)
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
 	cfg.normalize()
 	return &WorkerHandler{
-		cfg:         cfg,
-		tm:          NewTokenManager(cfg),
-		basePrompts: make(map[string]string),
-		turnStates:  make(map[string]codexTurnStateEntry),
+		cfg:             cfg,
+		tm:              NewTokenManager(cfg),
+		basePrompts:     make(map[string]string),
+		turnStates:      make(map[string]codexTurnStateEntry),
+		knownTurnStates: make(map[string]time.Time),
 	}
 }
 
-// loadTurnState returns the cached per-account x-codex-turn-state for cacheKey if fresh (Magpie codex_turnstate.go).
-func (h *WorkerHandler) loadTurnState(cacheKey string) string {
-	if cacheKey == "" {
-		return ""
+// extractCodexTurnKey builds a Magpie-aligned turn-scoped cache key (thread + "\x00" + turn_id)
+// from X-Codex-Turn-Metadata (or body client_metadata.turn_id), falling back to cacheKey when
+// no turn_id is present so a new turn never inherits a stale turn's x-codex-turn-state.
+func extractCodexTurnKey(hdr http.Header, cacheKey, bodyTurnID string) string {
+	turnID := strings.TrimSpace(bodyTurnID)
+	if turnID == "" && hdr != nil {
+		if raw := strings.TrimSpace(hdr.Get("X-Codex-Turn-Metadata")); raw != "" {
+			var meta struct {
+				TurnID string `json:"turn_id"`
+			}
+			if json.Unmarshal([]byte(raw), &meta) == nil {
+				turnID = strings.TrimSpace(meta.TurnID)
+			}
+		}
 	}
+	if turnID != "" {
+		return cacheKey + "\x00" + turnID
+	}
+	return cacheKey
+}
+
+// loadTurnState returns the cached per-account x-codex-turn-state matching Magpie codex_turnstate.go:
+// if incomingState was previously issued by this account's upstream, prefer it; else return the
+// cached state for turnKey if still within TTL.
+func (h *WorkerHandler) loadTurnState(turnKey, incomingState string) string {
 	now := time.Now()
 	h.turnStateMu.Lock()
 	defer h.turnStateMu.Unlock()
-	ent, ok := h.turnStates[cacheKey]
+	if s := strings.TrimSpace(incomingState); s != "" {
+		if seenAt, ok := h.knownTurnStates[s]; ok && now.Sub(seenAt) <= codexTurnStateTTL {
+			h.knownTurnStates[s] = now
+			return s
+		}
+	}
+	if turnKey == "" {
+		return ""
+	}
+	ent, ok := h.turnStates[turnKey]
 	if !ok {
 		return ""
 	}
 	if now.Sub(ent.at) > codexTurnStateTTL {
-		delete(h.turnStates, cacheKey)
+		delete(h.turnStates, turnKey)
 		return ""
 	}
 	ent.at = now
-	h.turnStates[cacheKey] = ent
+	h.turnStates[turnKey] = ent
 	return ent.state
 }
 
 // saveTurnState stores the latest per-account x-codex-turn-state returned by the ChatGPT backend.
-func (h *WorkerHandler) saveTurnState(cacheKey, state string) {
-	if cacheKey == "" || state == "" {
+func (h *WorkerHandler) saveTurnState(turnKey, state string) {
+	state = strings.TrimSpace(state)
+	if state == "" {
 		return
 	}
 	now := time.Now()
@@ -85,14 +117,21 @@ func (h *WorkerHandler) saveTurnState(cacheKey, state string) {
 	if h.turnStates == nil {
 		h.turnStates = make(map[string]codexTurnStateEntry)
 	}
+	if h.knownTurnStates == nil {
+		h.knownTurnStates = make(map[string]time.Time)
+	}
 	if len(h.turnStates) >= codexTurnStateMaxEntries {
 		for k, v := range h.turnStates {
 			if now.Sub(v.at) > codexTurnStateTTL {
 				delete(h.turnStates, k)
 			}
 		}
+		for k, at := range h.knownTurnStates {
+			if now.Sub(at) > codexTurnStateTTL {
+				delete(h.knownTurnStates, k)
+			}
+		}
 		if len(h.turnStates) >= codexTurnStateMaxEntries {
-			// Evict oldest entry.
 			var oldestKey string
 			var oldestAt time.Time
 			for k, v := range h.turnStates {
@@ -105,7 +144,10 @@ func (h *WorkerHandler) saveTurnState(cacheKey, state string) {
 			}
 		}
 	}
-	h.turnStates[cacheKey] = codexTurnStateEntry{state: state, at: now}
+	h.knownTurnStates[state] = now
+	if turnKey != "" {
+		h.turnStates[turnKey] = codexTurnStateEntry{state: state, at: now}
+	}
 }
 
 func (h *WorkerHandler) Register(mux *http.ServeMux) {
@@ -318,7 +360,9 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	if cacheKey == "" {
 		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
 	}
-	resp, err := h.doUpstream(r.Context(), prepared.body, cacheKey, r.Header.Get("version"), false)
+	turnKey := extractCodexTurnKey(r.Header, cacheKey, prepared.turnID)
+	incomingTurnState := strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
+	resp, err := h.doUpstream(r.Context(), prepared.body, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
 	if err != nil {
 		if errors.Is(err, ErrAuthExpired) {
 			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
@@ -329,7 +373,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, cacheKey, r.Header.Get("version"), true)
+		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), true)
 		if rerr != nil {
 			if errors.Is(rerr, ErrAuthExpired) {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
@@ -352,7 +396,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		if resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(string(errBody)), "invalid_encrypted_content") {
 			if strippedBody, stripped := stripAllEncryptedContentFromBody(prepared.body); stripped {
-				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, cacheKey, r.Header.Get("version"), false)
+				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
 				if rerr == nil {
 					defer retryResp.Body.Close()
 					if quota := ParseCodexLimitHeaders(retryResp.Header, time.Now().UTC()); quota != nil {
@@ -429,6 +473,7 @@ type preparedResponses struct {
 	body         []byte
 	clientStream bool
 	cacheKey     string
+	turnID       string
 	instructions string
 	inputItems   []any
 }
@@ -455,6 +500,12 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	var cacheKey string
 	if k, ok := m["prompt_cache_key"].(string); ok {
 		cacheKey = strings.TrimSpace(k)
+	}
+	var turnID string
+	if cm, ok := m["client_metadata"].(map[string]any); ok {
+		if tid, ok := cm["turn_id"].(string); ok {
+			turnID = strings.TrimSpace(tid)
+		}
 	}
 	if conv, hasConv := m["conversation"]; hasConv && conv != nil {
 		if s, ok := conv.(string); !ok || strings.TrimSpace(s) != "" {
@@ -553,12 +604,13 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		body:         b,
 		clientStream: clientStream,
 		cacheKey:     cacheKey,
+		turnID:       turnID,
 		instructions: inst,
 		inputItems:   inputSlice,
 	}, nil
 }
 
-func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, clientVer string, forceRefresh bool) (*http.Response, error) {
+func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, turnKey, incomingTurnState, clientVer string, forceRefresh bool) (*http.Response, error) {
 	tok, accountID, err := h.tm.Token(ctx, forceRefresh)
 	if err != nil {
 		return nil, err
@@ -585,15 +637,15 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, c
 		// ChatGPT backend locates prompt cache by session-id / thread-id headers (not underscored).
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
-		if ts := h.loadTurnState(cacheKey); ts != "" {
-			req.Header.Set("x-codex-turn-state", ts)
-		}
+	}
+	if ts := h.loadTurnState(turnKey, incomingTurnState); ts != "" {
+		req.Header.Set("x-codex-turn-state", ts)
 	}
 	applyCodexZstdBody(req, body)
 	resp, err := h.cfg.HTTPClient.Do(req)
-	if err == nil && resp != nil && cacheKey != "" {
+	if err == nil && resp != nil {
 		if ts := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); ts != "" {
-			h.saveTurnState(cacheKey, ts)
+			h.saveTurnState(turnKey, ts)
 		}
 	}
 	return resp, err
