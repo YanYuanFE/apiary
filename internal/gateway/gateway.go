@@ -404,6 +404,8 @@ type Gateway struct {
 	QueueWait             time.Duration // default 30s
 	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
 	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
+	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
+	OnUnforbid            func(ctx context.Context, accountID, model string)
 	OnQuotaUpdate         func(ctx context.Context, accountID string, report *provider.UsageReport)
 
 	trackerOnce    sync.Once
@@ -1111,6 +1113,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		gw.Traffic.RecordRequest(time.Now())
 	}
 	tried := make(map[string]bool, 4)
+	var plainForbiddenSeats []string
 	lastCode := http.StatusServiceUnavailable
 	overloadSameRetries := 0
 
@@ -1120,6 +1123,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		tried[seat.AccountID] = true
 
 		var turnIn, turnOut, turnCC, turnCR int64
+		var turnErrCode, turnErrMsg, turnErrRaw string
 		var parkedViaCallback bool
 		turnCtx := withParkedCallback(r.Context(), func(callID, sessionID string) {
 			parkedViaCallback = true
@@ -1127,6 +1131,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		})
 		turnCtx = withUsageCallback(turnCtx, func(inTok, outTok, ccTok, crTok int64) {
 			turnIn, turnOut, turnCC, turnCR = inTok, outTok, ccTok, crTok
+		})
+		turnCtx = withErrorCallback(turnCtx, func(eCode, eMsg, rawBody string) {
+			turnErrCode, turnErrMsg, turnErrRaw = eCode, eMsg, rawBody
 		})
 		if gw.OnQuotaUpdate != nil {
 			accID := seat.AccountID
@@ -1154,6 +1161,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		latencyMs := time.Since(turnStart).Milliseconds()
 		errCode, errMsg := tw.extractError(code)
+		if turnErrCode != "" && (errCode == "" || errCode == http.StatusText(code)) {
+			errCode = turnErrCode
+		}
+		if turnErrMsg != "" && errMsg == "" {
+			errMsg = turnErrMsg
+		}
 		// Match Magpie's Canceled semantics: client-initiated disconnects (499) keep status_code=499
 		// in request_logs but do not count as upstream failures in error-rate rollups.
 		isErr := (code >= 400 && code != 499) || errCode != ""
@@ -1197,6 +1210,23 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("X-Apiary-Session-Id")
 		w.Header().Del("X-Apiary-Usage")
 
+		statusForPolicy := code
+		if isErr && code < 400 {
+			statusForPolicy = classifyStreamFailureStatus(errCode, errMsg)
+		}
+		var fClass ForbiddenClass
+		plainForbiddenAlike := false
+		if statusForPolicy == http.StatusForbidden {
+			fClass = ClassifyForbidden(errCode, errMsg, turnErrRaw)
+			if fClass == ForbiddenPlain && len(plainForbiddenSeats) >= 1 {
+				// Match Magpie routing.go (plainForbidden + forbiddenAlike + unforbid):
+				// two distinct accounts refusing the same request with plain 403 means the
+				// request itself was refused (e.g. WAF/policy), not the accounts. Stop failover
+				// and undo the earlier account's cooldown instead of walking the whole pool.
+				plainForbiddenAlike = true
+			}
+		}
+
 		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
 		// so a 429 rescued by failover counts as 1 successful user request (while preserving each
 		// per-account attempt in request_logs).
@@ -1205,7 +1235,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			nextRel  func()
 			nextOK   bool
 		)
-		canFailover := code != http.StatusBadRequest && retryable && r.Context().Err() == nil
+		canFailover := code != http.StatusBadRequest && retryable && !plainForbiddenAlike && r.Context().Err() == nil
 		if canFailover {
 			if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
 				reqCtx.Now = time.Now()
@@ -1255,18 +1285,32 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499).
-		if gw.OnUpstreamStatus != nil && code != 499 && r.Context().Err() == nil {
-			statusForPolicy := code
-			if isErr && code < 400 {
-				statusForPolicy = classifyStreamFailureStatus(errCode, errMsg)
-			}
-			if (statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400 {
+		if code != 499 && r.Context().Err() == nil {
+			if plainForbiddenAlike {
+				if gw.OnUnforbid != nil {
+					for _, prevAccID := range plainForbiddenSeats {
+						gw.OnUnforbid(acctCtx, prevAccID, meta.Model)
+					}
+				}
+			} else if statusForPolicy == http.StatusForbidden {
+				if fClass == ForbiddenPlain {
+					plainForbiddenSeats = append(plainForbiddenSeats, seat.AccountID)
+				}
+				if gw.OnUpstreamForbidden != nil {
+					gw.OnUpstreamForbidden(acctCtx, seat.AccountID, meta.Model, fClass)
+				} else if gw.OnUpstreamStatus != nil {
+					gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
+				}
+			} else if gw.OnUpstreamStatus != nil && ((statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400) {
 				gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
 			}
 		}
 		acctCancel()
 
 		lastCode = code
+		if plainForbiddenAlike {
+			break
+		}
 		if !canFailover {
 			return
 		}

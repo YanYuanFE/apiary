@@ -52,4 +52,15 @@ func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
 	if !ok || dur != 30*time.Minute {
 		t.Fatalf("402 payment required: got dur=%v ok=%v, want 30m", dur, ok)
 	}
+
+	// 5. Plain 403 uses exponential backoff (never permanent ban) and UndoFailure reverts it cleanly.
+	dur, ok = tr.RecordFailure("acc-grok-403", "default", http.StatusForbidden, cur)
+	if !ok || dur != 30*time.Second {
+		t.Fatalf("first plain 403: got dur=%v ok=%v, want 30s", dur, ok)
+	}
+	tr.UndoFailure("acc-grok-403", "default")
+	dur, ok = tr.RecordFailure("acc-grok-403", "default", http.StatusForbidden, cur.Add(1*time.Second))
+	if !ok || dur != 30*time.Second {
+		t.Fatalf("post-undo plain 403 should restart at 30s, got dur=%v ok=%v", dur, ok)
+	}
 }

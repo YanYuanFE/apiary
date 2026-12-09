@@ -906,10 +906,13 @@ func main() {
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
 				eventBus.Broadcast("refresh")
 			case statusCode == http.StatusForbidden:
-				cooldownTracker.ClearAccount(accountID)
-				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusBanned, "gateway", `{"reason":"upstream_403"}`)
-				_ = stopAccountWorker(ctx, accountID, "upstream 403 forbidden")
-				eventBus.Broadcast("refresh")
+				// Fallback when OnUpstreamForbidden is not invoked directly: apply plain 403
+				// backoff instead of permanently banning and killing the worker.
+				pool := resolvePool()
+				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
+					_ = st.RecordFamilyCooldown(ctx, accountID, pool, dur)
+					eventBus.Broadcast("refresh")
+				}
 			default:
 				pool := resolvePool()
 				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
@@ -922,6 +925,41 @@ func main() {
 					_ = st.RecordFamilyCooldown(ctx, accountID, key, dur)
 					eventBus.Broadcast("refresh")
 				}
+			}
+		},
+		OnUpstreamForbidden: func(ctx context.Context, accountID, model string, class gateway.ForbiddenClass) {
+			pool := provider.ModelFamily(model)
+			if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+				pool = provider.ModelPool(acc.Provider, model)
+			}
+			switch class {
+			case gateway.ForbiddenVerify:
+				// Magpie verifyRest (30m): rest under quota:<pool> so it is not hammered every 30s,
+				// and auto-recovers once the hold expires or the user clicks Clear Cooldown.
+				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, verifyRequiredCooldown)
+				eventBus.Broadcast("refresh")
+			case gateway.ForbiddenRestricted:
+				// Magpie restrictedRest (2h): auto-recovers if lifted or misclassified; never kills worker.
+				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, restrictedAccountCooldown)
+				eventBus.Broadcast("refresh")
+			default:
+				// Plain 403: short exponential backoff; undone via OnUnforbid if a sibling account
+				// refuses the same request alike.
+				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, http.StatusForbidden, time.Now()); ok {
+					_ = st.RecordFamilyCooldown(ctx, accountID, pool, dur)
+					eventBus.Broadcast("refresh")
+				}
+			}
+		},
+		OnUnforbid: func(ctx context.Context, accountID, model string) {
+			pool := provider.ModelFamily(model)
+			if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+				pool = provider.ModelPool(acc.Provider, model)
+			}
+			cooldownTracker.UndoFailure(accountID, pool)
+			if cleared, err := st.ClearFamilyCooldown(ctx, accountID, pool); err == nil && cleared {
+				loadTracker.Signal()
+				eventBus.Broadcast("refresh")
 			}
 		},
 		OnQuotaUpdate: func(ctx context.Context, accountID string, rep *provider.UsageReport) {
@@ -1694,7 +1732,9 @@ func main() {
 				if tResp.StatusCode == http.StatusUnauthorized {
 					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "admin", `{"via":"test_401"}`)
 				} else if tResp.StatusCode == http.StatusForbidden {
-					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusBanned, "admin", `{"via":"test_403"}`)
+					if gateway.ClassifyForbidden("", msg, string(tBody)) == gateway.ForbiddenRestricted {
+						_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusBanned, "admin", `{"via":"test_403_restricted"}`)
+					}
 				}
 				eventBus.Broadcast("refresh")
 				writeJSON(w, tResp.StatusCode, map[string]any{"error": msg, "latency_ms": latencyMs})

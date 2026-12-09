@@ -8,12 +8,14 @@ import (
 )
 
 const (
-	vendorOverloadCooldown   = 5 * time.Second
-	overloadCooldownDuration = 30 * time.Second
-	creditExhaustedCooldown  = 30 * time.Minute
-	errorCooldownBase        = 30 * time.Second
-	errorCooldownMax         = 5 * time.Minute
-	backoffForgetAfter       = 30 * time.Minute
+	vendorOverloadCooldown    = 5 * time.Second
+	overloadCooldownDuration  = 30 * time.Second
+	creditExhaustedCooldown   = 30 * time.Minute
+	verifyRequiredCooldown    = 30 * time.Minute
+	restrictedAccountCooldown = 2 * time.Hour
+	errorCooldownBase         = 30 * time.Second
+	errorCooldownMax          = 5 * time.Minute
+	backoffForgetAfter        = 30 * time.Minute
 )
 
 type cooldownEntry struct {
@@ -64,6 +66,25 @@ func (t *accountCooldownTracker) ClearAccount(accountID string) {
 	for k := range t.entries {
 		if strings.HasPrefix(k, prefix) {
 			delete(t.entries, k)
+		}
+	}
+	t.mu.Unlock()
+}
+
+// UndoFailure reverts one failure increment and clears the active cooldown window on (accountID, pool),
+// matching Magpie's unforbid() when a sibling account's alike plain 403 proves the request was refused.
+func (t *accountCooldownTracker) UndoFailure(accountID, pool string) {
+	if t == nil || accountID == "" {
+		return
+	}
+	key := cooldownKey(accountID, pool)
+	t.mu.Lock()
+	if e := t.entries[key]; e != nil {
+		if e.failures > 1 {
+			e.failures--
+			e.until = time.Time{}
+		} else {
+			delete(t.entries, key)
 		}
 	}
 	t.mu.Unlock()
@@ -134,9 +155,9 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 		}
 		return e.until.Sub(now), true
 
-	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
-		// Upstream 5xx / bridge failure: exponential backoff capped at 5m, without double-counting
-		// retries or probes that fail while the account is already resting.
+	case http.StatusForbidden, http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		// Plain 403 or upstream 5xx / bridge failure: exponential backoff capped at 5m, without
+		// double-counting retries or probes that fail while the account is already resting.
 		if e == nil {
 			e = &cooldownEntry{}
 			t.entries[key] = e

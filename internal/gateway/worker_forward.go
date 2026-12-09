@@ -20,6 +20,7 @@ import (
 
 type parkedMetadataKey struct{}
 type usageMetadataKey struct{}
+type errorMetadataKey struct{}
 type internalSessionKey struct{}
 
 // ParkedCallback is attached to request context by Gateway so streaming Worker responses
@@ -28,6 +29,10 @@ type ParkedCallback func(callID, sessionID string)
 
 // UsageCallback reports per-turn token usage parsed from Worker headers or SSE metadata comments.
 type UsageCallback func(inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens int64)
+
+// ErrorCallback captures structured and raw upstream error details before a retryable early return
+// so request_logs and 403 classification retain the exact upstream refusal reason.
+type ErrorCallback func(errCode, errMsg, rawBody string)
 
 func withParkedCallback(ctx context.Context, fn ParkedCallback) context.Context {
 	return context.WithValue(ctx, parkedMetadataKey{}, fn)
@@ -44,6 +49,15 @@ func withUsageCallback(ctx context.Context, fn UsageCallback) context.Context {
 
 func getUsageCallback(ctx context.Context) UsageCallback {
 	fn, _ := ctx.Value(usageMetadataKey{}).(UsageCallback)
+	return fn
+}
+
+func withErrorCallback(ctx context.Context, fn ErrorCallback) context.Context {
+	return context.WithValue(ctx, errorMetadataKey{}, fn)
+}
+
+func getErrorCallback(ctx context.Context) ErrorCallback {
+	fn, _ := ctx.Value(errorMetadataKey{}).(ErrorCallback)
 	return fn
 }
 
@@ -264,12 +278,21 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 
 		// Retryable per-account or upstream failures before any response bytes are committed:
-		// 401/402/403 (account auth/credits/banned), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
+		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
 		// 400 client/safety policy errors are NEVER retried.
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
 			http.StatusTooManyRequests, http.StatusServiceUnavailable, 529,
 			http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+			if onErr := getErrorCallback(ctx); onErr != nil {
+				rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
+				rawStr := strings.TrimSpace(string(rawSnippet))
+				if len(rawStr) > 1024 {
+					rawStr = rawStr[:1024]
+				}
+				onErr(eCode, eMsg, rawStr)
+			}
 			return resp.StatusCode, true
 		}
 
@@ -301,6 +324,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				case 529, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusPaymentRequired:
 					// Retryable pre-content stream failure (e.g. Codex server_is_overloaded, 429, 402, 502):
 					// nothing has been written to w yet, so gateway can failover/retry transparently.
+					if onErr := getErrorCallback(ctx); onErr != nil {
+						onErr(peek.errCode, peek.errMsg, peek.errMsg)
+					}
 					return peek.status, true
 				case http.StatusBadRequest:
 					writeErr(w, http.StatusBadRequest, "invalid_request_error", firstNonEmpty(peek.errCode, "invalid_request_error"), peek.errMsg)
