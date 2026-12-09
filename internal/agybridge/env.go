@@ -64,6 +64,28 @@ func TokenFilePath(homeDir string) string {
 	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
 }
 
+// ExtractEmailFromHome reads the Google account email from antigravity-oauth-token inside homeDir.
+func ExtractEmailFromHome(homeDir string) string {
+	b, err := os.ReadFile(TokenFilePath(homeDir))
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		IDTokenEmail string `json:"id_token_email"`
+		Email        string `json:"email"`
+		UserEmail    string `json:"user_email"`
+	}
+	if json.Unmarshal(b, &payload) != nil {
+		return ""
+	}
+	for _, cand := range []string{payload.IDTokenEmail, payload.Email, payload.UserEmail} {
+		if s := strings.TrimSpace(cand); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // SettleHome marks agy's first-run onboarding complete inside homeDir so interactive TUI
 // sessions never block on onboarding prompts.
 func SettleHome(homeDir string) error {

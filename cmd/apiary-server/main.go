@@ -434,13 +434,20 @@ func main() {
 		netMap, netErr := netdClient.ListHives(ctx)
 		restoredAny := false
 		for _, a := range accs {
-			if a.Email == "" && a.Provider == provider.ProviderClaudeCode {
+			if a.Email == "" {
 				vol := a.VolumePath
 				if vol == "" {
 					vol = filepath.Join(dataDir, "volumes", a.ID)
 				}
-				if vm := provider.DiscoverClaudeVolume(vol); vm.Email != "" {
-					_ = st.UpdateHiveEmailIfEmpty(ctx, a.ID, vm.Email)
+				switch a.Provider {
+				case provider.ProviderClaudeCode:
+					if vm := provider.DiscoverClaudeVolume(vol); vm.Email != "" {
+						_ = st.UpdateHiveEmailIfEmpty(ctx, a.ID, vm.Email)
+					}
+				case provider.ProviderAgy:
+					if em := agybridge.ExtractEmailFromHome(vol); em != "" {
+						_ = st.UpdateHiveEmailIfEmpty(ctx, a.ID, em)
+					}
 				}
 			}
 			if a.Status == hive.StatusPaused && running[a.ID] {
@@ -1068,6 +1075,10 @@ func main() {
 						}
 						planType = strings.TrimSpace(creds.Plan)
 					}
+				} else if it.Provider == provider.ProviderAgy && it.Email == "" {
+					if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
+						it.Email = em
+					}
 				}
 				respItems = append(respItems, hiveListItem{
 					HiveAccount:      it,
@@ -1224,6 +1235,10 @@ func main() {
 						acc.Email = creds.Email
 					}
 					planType = strings.TrimSpace(creds.Plan)
+				}
+			} else if acc.Provider == provider.ProviderAgy && acc.Email == "" {
+				if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
+					acc.Email = em
 				}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -2382,6 +2397,9 @@ func main() {
 					if err := agybridge.ImportOAuthToken(volDir, rawCreds); err != nil {
 						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 						return
+					}
+					if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
+						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, em)
 					}
 				default:
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credentials-import 仅适用于 codex / grok / agy 实例"})
