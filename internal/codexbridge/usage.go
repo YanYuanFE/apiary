@@ -78,6 +78,7 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 // ParseWhamUsageJSON parses /backend-api/wham/usage into a canonical provider.UsageReport.
 func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error) {
 	var data struct {
+		PlanType  string `json:"plan_type"`
 		RateLimit *struct {
 			Allowed         *bool       `json:"allowed"`
 			PrimaryWindow   *whamWindow `json:"primary_window"`
@@ -95,6 +96,7 @@ func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error
 
 	rep := &provider.UsageReport{
 		UsageScope: "full",
+		PlanType:   strings.TrimSpace(data.PlanType),
 		Windows:    []provider.UsageWindow{},
 	}
 	if data.Credits != nil {

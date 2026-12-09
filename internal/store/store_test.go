@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -408,5 +409,48 @@ func TestAllowedModelsAndDeleteHiveAccount(t *testing.T) {
 	}
 	if _, err := st.GetLatestHiveIdentity(ctx, "pro-01"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected identity cascade delete, got %v", err)
+	}
+}
+
+func TestMergeHiveQuotaReportPreservesMetaAcrossCooldownRecovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	id, err := identity.Generate(1, "America/New_York", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID:       "codex-meta-01",
+		Provider: provider.ProviderCodex,
+		Status:   hive.StatusReady,
+	}, id, "admin"); err != nil {
+		t.Fatalf("CreateHiveAccount: %v", err)
+	}
+
+	rep := &provider.UsageReport{
+		UsageScope:     "full",
+		Quota7dUsedPct: 100,
+		Reset7dAt:      time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+		HasCredits:     true,
+		CreditsBalance: "159.44",
+		PlanType:       "free",
+	}
+	if err := st.MergeHiveQuotaReport(ctx, "codex-meta-01", provider.ProviderCodex, rep); err != nil {
+		t.Fatalf("MergeHiveQuotaReport: %v", err)
+	}
+	if _, err := st.RecoverExpiredCooldowns(ctx); err != nil {
+		t.Fatalf("RecoverExpiredCooldowns: %v", err)
+	}
+	acc, err := st.GetHiveAccount(ctx, "codex-meta-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(acc.FamilyLimitsJSON, `"meta:plan_type":"free"`) || !strings.Contains(acc.FamilyLimitsJSON, `"meta:extra_usage":"1"`) {
+		t.Fatalf("expected meta:plan_type and meta:extra_usage preserved after RecoverExpiredCooldowns, got %s", acc.FamilyLimitsJSON)
 	}
 }

@@ -108,6 +108,9 @@ func TestParseWhamUsageAllowedTrueCaps100(t *testing.T) {
 	if !rep.HasCredits {
 		t.Fatalf("expected HasCredits=true")
 	}
+	if rep.PlanType != "pro" {
+		t.Fatalf("expected PlanType=pro, got %q", rep.PlanType)
+	}
 	if rep.Quota7dUsedPct >= 100 {
 		t.Fatalf("expected allowed=true to cap Quota7dUsedPct below 100, got %v", rep.Quota7dUsedPct)
 	}
@@ -124,6 +127,9 @@ func TestParseWhamUsageAllowedTrueCaps100(t *testing.T) {
 	}
 	if zeroRep.HasCredits {
 		t.Fatalf("expected zero balance to keep HasCredits=false")
+	}
+	if zeroRep.PlanType != "plus" {
+		t.Fatalf("expected PlanType=plus, got %q", zeroRep.PlanType)
 	}
 }
 

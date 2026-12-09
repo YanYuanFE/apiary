@@ -111,6 +111,7 @@ type UsageReport struct {
 	HasCredits     bool          `json:"has_credits,omitempty"`
 	Unlimited      bool          `json:"unlimited,omitempty"`
 	CreditsBalance string        `json:"credits_balance,omitempty"`
+	PlanType       string        `json:"plan_type,omitempty"`
 	Windows        []UsageWindow `json:"windows"`
 }
 

@@ -829,6 +829,9 @@ func main() {
 								extraUsageEnabled = ts == "1"
 								continue
 							}
+							if strings.HasPrefix(fam, "meta:") {
+								continue
+							}
 							t, err := time.Parse(time.RFC3339, ts)
 							if err != nil {
 								continue
@@ -1113,6 +1116,9 @@ func main() {
 						}
 						planType = strings.TrimSpace(creds.Plan)
 					}
+					if livePlan := extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:plan_type"); livePlan != "" {
+						planType = livePlan
+					}
 				} else if it.Provider == provider.ProviderAgy && it.Email == "" {
 					if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
 						it.Email = em
@@ -1273,6 +1279,9 @@ func main() {
 						acc.Email = creds.Email
 					}
 					planType = strings.TrimSpace(creds.Plan)
+				}
+				if livePlan := extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:plan_type"); livePlan != "" {
+					planType = livePlan
 				}
 			} else if acc.Provider == provider.ProviderAgy && acc.Email == "" {
 				if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
@@ -3463,4 +3472,15 @@ func validateSemanticAPIURL(rawURL string) error {
 		}
 	}
 	return nil
+}
+
+func extractMetaFromFamilyLimits(rawJSON, key string) string {
+	if rawJSON == "" || rawJSON == "{}" {
+		return ""
+	}
+	var m map[string]string
+	if json.Unmarshal([]byte(rawJSON), &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m[key])
 }

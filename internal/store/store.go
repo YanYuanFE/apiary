@@ -695,6 +695,9 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 			} else if isFull || (rep.CreditsBalance != "" && !hasPositiveCreditsBalance(rep.CreditsBalance)) {
 				delete(limits, "meta:extra_usage")
 			}
+			if pt := strings.TrimSpace(rep.PlanType); pt != "" {
+				limits["meta:plan_type"] = pt
+			}
 		}
 	}
 
@@ -982,6 +985,9 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 		}
 		changed := false
 		for fam, ts := range m {
+			if strings.HasPrefix(fam, "meta:") {
+				continue
+			}
 			if t, perr := time.Parse(time.RFC3339, ts); perr != nil || !t.After(nowTime) {
 				delete(m, fam)
 				changed = true
