@@ -35,6 +35,8 @@ type UsageReport struct {
 	Quota7dUsedPct float64       `json:"quota_7d_used_pct"`
 	Reset5hAt      string        `json:"reset_5h_at,omitempty"`
 	Reset7dAt      string        `json:"reset_7d_at,omitempty"`
+	HasCredits     bool          `json:"has_credits,omitempty"`
+	CreditsBalance string        `json:"credits_balance,omitempty"`
 	Windows        []UsageWindow `json:"windows"`
 }
 
@@ -143,6 +145,9 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"--strict-mcp-config",
 		"--setting-sources", "",
 		"--dangerously-skip-permissions",
+		"--no-session-persistence",
+		"--output-format", "json",
+		"--verbose",
 		"-p", "/usage",
 	}
 	cmd := exec.CommandContext(runCtx, claudeBin, args...)
@@ -185,8 +190,15 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(rep)
 }
 
-// ParseClaudeCLIUsageOutput parses raw `claude -p /usage` output into a structured UsageReport.
+// ParseClaudeCLIUsageOutput parses raw `claude -p /usage` output (both `--output-format json --verbose`
+// and plain text) into a structured UsageReport.
 func ParseClaudeCLIUsageOutput(raw string, now time.Time) (*UsageReport, int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+		if rep, code, err, handled := parseClaudeUsageJSON([]byte(trimmed), now); handled {
+			return rep, code, err
+		}
+	}
 	clean := strings.TrimSpace(ansiEscapeRe.ReplaceAllString(raw, ""))
 	if strings.HasPrefix(clean, "{") {
 		var direct UsageReport
@@ -268,6 +280,9 @@ func ParseClaudeCLIUsageOutput(raw string, now time.Time) (*UsageReport, int, er
 				case strings.Contains(lowScope, "haiku"):
 					win.Key = "seven_day_haiku"
 					win.Model = "haiku"
+				case strings.Contains(lowScope, "fable") || strings.Contains(lowScope, "overage"):
+					win.Key = "seven_day_fable"
+					win.Model = "fable"
 				default:
 					win.Key = "seven_day_" + strings.ReplaceAll(lowScope, " ", "_")
 					win.Model = lowScope
@@ -474,4 +489,128 @@ func nextZoneReading(t, ref, lim time.Time) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// parseClaudeUsageJSON parses `claude -p /usage --output-format json --verbose` output
+// (aligning with Magpie claude_warmup.go:240-303), extracting structured usage_report windows,
+// extra_usage overage credits, seven_day_overage_included (fable), and no_limits.
+func parseClaudeUsageJSON(raw []byte, now time.Time) (*UsageReport, int, error, bool) {
+	type jsonWin struct {
+		Utilization float64 `json:"utilization"`
+		ResetsAt    string  `json:"resets_at"`
+	}
+	type extraUsage struct {
+		IsEnabled    bool    `json:"is_enabled"`
+		UsedCredits  float64 `json:"used_credits"`
+		MonthlyLimit float64 `json:"monthly_limit"`
+	}
+	type usageReportObj struct {
+		NoLimits                bool        `json:"no_limits"`
+		FiveHour                *jsonWin    `json:"five_hour"`
+		SevenDay                *jsonWin    `json:"seven_day"`
+		SevenDaySonnet          *jsonWin    `json:"seven_day_sonnet"`
+		SevenDayOpus            *jsonWin    `json:"seven_day_opus"`
+		SevenDayHaiku           *jsonWin    `json:"seven_day_haiku"`
+		SevenDayOverageIncluded *jsonWin    `json:"seven_day_overage_included"`
+		ExtraUsage              *extraUsage `json:"extra_usage"`
+	}
+	type cliEvent struct {
+		Type        string          `json:"type"`
+		Result      string          `json:"result"`
+		IsError     bool            `json:"is_error"`
+		UsageReport *usageReportObj `json:"usage_report"`
+	}
+
+	var events []cliEvent
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+		if err := json.Unmarshal(raw, &events); err != nil {
+			return nil, 0, nil, false
+		}
+	} else {
+		var single cliEvent
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil, 0, nil, false
+		}
+		events = []cliEvent{single}
+	}
+
+	var ur *usageReportObj
+	var resultText string
+	var isErr bool
+	for i := range events {
+		if events[i].UsageReport != nil {
+			ur = events[i].UsageReport
+		}
+		if s := strings.TrimSpace(events[i].Result); s != "" {
+			resultText = s
+			isErr = events[i].IsError
+		}
+	}
+
+	if ur != nil {
+		if ur.NoLimits {
+			return &UsageReport{UsageScope: "no_limits", Windows: []UsageWindow{}}, http.StatusOK, nil, true
+		}
+		rep := &UsageReport{UsageScope: "full", Windows: []UsageWindow{}}
+		addWin := func(key, name, model string, w *jsonWin) {
+			if w == nil {
+				return
+			}
+			uw := UsageWindow{
+				Name:        name,
+				Key:         key,
+				Model:       model,
+				Utilization: math.Max(0, math.Min(100, w.Utilization)),
+				ResetsAt:    strings.TrimSpace(w.ResetsAt),
+			}
+			rep.Windows = append(rep.Windows, uw)
+			switch key {
+			case "five_hour":
+				rep.Quota5hUsedPct = uw.Utilization
+				rep.Reset5hAt = uw.ResetsAt
+			case "seven_day":
+				rep.Quota7dUsedPct = uw.Utilization
+				rep.Reset7dAt = uw.ResetsAt
+			}
+		}
+		addWin("five_hour", "5 hours", "", ur.FiveHour)
+		addWin("seven_day", "7 days", "", ur.SevenDay)
+		addWin("seven_day_sonnet", "7 days · Sonnet", "sonnet", ur.SevenDaySonnet)
+		addWin("seven_day_opus", "7 days · Opus", "opus", ur.SevenDayOpus)
+		addWin("seven_day_haiku", "7 days · Haiku", "haiku", ur.SevenDayHaiku)
+		addWin("seven_day_fable", "7 days · Fable", "fable", ur.SevenDayOverageIncluded)
+
+		if ur.ExtraUsage != nil && ur.ExtraUsage.IsEnabled {
+			spent := ur.ExtraUsage.UsedCredits / 100.0
+			limit := ur.ExtraUsage.MonthlyLimit / 100.0
+			if limit > 0 {
+				pct := math.Min(100, math.Max(0, spent/limit*100))
+				rep.Windows = append(rep.Windows, UsageWindow{
+					Name:        "Usage credits",
+					Key:         "usage_credits",
+					Utilization: pct,
+				})
+				if rem := limit - spent; rem > 0 {
+					rep.HasCredits = true
+					rep.CreditsBalance = fmt.Sprintf("%.2f", rem)
+				}
+			}
+		}
+		if len(rep.Windows) > 0 || rep.HasCredits {
+			return rep, http.StatusOK, nil, true
+		}
+	}
+
+	if resultText != "" {
+		if isErr {
+			code := inferUpstreamStatusFromText(resultText)
+			return nil, code, errors.New(clipUsageText(resultText, 200)), true
+		}
+		// Fallback to parsing the text embedded inside the CLI JSON result field.
+		if !strings.HasPrefix(strings.TrimSpace(resultText), "{") && !strings.HasPrefix(strings.TrimSpace(resultText), "[") {
+			rep, code, err := ParseClaudeCLIUsageOutput(resultText, now)
+			return rep, code, err, true
+		}
+	}
+	return nil, 0, nil, false
 }

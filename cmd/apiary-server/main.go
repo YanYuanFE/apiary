@@ -905,6 +905,13 @@ func main() {
 					eventBus.Broadcast("refresh")
 				}
 			case statusCode == http.StatusUnauthorized:
+				// Match Magpie claude_auth.go: ignore stale 401 if credentials were refreshed/re-authed
+				// within the last 15 seconds while this request was in flight.
+				if acc, gerr := st.GetHiveAccount(ctx, accountID); gerr == nil && acc != nil {
+					if credentialsRecentlyUpdated(acc.Provider, resolveVolumeDir(*acc), 15*time.Second) {
+						return
+					}
+				}
 				cooldownTracker.ClearAccount(accountID)
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
 				eventBus.Broadcast("refresh")
@@ -1103,6 +1110,7 @@ func main() {
 					if it.Email == "" && vm.Email != "" {
 						it.Email = vm.Email
 					}
+					planType = strings.TrimSpace(vm.PlanType)
 					if len(vm.ExtraModels) > 0 {
 						discovered = make([]string, 0, len(vm.ExtraModels))
 						for _, xm := range vm.ExtraModels {
@@ -1270,6 +1278,7 @@ func main() {
 				if acc.Email == "" && vm.Email != "" {
 					acc.Email = vm.Email
 				}
+				planType = strings.TrimSpace(vm.PlanType)
 				for _, xm := range vm.ExtraModels {
 					discovered = append(discovered, xm.ID)
 				}
@@ -3483,4 +3492,29 @@ func extractMetaFromFamilyLimits(rawJSON, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(m[key])
+}
+
+// credentialsRecentlyUpdated returns true if the account's primary credential file was modified
+// within window, protecting against stale in-flight 401s overwriting freshly refreshed tokens.
+func credentialsRecentlyUpdated(prov provider.ProviderName, volDir string, window time.Duration) bool {
+	if volDir == "" || window <= 0 {
+		return false
+	}
+	var paths []string
+	switch prov {
+	case provider.ProviderClaudeCode:
+		paths = []string{filepath.Join(volDir, ".credentials.json"), filepath.Join(volDir, ".claude.json")}
+	case provider.ProviderCodex, provider.ProviderGrok:
+		paths = []string{filepath.Join(volDir, "auth.json")}
+	case provider.ProviderAgy:
+		paths = []string{filepath.Join(volDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")}
+	default:
+		return false
+	}
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil && time.Since(fi.ModTime()) <= window {
+			return true
+		}
+	}
+	return false
 }

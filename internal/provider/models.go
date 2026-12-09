@@ -30,6 +30,7 @@ type ModelOption struct {
 // Anthropic's model API directly in Claude Code's name).
 type ClaudeVolumeModels struct {
 	Email        string
+	PlanType     string
 	ExtraModels  []ModelOption
 	DeniedModels []string // canonical model IDs where modelAccessCache explicitly reported entitled=false
 }
@@ -603,9 +604,10 @@ func parseClaudeVolumeFiles(volumeDir, statePath string) (ClaudeVolumeModels, st
 			Entitled *bool  `json:"entitled"`
 		} `json:"modelAccessCache"`
 		Account struct {
-			Email   string `json:"emailAddress"`
-			Org     string `json:"organizationUuid"`
-			Account string `json:"accountUuid"`
+			Email           string `json:"emailAddress"`
+			Org             string `json:"organizationUuid"`
+			Account         string `json:"accountUuid"`
+			PlanDisplayName string `json:"planDisplayName"`
 		} `json:"oauthAccount"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -613,7 +615,8 @@ func parseClaudeVolumeFiles(volumeDir, statePath string) (ClaudeVolumeModels, st
 	}
 
 	out := ClaudeVolumeModels{
-		Email: strings.TrimSpace(raw.Account.Email),
+		Email:    strings.TrimSpace(raw.Account.Email),
+		PlanType: detectClaudePlanType(volumeDir, raw.Account.PlanDisplayName),
 	}
 	seenExtra := make(map[string]int)
 	deniedSet := make(map[string]bool)
@@ -711,4 +714,50 @@ func parseClaudeVolumeFiles(volumeDir, statePath string) (ClaudeVolumeModels, st
 		})
 	}
 	return out, catPath, catMod, catSz, nil
+}
+
+// detectClaudePlanType reads Claude Code's .credentials.json (subscriptionType / rateLimitTier)
+// and .claude.json planDisplayName, normalizing to canonical plan tiers matching Magpie account.go.
+func detectClaudePlanType(volumeDir, planDisplayName string) string {
+	var subType, rateTier string
+	if volumeDir != "" {
+		if b, _, err := readBoundedFile(filepath.Join(volumeDir, ".credentials.json"), 1<<20); err == nil {
+			var creds struct {
+				OAuth struct {
+					SubscriptionType string `json:"subscriptionType"`
+					RateLimitTier    string `json:"rateLimitTier"`
+				} `json:"claudeAiOauth"`
+			}
+			if json.Unmarshal(b, &creds) == nil {
+				subType = strings.TrimSpace(creds.OAuth.SubscriptionType)
+				rateTier = strings.TrimSpace(creds.OAuth.RateLimitTier)
+			}
+		}
+	}
+	return normalizeClaudePlanType(subType, rateTier, planDisplayName)
+}
+
+func normalizeClaudePlanType(subType, rateTier, displayName string) string {
+	lowTier := strings.ToLower(strings.TrimSpace(rateTier))
+	lowSub := strings.ToLower(strings.TrimSpace(subType))
+	lowDisp := strings.ToLower(strings.TrimSpace(displayName))
+	switch {
+	case strings.Contains(lowTier, "max_20x") || strings.Contains(lowDisp, "20x") || strings.Contains(lowDisp, "ultra"):
+		return "ultra"
+	case strings.Contains(lowTier, "max_5x") || strings.Contains(lowSub, "max") || strings.Contains(lowDisp, "max"):
+		return "max"
+	case strings.Contains(lowSub, "enterprise") || strings.Contains(lowDisp, "enterprise"):
+		return "enterprise"
+	case strings.Contains(lowSub, "team") || strings.Contains(lowDisp, "team"):
+		return "team"
+	case strings.Contains(lowSub, "pro") || strings.Contains(lowDisp, "pro"):
+		return "pro"
+	case strings.Contains(lowSub, "free") || strings.Contains(lowDisp, "free"):
+		return "free"
+	default:
+		if lowSub != "" {
+			return lowSub
+		}
+		return ""
+	}
 }

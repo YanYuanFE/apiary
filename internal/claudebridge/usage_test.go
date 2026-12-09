@@ -109,3 +109,36 @@ func TestWorkerUsageEndpointSetupTokenVsOAuth(t *testing.T) {
 		t.Fatalf("unexpected oauth usage report: %+v", rep2)
 	}
 }
+
+func TestParseClaudeCLIUsageJSONWithExtraUsageAndFable(t *testing.T) {
+	raw := `[{"type":"result","usage_report":{
+		"five_hour":{"utilization":22.5,"resets_at":"2026-12-10T05:00:00Z"},
+		"seven_day":{"utilization":64.0,"resets_at":"2026-12-15T00:00:00Z"},
+		"seven_day_overage_included":{"utilization":15.0,"resets_at":"2026-12-15T00:00:00Z"},
+		"extra_usage":{"is_enabled":true,"used_credits":1250,"monthly_limit":5000}
+	}}]`
+	rep, code, err := ParseClaudeCLIUsageOutput(raw, time.Now().UTC())
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("ParseClaudeCLIUsageOutput JSON failed: code=%d err=%v", code, err)
+	}
+	if rep.Quota5hUsedPct != 22.5 || rep.Quota7dUsedPct != 64.0 {
+		t.Fatalf("unexpected 5h/7d: %+v", rep)
+	}
+	if !rep.HasCredits || rep.CreditsBalance != "37.50" {
+		t.Fatalf("expected HasCredits=true CreditsBalance=37.50, got %+v", rep)
+	}
+	foundFable := false
+	for _, w := range rep.Windows {
+		if w.Key == "seven_day_fable" && w.Model == "fable" && w.Utilization == 15 {
+			foundFable = true
+		}
+	}
+	if !foundFable {
+		t.Fatalf("expected seven_day_fable window, got %+v", rep.Windows)
+	}
+
+	noLim, code, err := ParseClaudeCLIUsageOutput(`{"type":"result","usage_report":{"no_limits":true}}`, time.Now().UTC())
+	if err != nil || code != http.StatusOK || noLim.UsageScope != "no_limits" {
+		t.Fatalf("expected no_limits, got rep=%+v code=%d err=%v", noLim, code, err)
+	}
+}
