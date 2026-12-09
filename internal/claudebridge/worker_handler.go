@@ -305,10 +305,16 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Apiary-Run-Mode")), string(ModePrintFallback)) {
 		wantMode = ModePrintFallback
 	}
+	// PDF documents (application/pdf) and explicit thinking:disabled require `-p` mode
+	// (stream-json native `type: "document"` and `--thinking disabled` CLI flag).
+	if len(turn.Tools) == 0 && (turn.ThinkingDisabled || turnHasPDF(turn)) {
+		wantMode = ModePrintFallback
+	}
 
 	// 3. Primary execution path: interactive claudetui PTY session (1x quota — including Base64 images via PTY file-path paste!).
 	if wantMode == ModeInteractiveTUI {
-		sess, serr := h.tuiPool.AcquireOrStart(r.Context(), claudeBin, h.cfg.MCPHelperBin, h.cfg.CallbackBase, sessionID, turn.Model, turn.Tools)
+		cliModel := normalizeClaudeCLIModel(turn.Model, len(turn.Prompt))
+		sess, serr := h.tuiPool.AcquireOrStart(r.Context(), claudeBin, h.cfg.MCPHelperBin, h.cfg.CallbackBase, sessionID, cliModel, turn.Tools)
 		if serr == nil {
 			released := false
 			releaseSess := func() {
@@ -350,19 +356,21 @@ func resumedLeaseRelease(lease *ActiveLease, sess *TUISession, pool *TUISessionP
 }
 
 func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseWriter, turn CanonicalTurn, sessionID string, sess *TUISession, lease *ActiveLease, resumed bool) (parked bool, fallbackPrint bool) {
-	sess.SetEffort(turn.Effort)
 	if turn.Stream {
 		sw := newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
-		sess.SetThinkingHandler(sw.WriteThinkingDelta)
-		defer sess.SetThinkingHandler(nil)
+		opts := TurnOptions{
+			Effort:      turn.Effort,
+			OnThinking:  sw.WriteThinkingDelta,
+			OnSignature: sw.WriteSignatureDelta,
+		}
 		var (
 			res *TurnResult
 			err error
 		)
 		if resumed {
-			res, err = sess.WaitResumedTurn(ctx, lease, h.cfg.IdleWindow, sw.WriteTextDelta)
+			res, err = sess.WaitResumedTurnWithOptions(ctx, lease, h.cfg.IdleWindow, sw.WriteTextDelta, opts)
 		} else {
-			res, err = sess.SendTurnWithImages(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, sw.WriteTextDelta)
+			res, err = sess.SendTurnWithOptions(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, sw.WriteTextDelta, opts)
 		}
 		if err != nil {
 			if errors.Is(err, errImageNotTaken) && !sw.started && len(turn.Tools) == 0 {
@@ -398,10 +406,11 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 		res *TurnResult
 		err error
 	)
+	opts := TurnOptions{Effort: turn.Effort}
 	if resumed {
-		res, err = sess.WaitResumedTurn(ctx, lease, h.cfg.IdleWindow, nil)
+		res, err = sess.WaitResumedTurnWithOptions(ctx, lease, h.cfg.IdleWindow, nil, opts)
 	} else {
-		res, err = sess.SendTurnWithImages(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, nil)
+		res, err = sess.SendTurnWithOptions(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, nil, opts)
 	}
 	if err != nil {
 		if errors.Is(err, errImageNotTaken) && len(turn.Tools) == 0 {

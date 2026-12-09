@@ -38,6 +38,7 @@ func TestSSEWriterEmitsThinkingRedactedAndQuota(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sw := newSSEWriter(rec, EndpointMessages, "claude-opus-4-6", "sess-1")
 	sw.WriteThinkingDelta("pondering")
+	sw.WriteSignatureDelta("sig_abc")
 	sw.WriteTextDelta("answer")
 	sw.Finish("sess-1", &TurnResult{
 		Text:             "answer",
@@ -47,9 +48,24 @@ func TestSSEWriterEmitsThinkingRedactedAndQuota(t *testing.T) {
 		Quota:            &UsageReport{UsageScope: "passive", Quota5hUsedPct: 33},
 	})
 	body := rec.Body.String()
-	for _, want := range []string{`"thinking_delta"`, `"pondering"`, `"text_delta"`, `"answer"`, `"redacted_thinking"`, `"red_xyz"`, `: apiary-quota `} {
+	for _, want := range []string{`"thinking_delta"`, `"pondering"`, `"signature_delta"`, `"sig_abc"`, `"text_delta"`, `"answer"`, `"redacted_thinking"`, `"red_xyz"`, `: apiary-quota `} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected SSE body to contain %s, got:\n%s", want, body)
 		}
+	}
+
+	// Thinking-only + tool_use (no WriteTextDelta): signature_delta must be emitted exactly ONCE.
+	rec2 := httptest.NewRecorder()
+	sw2 := newSSEWriter(rec2, EndpointMessages, "claude-opus-4-6", "sess-2")
+	sw2.WriteThinkingDelta("thinking before tool")
+	sw2.WriteSignatureDelta("sig_once")
+	sw2.Finish("sess-2", &TurnResult{
+		Thinking:    "thinking before tool",
+		ThinkingSig: "sig_once",
+		ToolCalls:   []ToolCallEvent{{CallID: "toolu_1", Name: "bash", Arguments: []byte(`{"cmd":"ls"}`)}},
+		StopReason:  "tool_use",
+	})
+	if cnt := strings.Count(rec2.Body.String(), `"sig_once"`); cnt != 1 {
+		t.Fatalf("expected sig_once emitted exactly once, got %d in:\n%s", cnt, rec2.Body.String())
 	}
 }

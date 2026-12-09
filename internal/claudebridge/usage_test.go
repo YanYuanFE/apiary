@@ -141,4 +141,25 @@ func TestParseClaudeCLIUsageJSONWithExtraUsageAndFable(t *testing.T) {
 	if err != nil || code != http.StatusOK || noLim.UsageScope != "no_limits" {
 		t.Fatalf("expected no_limits, got rep=%+v code=%d err=%v", noLim, code, err)
 	}
+
+	// Real Claude Code 2.1.x nested schema: usage_report.rate_limits.{limits[], extra_usage}
+	nestedRaw := `[{"type":"result","usage_report":{"rate_limits":{
+		"limits":[
+			{"kind":"session","percent":31.5,"resets_at":"2026-12-10T05:00:00Z"},
+			{"kind":"weekly_all","percent":72.0,"resets_at":"2026-12-15T00:00:00Z"},
+			{"kind":"weekly_scoped","percent":18.0,"resets_at":"2026-12-15T00:00:00Z","scope":{"model":{"display_name":"Fable"}}}
+		],
+		"extra_usage":{"is_enabled":true,"used_credits":12.5,"monthly_limit":50.0,"currency":"USD"}
+	}}}]`
+	nRep, code, err := ParseClaudeCLIUsageOutput(nestedRaw, time.Now().UTC())
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("nested usage_report failed: code=%d err=%v", code, err)
+	}
+	if nRep.Quota5hUsedPct != 31.5 || nRep.Quota7dUsedPct != 72.0 || !nRep.HasCredits || nRep.CreditsBalance != "37.50" {
+		t.Fatalf("unexpected nested usage_report: %+v", nRep)
+	}
+	nestedNoLim, code, err := ParseClaudeCLIUsageOutput(`[{"type":"result","usage_report":{"rate_limits":{"limits":[]}}}]`, time.Now().UTC())
+	if err != nil || code != http.StatusOK || nestedNoLim.UsageScope != "no_limits" {
+		t.Fatalf("expected nested empty limits[] -> no_limits, got rep=%+v code=%d err=%v", nestedNoLim, code, err)
+	}
 }

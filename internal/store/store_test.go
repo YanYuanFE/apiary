@@ -453,4 +453,30 @@ func TestMergeHiveQuotaReportPreservesMetaAcrossCooldownRecovery(t *testing.T) {
 	if !strings.Contains(acc.FamilyLimitsJSON, `"meta:plan_type":"free"`) || !strings.Contains(acc.FamilyLimitsJSON, `"meta:extra_usage":"1"`) {
 		t.Fatalf("expected meta:plan_type and meta:extra_usage preserved after RecoverExpiredCooldowns, got %s", acc.FamilyLimitsJSON)
 	}
+
+	// Claude Code passive header HasCredits=true with empty CreditsBalance must also persist meta:extra_usage.
+	id2, err := identity.Generate(1, "America/New_York", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID:       "claude-meta-01",
+		Provider: provider.ProviderClaudeCode,
+		Status:   hive.StatusReady,
+	}, id2, "admin"); err != nil {
+		t.Fatalf("CreateHiveAccount claude: %v", err)
+	}
+	if err := st.MergeHiveQuotaReport(ctx, "claude-meta-01", provider.ProviderClaudeCode, &provider.UsageReport{
+		UsageScope: "passive",
+		HasCredits: true,
+	}); err != nil {
+		t.Fatalf("MergeHiveQuotaReport claude: %v", err)
+	}
+	cAcc, err := st.GetHiveAccount(ctx, "claude-meta-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cAcc.FamilyLimitsJSON, `"meta:extra_usage":"1"`) {
+		t.Fatalf("expected claude meta:extra_usage=1, got %s", cAcc.FamilyLimitsJSON)
+	}
 }

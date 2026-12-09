@@ -3503,7 +3503,8 @@ func credentialsRecentlyUpdated(prov provider.ProviderName, volDir string, windo
 	var paths []string
 	switch prov {
 	case provider.ProviderClaudeCode:
-		paths = []string{filepath.Join(volDir, ".credentials.json"), filepath.Join(volDir, ".claude.json")}
+		// Only check actual credential files, NEVER .claude.json (which Claude Code rewrites on every startup).
+		paths = []string{filepath.Join(volDir, ".credentials.json"), filepath.Join(volDir, ".setup_token")}
 	case provider.ProviderCodex, provider.ProviderGrok:
 		paths = []string{filepath.Join(volDir, "auth.json")}
 	case provider.ProviderAgy:

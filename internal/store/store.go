@@ -688,15 +688,17 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 				}
 			}
 		}
-		if prov == provider.ProviderCodex {
-			hasPositiveCredits := rep.Unlimited || (rep.HasCredits && hasPositiveCreditsBalance(rep.CreditsBalance))
+		if prov == provider.ProviderCodex || prov == provider.ProviderClaudeCode {
+			hasPositiveCredits := rep.Unlimited || (rep.HasCredits && (prov == provider.ProviderClaudeCode || hasPositiveCreditsBalance(rep.CreditsBalance)))
 			if hasPositiveCredits {
 				limits["meta:extra_usage"] = "1"
 			} else if isFull || (rep.CreditsBalance != "" && !hasPositiveCreditsBalance(rep.CreditsBalance)) {
 				delete(limits, "meta:extra_usage")
 			}
-			if pt := strings.TrimSpace(rep.PlanType); pt != "" {
-				limits["meta:plan_type"] = pt
+			if prov == provider.ProviderCodex {
+				if pt := strings.TrimSpace(rep.PlanType); pt != "" {
+					limits["meta:plan_type"] = pt
+				}
 			}
 		}
 	}

@@ -31,14 +31,28 @@ func TestNormalizeClaudeImageDownscalesOversizedPNG(t *testing.T) {
 }
 
 func TestNormalizeClaudeCLIModel1M(t *testing.T) {
-	if got := normalizeClaudeCLIModel("claude-opus-5-5", 200*1024); got != "claude-opus-5-5[1m]" {
-		t.Fatalf("expected [1m] suffix for large gen5 prompt, got %q", got)
+	if got := normalizeClaudeCLIModel("claude-opus-5-5", 10*1024); got != "claude-opus-5-5[1m]" {
+		t.Fatalf("expected [1m] suffix for gen5 model at startup, got %q", got)
 	}
-	if got := normalizeClaudeCLIModel("claude-opus-5-5", 10*1024); got != "claude-opus-5-5" {
-		t.Fatalf("expected no [1m] suffix for small prompt, got %q", got)
+	if got := normalizeClaudeCLIModel("claude-opus-5-5[1m]", 10*1024); got != "claude-opus-5-5[1m]" {
+		t.Fatalf("expected no double [1m], got %q", got)
 	}
 	if got := normalizeClaudeCLIModel("claude-sonnet-4-6", 250*1024); got != "claude-sonnet-4-6" {
 		t.Fatalf("expected no [1m] suffix for gen4 model, got %q", got)
+	}
+}
+
+func TestBuildStreamJSONUserLineEncodesPDFAsDocument(t *testing.T) {
+	pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4 sample"))
+	line, err := BuildStreamJSONUserLine(CanonicalTurn{
+		Prompt: "Read this",
+		Images: []ImageInput{{MediaType: "application/pdf", Base64Data: pdfB64}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(line), `"type":"document"`) || strings.Contains(string(line), `"type":"image"`) {
+		t.Fatalf("expected PDF encoded as type=document, got %s", string(line))
 	}
 }
 

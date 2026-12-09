@@ -1,6 +1,7 @@
 package claudebridge
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -573,16 +574,31 @@ func extractImageElement(elem map[string]any, turn *CanonicalTurn) {
 }
 
 // BuildStreamJSONUserLine constructs the single-line `--input-format stream-json` user payload
-// carrying both base64 image blocks and prompt text to official `claude -p`.
+// carrying normalized base64 image/document blocks and prompt text to official `claude -p`.
 func BuildStreamJSONUserLine(turn CanonicalTurn) ([]byte, error) {
 	content := make([]map[string]any, 0, len(turn.Images)+1)
 	for _, img := range turn.Images {
+		mt := strings.ToLower(strings.TrimSpace(img.MediaType))
+		b64 := strings.TrimSpace(img.Base64Data)
+		blockType := "image"
+		if mt == "application/pdf" {
+			blockType = "document"
+		} else {
+			if decoded, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
+				if mt == "" {
+					mt = "image/png"
+				}
+				normBytes, normMT := normalizeClaudeImage(decoded, mt)
+				mt = normMT
+				b64 = base64.StdEncoding.EncodeToString(normBytes)
+			}
+		}
 		content = append(content, map[string]any{
-			"type": "image",
+			"type": blockType,
 			"source": map[string]any{
 				"type":       "base64",
-				"media_type": img.MediaType,
-				"data":       img.Base64Data,
+				"media_type": mt,
+				"data":       b64,
 			},
 		})
 	}
@@ -793,15 +809,16 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 
 // sseWriter emits spec-compliant SSE streams for Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses.
 type sseWriter struct {
-	w             http.ResponseWriter
-	flusher       http.Flusher
-	kind          EndpointKind
-	model         string
-	msgID         string
-	started       bool
-	thinkOpened   bool
-	textOpened    bool
-	blockIdx      int
+	w           http.ResponseWriter
+	flusher     http.Flusher
+	kind        EndpointKind
+	model       string
+	msgID       string
+	started     bool
+	thinkOpened bool
+	sigEmitted  bool
+	textOpened  bool
+	blockIdx    int
 }
 
 func newSSEWriter(w http.ResponseWriter, kind EndpointKind, model, sessionID string) *sseWriter {
@@ -891,6 +908,18 @@ func (s *sseWriter) WriteThinkingDelta(delta string) {
 	}
 }
 
+func (s *sseWriter) WriteSignatureDelta(sig string) {
+	if sig == "" || s.kind != EndpointMessages || !s.thinkOpened {
+		return
+	}
+	s.sigEmitted = true
+	s.writeEvent("content_block_delta", map[string]any{
+		"type":  "content_block_delta",
+		"index": s.blockIdx,
+		"delta": map[string]any{"type": "signature_delta", "signature": sig},
+	})
+}
+
 func (s *sseWriter) WriteTextDelta(delta string) {
 	if delta == "" {
 		return
@@ -941,12 +970,13 @@ func (s *sseWriter) WriteTextDelta(delta string) {
 func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 	s.ensureStarted()
 	if s.thinkOpened && s.kind == EndpointMessages {
-		if res.ThinkingSig != "" {
+		if !s.sigEmitted && res.ThinkingSig != "" {
 			s.writeEvent("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
 				"index": s.blockIdx,
 				"delta": map[string]any{"type": "signature_delta", "signature": res.ThinkingSig},
 			})
+			s.sigEmitted = true
 		}
 		s.writeEvent("content_block_stop", map[string]any{
 			"type":  "content_block_stop",

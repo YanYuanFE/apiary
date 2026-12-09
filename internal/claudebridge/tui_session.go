@@ -101,6 +101,7 @@ type TUISession struct {
 	mu             sync.Mutex
 	turnMu         sync.Mutex
 	onThinking     func(string)
+	onSignature    func(string)
 	turnsSent      int
 	busyTurns      int
 	acceptingTools bool
@@ -251,7 +252,7 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 		ptmx:           ptmx,
 		ptyChunkCh:     make(chan string, 256),
 		txEventCh:      make(chan transcriptEvent, 256),
-		tapEventCh:     make(chan tapEvent, 512),
+		tapEventCh:     make(chan tapEvent, 4096),
 		toolCallCh:     make(chan ToolCallEvent, 16),
 		done:           make(chan struct{}),
 		screenSignal:   make(chan struct{}, 1),
@@ -579,6 +580,13 @@ func (s *TUISession) SetThinkingHandler(fn func(string)) {
 	s.mu.Unlock()
 }
 
+// TurnOptions carries per-turn hooks and overrides applied strictly under s.turnMu.
+type TurnOptions struct {
+	Effort      string
+	OnThinking  func(string)
+	OnSignature func(string)
+}
+
 func (s *TUISession) SetEffort(effort string) {
 	if s.GuardPath == "" {
 		return
@@ -637,7 +645,8 @@ func (s *TUISession) flushTapOnce() {
 		if ev := parseTapLine(line); ev != nil {
 			select {
 			case s.tapEventCh <- *ev:
-			default:
+			case <-s.done:
+				return
 			}
 		}
 	}
@@ -863,8 +872,24 @@ func (s *TUISession) SendTurn(ctx context.Context, prompt string, lease *ActiveL
 // SendTurnWithImages stages any Base64 images as temporary files, pastes their paths into the interactive
 // Claude Code PTY so Claude reads & encodes them to Base64 in 1x mode, then submits prompt and collects the turn.
 func (s *TUISession) SendTurnWithImages(ctx context.Context, prompt string, images []ImageInput, lease *ActiveLease, idleWindow time.Duration, onChunk func(string)) (*TurnResult, error) {
+	return s.SendTurnWithOptions(ctx, prompt, images, lease, idleWindow, onChunk, TurnOptions{})
+}
+
+func (s *TUISession) SendTurnWithOptions(ctx context.Context, prompt string, images []ImageInput, lease *ActiveLease, idleWindow time.Duration, onChunk func(string), opts TurnOptions) (*TurnResult, error) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
+
+	s.mu.Lock()
+	s.onThinking = opts.OnThinking
+	s.onSignature = opts.OnSignature
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.onThinking = nil
+		s.onSignature = nil
+		s.mu.Unlock()
+	}()
+	s.SetEffort(opts.Effort)
 
 	s.parkedAt.Store(0)
 	s.mu.Lock()
@@ -902,16 +927,23 @@ func (s *TUISession) SendTurnWithImages(ctx context.Context, prompt string, imag
 			}
 		}
 		if cleanPrompt != "" {
+			s.screenMu.Lock()
+			pasteMark := len(s.screenBuf)
+			s.screenMu.Unlock()
 			if _, err := io.WriteString(s.ptmx, "\x1b[200~"+cleanPrompt+"\x1b[201~"); err != nil {
 				return nil, fmt.Errorf("write prompt to pty: %w", err)
 			}
 			// For large pastes or image+text prompts, give Ink time to finish processing the
-			// bracketed paste (watching for [Pasted text echo on large payloads) before submitting Enter.
+			// bracketed paste (watching for [Pasted text echo AFTER pasteMark) before submitting Enter.
 			if len(cleanPrompt) > 1024 {
 				pasteDeadline := time.Now().Add(2 * time.Second)
 				for time.Now().Before(pasteDeadline) {
 					s.screenMu.Lock()
-					hasEcho := bytes.Contains(s.screenBuf, []byte("[Pasted text"))
+					start := pasteMark
+					if start > len(s.screenBuf) {
+						start = 0
+					}
+					hasEcho := bytes.Contains(s.screenBuf[start:], []byte("[Pasted text"))
 					s.screenMu.Unlock()
 					if hasEcho {
 						break
@@ -947,8 +979,24 @@ func (s *TUISession) SendTurnWithImages(ctx context.Context, prompt string, imag
 
 // WaitResumedTurn collects structured output after parked MCP tool call(s) have been woken up.
 func (s *TUISession) WaitResumedTurn(ctx context.Context, lease *ActiveLease, idleWindow time.Duration, onChunk func(string)) (*TurnResult, error) {
+	return s.WaitResumedTurnWithOptions(ctx, lease, idleWindow, onChunk, TurnOptions{})
+}
+
+func (s *TUISession) WaitResumedTurnWithOptions(ctx context.Context, lease *ActiveLease, idleWindow time.Duration, onChunk func(string), opts TurnOptions) (*TurnResult, error) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
+
+	s.mu.Lock()
+	s.onThinking = opts.OnThinking
+	s.onSignature = opts.OnSignature
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.onThinking = nil
+		s.onSignature = nil
+		s.mu.Unlock()
+	}()
+	s.SetEffort(opts.Effort)
 
 	s.parkedAt.Store(0)
 	s.mu.Lock()
@@ -964,10 +1012,12 @@ func (s *TUISession) WaitResumedTurn(ctx context.Context, lease *ActiveLease, id
 }
 
 func (s *TUISession) drainStaleChannels() {
+	s.flushTapOnce()
 	for {
 		select {
 		case <-s.ptyChunkCh:
 		case <-s.txEventCh:
+		case <-s.tapEventCh:
 		case <-s.toolCallCh:
 		default:
 			return
@@ -1050,6 +1100,7 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 
 	s.mu.Lock()
 	onThinking := s.onThinking
+	onSignature := s.onSignature
 	s.mu.Unlock()
 
 	applyTap := func(ev tapEvent) {
@@ -1068,6 +1119,9 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 			}
 		case "signature_delta":
 			sigBuf.WriteString(ev.text)
+			if onSignature != nil {
+				onSignature(ev.text)
+			}
 		case "redacted_thinking":
 			if ev.redactedThinking != "" {
 				redacted = append(redacted, ev.redactedThinking)
@@ -1096,15 +1150,6 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 			case tx := <-s.txEventCh:
 				switch tx.kind {
 				case "text":
-					if !tapStreamedText && tx.text != "" {
-						if out.Len() > 0 {
-							out.WriteString("\n")
-						}
-						out.WriteString(tx.text)
-						if onChunk != nil {
-							onChunk(tx.text)
-						}
-					}
 					if !tapStreamedThink && tx.thinking != "" {
 						thinkBuf.WriteString(tx.thinking)
 						if onThinking != nil {
@@ -1113,9 +1158,21 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 					}
 					if sigBuf.Len() == 0 && tx.thinkingSig != "" {
 						sigBuf.WriteString(tx.thinkingSig)
+						if onSignature != nil {
+							onSignature(tx.thinkingSig)
+						}
 					}
 					if len(redacted) == 0 && len(tx.redactedThinking) > 0 {
 						redacted = append(redacted, tx.redactedThinking...)
+					}
+					if !tapStreamedText && tx.text != "" {
+						if out.Len() > 0 {
+							out.WriteString("\n")
+						}
+						out.WriteString(tx.text)
+						if onChunk != nil {
+							onChunk(tx.text)
+						}
 					}
 					recordTranscriptUsage(byMsg, &anonUsage, tx.msgID, tx.usage)
 				case "error":
@@ -1163,15 +1220,6 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 		case tx := <-s.txEventCh:
 			switch tx.kind {
 			case "text":
-				if !tapStreamedText && tx.text != "" {
-					if out.Len() > 0 {
-						out.WriteString("\n")
-					}
-					out.WriteString(tx.text)
-					if onChunk != nil {
-						onChunk(tx.text)
-					}
-				}
 				if !tapStreamedThink && tx.thinking != "" {
 					thinkBuf.WriteString(tx.thinking)
 					if onThinking != nil {
@@ -1180,9 +1228,21 @@ func (s *TUISession) collectFromTranscript(ctx context.Context, onChunk func(str
 				}
 				if sigBuf.Len() == 0 && tx.thinkingSig != "" {
 					sigBuf.WriteString(tx.thinkingSig)
+					if onSignature != nil {
+						onSignature(tx.thinkingSig)
+					}
 				}
 				if len(redacted) == 0 && len(tx.redactedThinking) > 0 {
 					redacted = append(redacted, tx.redactedThinking...)
+				}
+				if !tapStreamedText && tx.text != "" {
+					if out.Len() > 0 {
+						out.WriteString("\n")
+					}
+					out.WriteString(tx.text)
+					if onChunk != nil {
+						onChunk(tx.text)
+					}
 				}
 				recordTranscriptUsage(byMsg, &anonUsage, tx.msgID, tx.usage)
 			case "error":

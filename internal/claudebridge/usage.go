@@ -492,27 +492,43 @@ func nextZoneReading(t, ref, lim time.Time) (time.Time, bool) {
 }
 
 // parseClaudeUsageJSON parses `claude -p /usage --output-format json --verbose` output
-// (aligning with Magpie claude_warmup.go:240-303), extracting structured usage_report windows,
-// extra_usage overage credits, seven_day_overage_included (fable), and no_limits.
+// (aligning with Magpie claude_warmup.go:255-315), supporting Claude Code 2.1.x's nested
+// usage_report.rate_limits.{limits[], extra_usage} schema as well as legacy flat fields.
 func parseClaudeUsageJSON(raw []byte, now time.Time) (*UsageReport, int, error, bool) {
 	type jsonWin struct {
 		Utilization float64 `json:"utilization"`
 		ResetsAt    string  `json:"resets_at"`
 	}
 	type extraUsage struct {
-		IsEnabled    bool    `json:"is_enabled"`
-		UsedCredits  float64 `json:"used_credits"`
-		MonthlyLimit float64 `json:"monthly_limit"`
+		IsEnabled    bool     `json:"is_enabled"`
+		UsedCredits  *float64 `json:"used_credits"`
+		MonthlyLimit *float64 `json:"monthly_limit"`
+		Currency     string   `json:"currency"`
+	}
+	type limitRow struct {
+		Kind     string   `json:"kind"`
+		Percent  *float64 `json:"percent"`
+		ResetsAt *string  `json:"resets_at"`
+		Scope    *struct {
+			Model *struct {
+				DisplayName string `json:"display_name"`
+			} `json:"model"`
+		} `json:"scope"`
+	}
+	type rateLimitsObj struct {
+		Limits     json.RawMessage `json:"limits"`
+		ExtraUsage *extraUsage     `json:"extra_usage"`
 	}
 	type usageReportObj struct {
-		NoLimits                bool        `json:"no_limits"`
-		FiveHour                *jsonWin    `json:"five_hour"`
-		SevenDay                *jsonWin    `json:"seven_day"`
-		SevenDaySonnet          *jsonWin    `json:"seven_day_sonnet"`
-		SevenDayOpus            *jsonWin    `json:"seven_day_opus"`
-		SevenDayHaiku           *jsonWin    `json:"seven_day_haiku"`
-		SevenDayOverageIncluded *jsonWin    `json:"seven_day_overage_included"`
-		ExtraUsage              *extraUsage `json:"extra_usage"`
+		RateLimits              *rateLimitsObj `json:"rate_limits"`
+		NoLimits                bool           `json:"no_limits"`
+		FiveHour                *jsonWin       `json:"five_hour"`
+		SevenDay                *jsonWin       `json:"seven_day"`
+		SevenDaySonnet          *jsonWin       `json:"seven_day_sonnet"`
+		SevenDayOpus            *jsonWin       `json:"seven_day_opus"`
+		SevenDayHaiku           *jsonWin       `json:"seven_day_haiku"`
+		SevenDayOverageIncluded *jsonWin       `json:"seven_day_overage_included"`
+		ExtraUsage              *extraUsage    `json:"extra_usage"`
 	}
 	type cliEvent struct {
 		Type        string          `json:"type"`
@@ -547,7 +563,96 @@ func parseClaudeUsageJSON(raw []byte, now time.Time) (*UsageReport, int, error, 
 		}
 	}
 
+	applyExtra := func(rep *UsageReport, ex *extraUsage) {
+		if ex == nil || !ex.IsEnabled || ex.MonthlyLimit == nil || *ex.MonthlyLimit <= 0 {
+			return
+		}
+		used := 0.0
+		if ex.UsedCredits != nil {
+			used = *ex.UsedCredits
+		}
+		limit := *ex.MonthlyLimit
+		// Claude Code reports cents on flat legacy or currency units/cents depending on version;
+		// both spent/limit ratio and remaining > 0 work identically in either unit.
+		pct := math.Min(100, math.Max(0, used/limit*100))
+		rep.Windows = append(rep.Windows, UsageWindow{
+			Name:        "Usage credits",
+			Key:         "usage_credits",
+			Utilization: pct,
+		})
+		if rem := limit - used; rem > 0 {
+			rep.HasCredits = true
+			if limit >= 100 && strings.TrimSpace(ex.Currency) == "" {
+				// Legacy cents format (e.g. 5000 = $50.00)
+				rep.CreditsBalance = fmt.Sprintf("%.2f", rem/100.0)
+			} else {
+				rep.CreditsBalance = fmt.Sprintf("%.2f", rem)
+			}
+		}
+	}
+
 	if ur != nil {
+		// 1. Real Claude Code 2.1.x schema: usage_report.rate_limits.{limits[], extra_usage}
+		if ur.RateLimits != nil {
+			rep := &UsageReport{UsageScope: "full", Windows: []UsageWindow{}}
+			var rows []limitRow
+			parsedRows := json.Unmarshal(ur.RateLimits.Limits, &rows) == nil && rows != nil
+			if parsedRows && len(rows) == 0 {
+				rep.UsageScope = "no_limits"
+			}
+			for _, row := range rows {
+				if row.Percent == nil {
+					continue
+				}
+				pct := math.Max(0, math.Min(100, *row.Percent))
+				resetsAt := ""
+				if row.ResetsAt != nil {
+					resetsAt = strings.TrimSpace(*row.ResetsAt)
+				}
+				var win UsageWindow
+				switch strings.ToLower(strings.TrimSpace(row.Kind)) {
+				case "session":
+					win = UsageWindow{Name: "5 hours", Key: "five_hour", Utilization: pct, ResetsAt: resetsAt}
+					rep.Quota5hUsedPct = pct
+					rep.Reset5hAt = resetsAt
+				case "weekly_all":
+					win = UsageWindow{Name: "7 days", Key: "seven_day", Utilization: pct, ResetsAt: resetsAt}
+					rep.Quota7dUsedPct = pct
+					rep.Reset7dAt = resetsAt
+				case "weekly_scoped":
+					disp := ""
+					if row.Scope != nil && row.Scope.Model != nil {
+						disp = strings.TrimSpace(row.Scope.Model.DisplayName)
+					}
+					low := strings.ToLower(disp)
+					key, model := "seven_day_scoped", low
+					switch {
+					case strings.Contains(low, "sonnet"):
+						key, model = "seven_day_sonnet", "sonnet"
+					case strings.Contains(low, "opus"):
+						key, model = "seven_day_opus", "opus"
+					case strings.Contains(low, "haiku"):
+						key, model = "seven_day_haiku", "haiku"
+					case strings.Contains(low, "fable") || strings.Contains(low, "overage"):
+						key, model = "seven_day_fable", "fable"
+					}
+					name := "7 days"
+					if disp != "" {
+						name = "7 days · " + disp
+					}
+					win = UsageWindow{Name: name, Key: key, Model: model, Utilization: pct, ResetsAt: resetsAt}
+				default:
+					continue
+				}
+				rep.Windows = append(rep.Windows, win)
+			}
+			applyExtra(rep, ur.RateLimits.ExtraUsage)
+			if parsedRows || len(rep.Windows) > 0 || rep.HasCredits {
+				return rep, http.StatusOK, nil, true
+			}
+		}
+
+		// 2. Legacy flat usage_report fallback
 		if ur.NoLimits {
 			return &UsageReport{UsageScope: "no_limits", Windows: []UsageWindow{}}, http.StatusOK, nil, true
 		}
@@ -579,23 +684,7 @@ func parseClaudeUsageJSON(raw []byte, now time.Time) (*UsageReport, int, error, 
 		addWin("seven_day_opus", "7 days · Opus", "opus", ur.SevenDayOpus)
 		addWin("seven_day_haiku", "7 days · Haiku", "haiku", ur.SevenDayHaiku)
 		addWin("seven_day_fable", "7 days · Fable", "fable", ur.SevenDayOverageIncluded)
-
-		if ur.ExtraUsage != nil && ur.ExtraUsage.IsEnabled {
-			spent := ur.ExtraUsage.UsedCredits / 100.0
-			limit := ur.ExtraUsage.MonthlyLimit / 100.0
-			if limit > 0 {
-				pct := math.Min(100, math.Max(0, spent/limit*100))
-				rep.Windows = append(rep.Windows, UsageWindow{
-					Name:        "Usage credits",
-					Key:         "usage_credits",
-					Utilization: pct,
-				})
-				if rem := limit - spent; rem > 0 {
-					rep.HasCredits = true
-					rep.CreditsBalance = fmt.Sprintf("%.2f", rem)
-				}
-			}
-		}
+		applyExtra(rep, ur.ExtraUsage)
 		if len(rep.Windows) > 0 || rep.HasCredits {
 			return rep, http.StatusOK, nil, true
 		}
@@ -606,7 +695,6 @@ func parseClaudeUsageJSON(raw []byte, now time.Time) (*UsageReport, int, error, 
 			code := inferUpstreamStatusFromText(resultText)
 			return nil, code, errors.New(clipUsageText(resultText, 200)), true
 		}
-		// Fallback to parsing the text embedded inside the CLI JSON result field.
 		if !strings.HasPrefix(strings.TrimSpace(resultText), "{") && !strings.HasPrefix(strings.TrimSpace(resultText), "[") {
 			rep, code, err := ParseClaudeCLIUsageOutput(resultText, now)
 			return rep, code, err, true
