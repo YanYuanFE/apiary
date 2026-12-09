@@ -403,9 +403,9 @@ type Gateway struct {
 	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait             time.Duration // default 30s
 	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
-	OverloadPatience      time.Duration // default 30s (Magpie patience.go bounded for gateway TTFT; < 0 disables patience retries)
+	OverloadPatience      time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
 	OverloadRetryBase     time.Duration // default 1s (Magpie retryPause)
-	OverloadMaxRounds     int           // default 4 (pauses 1s -> 2s -> 4s -> 8s within patience budget)
+	OverloadMaxRounds     int           // default 1 (1 fast pool pass + at most 1 short patience round)
 	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
 	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
 	OnUnforbid            func(ctx context.Context, accountID, model string)
@@ -1246,25 +1246,25 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			nextOK   bool
 		)
 		canFailover := code != http.StatusBadRequest && retryable && !plainForbiddenAlike && r.Context().Err() == nil
-		if canFailover {
+		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
+		if canFailover && !patienceExpired {
 			if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
 				reqCtx.Now = time.Now()
 				reqCtx.IsToolWakeup = false
 				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
-				// When already inside a patience round, finish walking all remaining untried busy seats
-				// for the current round (ignoring their short 5s overload cooldown) before sleeping again.
-				if !nextOK && overloadRounds > 0 {
+				// When already inside a patience round, finish walking remaining untried busy seats
+				// within the patience deadline before sleeping again.
+				if !nextOK && overloadRounds > 0 && (patienceDeadline.IsZero() || time.Now().Before(patienceDeadline)) {
 					nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats, tried)
 				}
 			}
-			// Match Magpie's fallback.go + patience.go busy retry:
-			// when every seat in the pool has failed with a transient busy status (529/502/503/504)
-			// before any output, wait with exponential backoff (1s -> 2s -> 4s -> 8s) within the
-			// patience budget (default 30s) and re-walk all busy seats in the pool.
+			// Bounded overload patience retry: when every seat in the pool failed with 529/overload
+			// before any output, wait briefly (default 1s, max 1 round within 10s budget) and re-walk
+			// overloaded seats without multiplying into multi-minute stalls under upstream retries.
 			if !nextOK && isBusyRetryable && r.Context().Err() == nil {
 				patience := gw.OverloadPatience
 				if patience == 0 {
-					patience = 30 * time.Second
+					patience = 10 * time.Second
 				}
 				base := gw.OverloadRetryBase
 				if base <= 0 {
@@ -1272,17 +1272,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				}
 				maxRounds := gw.OverloadMaxRounds
 				if maxRounds <= 0 {
-					maxRounds = 4
+					maxRounds = 1
 				}
 				if patience > 0 && overloadRounds < maxRounds {
 					if patienceDeadline.IsZero() {
 						patienceDeadline = time.Now().Add(patience)
 					}
-					if remaining := time.Until(patienceDeadline); remaining > 0 {
-						wait := base << min(overloadRounds, 4)
-						if wait > remaining {
-							wait = remaining
-						}
+					wait := base << min(overloadRounds, 4)
+					if time.Now().Add(wait).Before(patienceDeadline) {
 						overloadRounds++
 						timer := time.NewTimer(wait)
 						select {
