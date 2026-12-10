@@ -79,7 +79,11 @@ func (c *Config) normalize() {
 		c.CodexVersion = DefaultCodexVersion
 	}
 	if c.HTTPClient == nil {
-		c.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.IdleConnTimeout = 30 * time.Second
+		// Streaming responses must not use a hard http.Client.Timeout (which cuts off
+		// long generations mid-stream at 60s); lifecycle is governed by request context.
+		c.HTTPClient = &http.Client{Transport: tr}
 	}
 }
 

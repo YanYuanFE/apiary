@@ -172,4 +172,62 @@ func TestPrepareResponsesInstructionsMagpieParity(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("conversationKey derives stable prompt_cache_key across turns", func(t *testing.T) {
+		h := newHandler()
+		body1, _, key1, err := h.prepareResponsesBody(ctx, []byte(`{
+			"model":"gpt-6-luna",
+			"instructions":"You are helpful.",
+			"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key1 == "" || len(key1) != 36 {
+			t.Fatalf("expected 36-char UUID cache key, got %q", key1)
+		}
+		var out1 map[string]any
+		_ = json.Unmarshal(body1, &out1)
+		if out1["prompt_cache_key"] != key1 {
+			t.Fatalf("prompt_cache_key = %v, want %q", out1["prompt_cache_key"], key1)
+		}
+
+		// Turn 2 with same prefix + assistant reply + follow-up user message produces identical key.
+		_, _, key2, err := h.prepareResponsesBody(ctx, []byte(`{
+			"model":"gpt-6-luna",
+			"instructions":"You are helpful.",
+			"input":[
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"follow up"}]}
+			]
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key2 != key1 {
+			t.Fatalf("turn 2 cacheKey = %q, want %q", key2, key1)
+		}
+
+		// Explicit client prompt_cache_key is preserved untouched.
+		_, _, key3, err := h.prepareResponsesBody(ctx, []byte(`{
+			"model":"gpt-6-luna",
+			"prompt_cache_key":"client-custom-key",
+			"input":"hello"
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key3 != "client-custom-key" {
+			t.Fatalf("explicit prompt_cache_key = %q, want client-custom-key", key3)
+		}
+	})
+
+	t.Run("default HTTPClient has no 60s hard stream timeout", func(t *testing.T) {
+		cfg := Config{}
+		cfg.normalize()
+		if cfg.HTTPClient.Timeout != 0 {
+			t.Fatalf("expected default HTTPClient.Timeout == 0 for streaming, got %v", cfg.HTTPClient.Timeout)
+		}
+	})
 }

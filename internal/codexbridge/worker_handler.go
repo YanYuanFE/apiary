@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -594,6 +596,15 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	}
 	savedInstructions := own
 
+	// Derive a stable prompt_cache_key (and session-id/thread-id headers) when the client
+	// did not supply one, matching Magpie codex_request.go conversationKey.
+	if cacheKey == "" {
+		if k := codexConversationKey(own, inputSlice); k != "" {
+			cacheKey = k
+			m["prompt_cache_key"] = k
+		}
+	}
+
 	// Align with Magpie codex_request.go:
 	// Client instructions go first as a developer message, and Codex's base
 	// instructions stay in their place — unless the client already sent Codex's
@@ -693,6 +704,27 @@ func firstLine(s string) string {
 		s = s[:i]
 	}
 	return s
+}
+
+// codexConversationKey derives a deterministic UUID from the client's instructions and
+// input items up through the first user message (matching Magpie codex_request.go).
+func codexConversationKey(instructions string, input []any) string {
+	h := sha256.New()
+	h.Write([]byte(instructions))
+	user := false
+	for _, item := range input {
+		b, _ := json.Marshal(item)
+		h.Write(b)
+		if it, _ := item.(map[string]any); it["role"] == "user" {
+			user = true
+			break
+		}
+	}
+	if !user {
+		return ""
+	}
+	s := hex.EncodeToString(h.Sum(nil))
+	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:32]
 }
 
 func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, turnKey, incomingTurnState, clientVer string, forceRefresh bool) (*http.Response, error) {
