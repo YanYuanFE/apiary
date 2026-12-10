@@ -447,10 +447,10 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 
 // Fields rejected by ChatGPT Codex backend (/backend-api/codex/responses).
 var codexDroppedFields = []string{
-	"background", "conversation", "max_output_tokens", "max_tool_calls", "metadata",
-	"moderation", "multi_agent", "prompt", "prompt_cache_options", "prompt_cache_retention",
-	"safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user",
-	"previous_response_id",
+	"background", "conversation", "enable_thinking", "max_output_tokens", "max_tool_calls",
+	"metadata", "moderation", "multi_agent", "prompt", "prompt_cache_options",
+	"prompt_cache_retention", "safety_identifier", "temperature", "thinking",
+	"top_logprobs", "top_p", "truncation", "user", "previous_response_id",
 }
 
 // OpenAI hosted tools refused for ChatGPT subscription tokens.

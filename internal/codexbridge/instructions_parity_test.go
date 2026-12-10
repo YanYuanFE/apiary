@@ -24,7 +24,7 @@ func TestPrepareResponsesInstructionsMagpieParity(t *testing.T) {
 
 	t.Run("non-6.2 empty instructions injects codex base", func(t *testing.T) {
 		h := newHandler()
-		body, _, _, err := h.prepareResponsesBody(ctx, []byte(`{"model":"gpt-6-luna","input":"hi","prompt_cache_options":{"mode":"explicit"}}`))
+		body, _, _, err := h.prepareResponsesBody(ctx, []byte(`{"model":"gpt-6-luna","input":"hi","prompt_cache_options":{"mode":"explicit"},"enable_thinking":true,"thinking":{"type":"enabled"}}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -32,8 +32,10 @@ func TestPrepareResponsesInstructionsMagpieParity(t *testing.T) {
 		if err := json.Unmarshal(body, &out); err != nil {
 			t.Fatal(err)
 		}
-		if _, exists := out["prompt_cache_options"]; exists {
-			t.Fatal("expected prompt_cache_options to be stripped")
+		for _, dropped := range []string{"prompt_cache_options", "enable_thinking", "thinking"} {
+			if _, exists := out[dropped]; exists {
+				t.Fatalf("expected %s to be stripped", dropped)
+			}
 		}
 		if out["instructions"] != codexBase {
 			t.Fatalf("instructions = %q, want %q", out["instructions"], codexBase)

@@ -257,5 +257,6 @@ func buildProxyHTTPClient(proxyURL string) (*http.Client, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyURL(u)
+	tr.IdleConnTimeout = 30 * time.Second
 	return &http.Client{Transport: tr}, nil
 }
