@@ -805,15 +805,23 @@ func (gw *Gateway) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/responses/compact", gw.handleTurn)
 	mux.HandleFunc("/responses/compact", gw.handleTurn)
 	mux.HandleFunc("/v1/models", gw.handleModels)
+	mux.HandleFunc("/v1beta/models", gw.handleGeminiModels)
+	mux.HandleFunc("/v1beta/models/", gw.handleGeminiModelCall)
 }
 
 func extractAPIKey(r *http.Request) string {
-	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-		if after, ok := strings.CutPrefix(auth, "Bearer "); ok {
-			return strings.TrimSpace(after)
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if k := strings.TrimSpace(auth[7:]); k != "" {
+			return k
 		}
 	}
-	return strings.TrimSpace(r.Header.Get("x-api-key"))
+	if k := strings.TrimSpace(r.Header.Get("x-api-key")); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(r.Header.Get("x-goog-api-key")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(r.URL.Query().Get("key"))
 }
 
 func (gw *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -1526,6 +1534,11 @@ func extractIncomingToolUseIDs(body []byte) []string {
 						}
 					}
 				}
+			}
+			// If a trailing user message carries multimodal tool-result attachments (e.g. Gemini
+			// functionResponse.parts) right after role="tool" messages, keep scanning those tool IDs.
+			if len(ids) == 0 && i > 0 && strings.EqualFold(strings.TrimSpace(parsed.Messages[i-1].Role), "tool") {
+				continue
 			}
 		}
 		break
