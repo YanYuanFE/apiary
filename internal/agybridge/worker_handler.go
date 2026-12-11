@@ -3,6 +3,7 @@ package agybridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -502,6 +503,11 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := FetchUsageWithProxy(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.ProxyURL)
 	if err != nil {
+		var refusal *UsageRefusalError
+		if errors.As(err, &refusal) {
+			writeErr(w, refusal.Status, refusal.ErrType, refusal.ErrCode, refusal.Message)
+			return
+		}
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_usage_error", err.Error())
 		return
 	}

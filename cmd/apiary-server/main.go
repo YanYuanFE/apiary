@@ -562,9 +562,33 @@ func main() {
 								updated = true
 								continue
 							}
+							if uResp.StatusCode == http.StatusForbidden {
+								var errEnv struct {
+									Error struct {
+										Code    string `json:"code"`
+										Message string `json:"message"`
+									} `json:"error"`
+								}
+								_ = json.Unmarshal(uBody, &errEnv)
+								cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
+								if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
+									alertCode := strings.TrimSpace(errEnv.Error.Code)
+									if alertCode == "" {
+										if cls == gateway.ForbiddenVerify {
+											alertCode = "agy_verification_required"
+										} else {
+											alertCode = "account_restricted"
+										}
+									}
+									_ = st.SetAccountAlert(rctx, a.ID, alertCode, errEnv.Error.Message)
+									updated = true
+								}
+								continue
+							}
 							if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
 								continue
 							}
+							_ = st.SetAccountAlert(rctx, a.ID, "", "")
 							var rep provider.UsageReport
 							if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
 								if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
@@ -1620,6 +1644,27 @@ func main() {
 					cooldownTracker.ClearAccount(accountID)
 					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "usage_probe", `{"reason":"usage_401"}`)
 					eventBus.Broadcast("refresh")
+				} else if uResp.StatusCode == http.StatusForbidden {
+					var errEnv struct {
+						Error struct {
+							Code    string `json:"code"`
+							Message string `json:"message"`
+						} `json:"error"`
+					}
+					_ = json.Unmarshal(uBody, &errEnv)
+					cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
+					if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
+						alertCode := strings.TrimSpace(errEnv.Error.Code)
+						if alertCode == "" {
+							if cls == gateway.ForbiddenVerify {
+								alertCode = "agy_verification_required"
+							} else {
+								alertCode = "account_restricted"
+							}
+						}
+						_ = st.SetAccountAlert(r.Context(), accountID, alertCode, errEnv.Error.Message)
+						eventBus.Broadcast("refresh")
+					}
 				}
 				var errPayload struct {
 					Error struct {

@@ -24,6 +24,17 @@ func FetchUsage(ctx context.Context, agyBin, homeDir string) (*provider.UsageRep
 	return FetchUsageWithProxy(ctx, agyBin, homeDir, "")
 }
 
+// UsageRefusalError reports a deterministic 403/401 refusal discovered while polling `agy usage`
+// (e.g. #3501 license missing, Google eligibility verification required, or auth expired).
+type UsageRefusalError struct {
+	Status  int
+	ErrType string
+	ErrCode string
+	Message string
+}
+
+func (e *UsageRefusalError) Error() string { return e.Message }
+
 // FetchUsageWithProxy is FetchUsage with an optional HTTP/SOCKS5 proxy URL applied to the agy subprocess.
 func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) (*provider.UsageReport, error) {
 	if strings.TrimSpace(agyBin) == "" {
@@ -40,6 +51,7 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 		_ = os.WriteFile(filepath.Join(tmpDir, name), []byte("#!/bin/sh\nexit 1\n"), 0o700)
 	}
 
+	logsBefore := snapshotAgyLogs(homeDir)
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
@@ -62,6 +74,12 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 
 	rawOut := strings.TrimSpace(stdout.String())
 	if rawOut == "" {
+		if se := detectAgyStartupRefusal(stderr.String()); se != nil {
+			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+		}
+		if se := detectAgyLogRefusal(homeDir, tmpDir, logsBefore); se != nil {
+			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+		}
 		if runErr != nil {
 			return nil, fmt.Errorf("agy usage failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
 		}
