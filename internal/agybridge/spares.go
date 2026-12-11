@@ -252,7 +252,10 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		return nil, fmt.Errorf("tempdir_error: %w", err)
 	}
 
-	_ = SettleHome(h.cfg.HomeDir)
+	if err := SettleHome(h.cfg.HomeDir); err != nil {
+		_ = os.RemoveAll(workDir)
+		return nil, fmt.Errorf("settle_home_error: %w", err)
+	}
 	settingsJSON, err := WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
 	if err != nil {
 		_ = os.RemoveAll(workDir)

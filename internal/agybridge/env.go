@@ -86,8 +86,10 @@ func ExtractEmailFromHome(homeDir string) string {
 	return ""
 }
 
-// SettleHome marks agy's first-run onboarding complete inside homeDir so interactive TUI
-// sessions never block on onboarding prompts.
+// SettleHome marks agy's first-run onboarding complete inside homeDir using an atomic
+// temp-file write + rename (matching Magpie settleHome), so interactive TUI sessions
+// never block on onboarding prompts and read-only/root-owned files in a writable cache dir
+// are cleanly replaced.
 func SettleHome(homeDir string) error {
 	file := filepath.Join(homeDir, ".gemini", "antigravity-cli", "cache", "onboarding.json")
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
@@ -106,7 +108,15 @@ func SettleHome(homeDir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(file, b, 0o600)
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", file, os.Getpid(), time.Now().UnixNano())
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, file); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ImportOAuthToken writes a raw OAuth token payload into the account's agy home and settles onboarding.

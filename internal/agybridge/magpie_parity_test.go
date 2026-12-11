@@ -488,4 +488,24 @@ func TestExtractAgyEffortAndTextCallsAndWorkDirForget(t *testing.T) {
 	if _, err := os.Stat(ConversationDBPath(home, cid)); !os.IsNotExist(err) {
 		t.Fatalf("expected seeded DB to be removed by forgetAgyConversation")
 	}
+
+	// SettleHome atomically replaces an unreadable/read-only onboarding.json via tmp+rename.
+	settleDir := t.TempDir()
+	obFile := filepath.Join(settleDir, ".gemini", "antigravity-cli", "cache", "onboarding.json")
+	if err := os.MkdirAll(filepath.Dir(obFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obFile, []byte(`{}`), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := SettleHome(settleDir); err != nil {
+		t.Fatalf("SettleHome failed on read-only file: %v", err)
+	}
+	raw, err := os.ReadFile(obFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"onboardingComplete": true`) {
+		t.Fatalf("unexpected settled onboarding.json: %s", string(raw))
+	}
 }
