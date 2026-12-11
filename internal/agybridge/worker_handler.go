@@ -1102,6 +1102,7 @@ func (h *WorkerHandler) driveTurnLoop(
 
 	var idleSince time.Time
 	var lastApprovalDecline time.Time
+	var lastLogRefusalCheck time.Time
 
 	resolveOwnDB := func() string {
 		if turn.dbPath != "" {
@@ -1310,6 +1311,13 @@ func (h *WorkerHandler) driveTurnLoop(
 					writeScreenErr(se)
 					return
 				}
+				if time.Since(lastLogRefusalCheck) >= time.Second && turn.term != nil {
+					lastLogRefusalCheck = time.Now()
+					if se := detectAgyLogRefusal(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore); se != nil {
+						writeScreenErr(se)
+						return
+					}
+				}
 				if detectAgyPromptKind(rawScreen) == "approval" && time.Since(lastApprovalDecline) > time.Second {
 					// Auto-decline agy's own built-in tool approval prompt (never accept).
 					lastApprovalDecline = time.Now()
@@ -1383,6 +1391,12 @@ done:
 		if se := detectAgyScreenNotice(rawScreen); se != nil {
 			writeScreenErr(se)
 			return
+		}
+		if turn.term != nil {
+			if se := detectAgyLogRefusal(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore); se != nil {
+				writeScreenErr(se)
+				return
+			}
 		}
 		snippet := summarizePTYOutput(rawScreen)
 		msg := "agy process exited before producing a reply"

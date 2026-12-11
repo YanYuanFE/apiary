@@ -473,10 +473,23 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 			}
 		}
 	ready:
-
+		if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
+			term.bootStatus = se.Status
+			term.bootErrCode = se.ErrCode
+			term.bootErr = fmt.Errorf("%s", se.Message)
+			term.cleanup()
+			return
+		}
 		if len(term.logsBefore) > 0 {
 			settleDeadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(settleDeadline) {
+				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
 				if agyExperimentsReady(h.cfg.HomeDir, term.workDir, term.logsBefore) {
 					break
 				}
