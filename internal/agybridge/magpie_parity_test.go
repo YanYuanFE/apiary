@@ -509,3 +509,36 @@ func TestExtractAgyEffortAndTextCallsAndWorkDirForget(t *testing.T) {
 		t.Fatalf("unexpected settled onboarding.json: %s", string(raw))
 	}
 }
+
+func TestDetectAgyStartupRefusalAndLogRefusal(t *testing.T) {
+	// Raw #3501 without ⚠ prefix (e.g. from cli.log or startup screen).
+	se := detectAgyStartupRefusal("2026-12-10 INFO starting\nPERMISSION_DENIED (code 403): You do not have a valid license of this product. Please visit support (#3501)\n2026-12-10 INFO idle\n")
+	if se == nil || se.Status != 403 || se.ErrCode != "agy_license_invalid" {
+		t.Fatalf("unexpected startup refusal: %+v", se)
+	}
+	if !strings.Contains(se.Message, "#3501") {
+		t.Fatalf("expected matching line with #3501, got %q", se.Message)
+	}
+
+	// detectAgyLogRefusal scans newly created log files matching workDir basename.
+	home := t.TempDir()
+	logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "old.log"), []byte("work=apiary-agy-turn-123 PERMISSION_DENIED (#3501)"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotAgyLogs(home)
+	if got := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-123", before); got != nil {
+		t.Fatalf("old log should be ignored, got %+v", got)
+	}
+	newLog := "cwd=/tmp/apiary-agy-turn-123\nPERMISSION_DENIED (code 403): You do not have a valid license of this product (#3501)\n"
+	if err := os.WriteFile(filepath.Join(logDir, "cli-new.log"), []byte(newLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-123", before)
+	if got == nil || got.Status != 403 || got.ErrCode != "agy_license_invalid" {
+		t.Fatalf("expected log refusal 403 agy_license_invalid, got %+v", got)
+	}
+}

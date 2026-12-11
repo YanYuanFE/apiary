@@ -895,7 +895,18 @@ func (h *WorkerHandler) runInteractiveTurn(
 			if allowResumeFallback {
 				return false
 			}
-			writeErr(w, status, "api_error", code, errMsg)
+			errType := "api_error"
+			switch status {
+			case http.StatusForbidden:
+				errType = "permission_error"
+			case http.StatusUnauthorized:
+				errType = "authentication_error"
+			case http.StatusTooManyRequests:
+				errType = "rate_limit_error"
+			case http.StatusBadRequest:
+				errType = "invalid_request_error"
+			}
+			writeErr(w, status, errType, code, errMsg)
 			return true
 		}
 	}

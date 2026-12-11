@@ -892,6 +892,53 @@ func (s *Store) RecordFamilyCooldown(ctx context.Context, accountID, family stri
 	return tx.Commit()
 }
 
+// SetAccountAlert persists or clears an actionable upstream account alert (such as
+// agy_verification_required or agy_license_invalid) in family_limits_json so admin UIs
+// and downstream platforms (e.g. SubRouter) can surface it to the account owner.
+func (s *Store) SetAccountAlert(ctx context.Context, accountID, alertCode, alertMessage string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT family_limits_json FROM hive_accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
+		return err
+	}
+	limits := make(map[string]string)
+	_ = json.Unmarshal([]byte(raw), &limits)
+
+	code := strings.TrimSpace(alertCode)
+	msg := strings.TrimSpace(alertMessage)
+	if len(msg) > 600 {
+		msg = msg[:600]
+	}
+	if code == "" {
+		if limits["meta:alert_code"] == "" && limits["meta:alert_message"] == "" {
+			return nil
+		}
+		delete(limits, "meta:alert_code")
+		delete(limits, "meta:alert_message")
+	} else {
+		if limits["meta:alert_code"] == code && limits["meta:alert_message"] == msg {
+			return nil
+		}
+		limits["meta:alert_code"] = code
+		limits["meta:alert_message"] = msg
+	}
+
+	encoded, _ := json.Marshal(limits)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE hive_accounts SET family_limits_json = ?, updated_at = ? WHERE id = ?`,
+		string(encoded), now, accountID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ClearFamilyCooldown removes the cooldown entry for a single model family (and clears any
 // account-level COOLDOWN/RESTING state) after a successful response or probe.
 // Returns true if any persisted cooldown state was actually cleared.
@@ -917,10 +964,13 @@ func (s *Store) ClearFamilyCooldown(ctx context.Context, accountID, family strin
 	_ = json.Unmarshal([]byte(raw), &limits)
 	_, hadFamily := limits[family]
 	hadGlobal := cooldownUntil != "" || status == string(hive.StatusCooldown) || status == string(hive.StatusResting)
-	if !hadFamily && !hadGlobal {
+	hadAlert := limits["meta:alert_code"] != "" || limits["meta:alert_message"] != ""
+	if !hadFamily && !hadGlobal && !hadAlert {
 		return false, nil
 	}
 	delete(limits, family)
+	delete(limits, "meta:alert_code")
+	delete(limits, "meta:alert_message")
 	encoded, _ := json.Marshal(limits)
 	nextStatus := status
 	if status == string(hive.StatusCooldown) || status == string(hive.StatusResting) {
@@ -986,6 +1036,7 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 			continue
 		}
 		changed := false
+		remainingCooldowns := 0
 		for fam, ts := range m {
 			if strings.HasPrefix(fam, "meta:") {
 				continue
@@ -993,7 +1044,13 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 			if t, perr := time.Parse(time.RFC3339, ts); perr != nil || !t.After(nowTime) {
 				delete(m, fam)
 				changed = true
+			} else {
+				remainingCooldowns++
 			}
+		}
+		if changed && remainingCooldowns == 0 {
+			delete(m, "meta:alert_code")
+			delete(m, "meta:alert_message")
 		}
 		if changed {
 			enc := "{}"

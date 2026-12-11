@@ -480,3 +480,63 @@ func TestMergeHiveQuotaReportPreservesMetaAcrossCooldownRecovery(t *testing.T) {
 		t.Fatalf("expected claude meta:extra_usage=1, got %s", cAcc.FamilyLimitsJSON)
 	}
 }
+
+func TestSetAccountAlertAndClearLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	id, err := identity.Generate(1, "America/New_York", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID:       "agy-alert-01",
+		Provider: provider.ProviderAgy,
+		Status:   hive.StatusReady,
+	}, id, "admin"); err != nil {
+		t.Fatalf("CreateHiveAccount: %v", err)
+	}
+
+	if err := st.SetAccountAlert(ctx, "agy-alert-01", "agy_license_invalid", "You do not have a valid license (#3501)"); err != nil {
+		t.Fatalf("SetAccountAlert: %v", err)
+	}
+	acc, err := st.GetHiveAccount(ctx, "agy-alert-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(acc.FamilyLimitsJSON, `"meta:alert_code":"agy_license_invalid"`) {
+		t.Fatalf("expected alert_code persisted, got %s", acc.FamilyLimitsJSON)
+	}
+
+	// Clearing alert explicitly removes both meta:alert_code and meta:alert_message.
+	if err := st.SetAccountAlert(ctx, "agy-alert-01", "", ""); err != nil {
+		t.Fatalf("clear SetAccountAlert: %v", err)
+	}
+	acc, err = st.GetHiveAccount(ctx, "agy-alert-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(acc.FamilyLimitsJSON, "meta:alert_code") || strings.Contains(acc.FamilyLimitsJSON, "meta:alert_message") {
+		t.Fatalf("expected alert cleared, got %s", acc.FamilyLimitsJSON)
+	}
+
+	// ClearFamilyCooldown also clears stale alert metadata.
+	if err := st.SetAccountAlert(ctx, "agy-alert-01", "agy_verification_required", "Please verify"); err != nil {
+		t.Fatalf("SetAccountAlert verify: %v", err)
+	}
+	cleared, err := st.ClearFamilyCooldown(ctx, "agy-alert-01", "gemini")
+	if err != nil || !cleared {
+		t.Fatalf("expected ClearFamilyCooldown to clear alert, cleared=%v err=%v", cleared, err)
+	}
+	acc, err = st.GetHiveAccount(ctx, "agy-alert-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(acc.FamilyLimitsJSON, "meta:alert_code") {
+		t.Fatalf("expected alert cleared by ClearFamilyCooldown, got %s", acc.FamilyLimitsJSON)
+	}
+}

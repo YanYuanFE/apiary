@@ -409,6 +409,36 @@ func agyExperimentsReady(homeDir, workDir string, logsBefore map[string]bool) bo
 	return false
 }
 
+// detectAgyLogRefusal scans newly created agy log files for this turn's workDir to catch
+// fatal startup refusals (e.g. PERMISSION_DENIED #3501 / verification required / auth expired)
+// that agy writes to cli.log even when the TUI screen stays on a blank/loading frame.
+func detectAgyLogRefusal(homeDir, workDir string, logsBefore map[string]bool) *agyScreenError {
+	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return nil
+	}
+	base := filepath.Base(workDir)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(logDir, name))
+		if err != nil {
+			continue
+		}
+		text := string(data)
+		if base != "" && !strings.Contains(text, base) {
+			continue
+		}
+		if se := detectAgyStartupRefusal(text); se != nil {
+			return se
+		}
+	}
+	return nil
+}
+
 func snapshotAgyLogs(homeDir string) map[string]bool {
 	out := make(map[string]bool)
 	entries, err := os.ReadDir(filepath.Join(homeDir, ".gemini", "antigravity-cli", "log"))

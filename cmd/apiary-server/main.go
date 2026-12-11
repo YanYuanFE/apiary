@@ -972,6 +972,11 @@ func main() {
 				eventBus.Broadcast("refresh")
 			}
 		},
+		OnAccountAlert: func(ctx context.Context, accountID, alertCode, alertMessage string) {
+			if err := st.SetAccountAlert(ctx, accountID, alertCode, alertMessage); err == nil {
+				eventBus.Broadcast("refresh")
+			}
+		},
 		OnQuotaUpdate: func(ctx context.Context, accountID string, rep *provider.UsageReport) {
 			if rep == nil {
 				return
@@ -1098,6 +1103,8 @@ func main() {
 				ParkedRequests   int      `json:"parked_requests"`
 				DiscoveredModels []string `json:"discovered_models"`
 				PlanType         string   `json:"plan_type,omitempty"`
+				AlertCode        string   `json:"alert_code,omitempty"`
+				AlertMessage     string   `json:"alert_message,omitempty"`
 			}
 			respItems := make([]hiveListItem, 0, len(items))
 			for _, it := range items {
@@ -1139,6 +1146,8 @@ func main() {
 					ParkedRequests:   prk,
 					DiscoveredModels: discovered,
 					PlanType:         planType,
+					AlertCode:        extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:alert_code"),
+					AlertMessage:     extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:alert_message"),
 				})
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"items": respItems})
@@ -1305,6 +1314,8 @@ func main() {
 				"discovered_models": discovered,
 				"auth_mode":         authpool.VolumeAuthMode(volDir),
 				"plan_type":         planType,
+				"alert_code":        extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_code"),
+				"alert_message":     extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_message"),
 			})
 			return
 		}

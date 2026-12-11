@@ -42,6 +42,12 @@ func TestClassifyForbidden(t *testing.T) {
 			want:    ForbiddenRestricted,
 		},
 		{
+			name:    "agy license invalid #3501",
+			errCode: "agy_license_invalid",
+			errMsg:  "You do not have a valid license of this product (#3501)",
+			want:    ForbiddenRestricted,
+		},
+		{
 			name:    "google tos disabled",
 			rawBody: `{"error":{"message":"This service has been disabled in this account for violation of Terms of Service."}}`,
 			want:    ForbiddenRestricted,

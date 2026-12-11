@@ -408,6 +408,7 @@ type Gateway struct {
 	OverloadMaxRounds     int           // default 1 (1 fast pool pass + at most 1 short patience round)
 	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
 	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
+	OnAccountAlert        func(ctx context.Context, accountID, alertCode, alertMessage string)
 	OnUnforbid            func(ctx context.Context, accountID, model string)
 	OnQuotaUpdate         func(ctx context.Context, accountID string, report *provider.UsageReport)
 
@@ -1342,8 +1343,22 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				} else if gw.OnUpstreamStatus != nil {
 					gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
 				}
+				if gw.OnAccountAlert != nil && (fClass == ForbiddenVerify || fClass == ForbiddenRestricted) {
+					alertCode := errCode
+					if alertCode == "" {
+						if fClass == ForbiddenVerify {
+							alertCode = "agy_verification_required"
+						} else {
+							alertCode = "agy_account_disabled"
+						}
+					}
+					gw.OnAccountAlert(acctCtx, seat.AccountID, alertCode, errMsg)
+				}
 			} else if gw.OnUpstreamStatus != nil && ((statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400) {
 				gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
+				if gw.OnAccountAlert != nil && statusForPolicy >= 200 && statusForPolicy < 300 {
+					gw.OnAccountAlert(acctCtx, seat.AccountID, "", "")
+				}
 			}
 		}
 		acctCancel()

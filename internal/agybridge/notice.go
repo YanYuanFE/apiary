@@ -26,6 +26,7 @@ var (
 	agyResetRe      = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
 	agyQuotaRe      = regexp.MustCompile(`(?i)(?:third-party quota reached|individual quota reached|quota reached|quota exceeded|quota_exhausted|resource_exhausted|model_capacity_exhausted|rate[ -]?limit|too many requests|code 429|http 429)`)
 	agyCreditsRe    = regexp.MustCompile(`(?i)ai credits balance is too low`)
+	agyLicenseRe    = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
 	agyDisabledRe   = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
 	agyVerifyRe     = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
 	agySafetyRe     = regexp.MustCompile(`(?i)blocked by content safety filters`)
@@ -181,6 +182,8 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 		return nil
 	}
 	switch {
+	case agyLicenseRe.MatchString(said):
+		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_license_invalid", Message: said}
 	case agyDisabledRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_account_disabled", Message: said}
 	case agySafetyRe.MatchString(said):
@@ -236,6 +239,45 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 			}
 			return &agyScreenError{Status: status, ErrType: errType, ErrCode: "agy_upstream_error", Message: said}
 		}
+		return nil
+	}
+}
+
+func extractMatchingLine(clean string, re *regexp.Regexp, fallback string) string {
+	for _, line := range strings.Split(clean, "\n") {
+		t := strings.Join(strings.Fields(line), " ")
+		if t != "" && re.MatchString(t) {
+			if len(t) > 400 {
+				return t[:400]
+			}
+			return t
+		}
+	}
+	return summarizePTYOutput(fallback)
+}
+
+// detectAgyStartupRefusal inspects agy's PTY screen or cli.log during startup (before `? for shortcuts`)
+// so fatal 403/401 refusals such as #3501 license errors or account verification prompts fail
+// fast in seconds instead of hanging 90s until agy_start_timeout.
+func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
+	if se := detectAgyScreenNotice(rawScreen); se != nil {
+		return se
+	}
+	clean := stripAgyANSI(rawScreen)
+	if clean == "" {
+		return nil
+	}
+	collapsed := strings.Join(strings.Fields(clean), " ")
+	switch {
+	case agyLicenseRe.MatchString(collapsed):
+		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_license_invalid", Message: extractMatchingLine(clean, agyLicenseRe, rawScreen)}
+	case agyDisabledRe.MatchString(collapsed):
+		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_account_disabled", Message: extractMatchingLine(clean, agyDisabledRe, rawScreen)}
+	case agyVerifyRe.MatchString(collapsed):
+		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_verification_required", Message: extractMatchingLine(clean, agyVerifyRe, rawScreen)}
+	case agyAuthRe.MatchString(collapsed):
+		return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: extractMatchingLine(clean, agyAuthRe, rawScreen)}
+	default:
 		return nil
 	}
 }

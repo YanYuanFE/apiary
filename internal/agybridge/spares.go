@@ -33,8 +33,9 @@ type agyLiveTerminal struct {
 	exitedCh    chan error
 	screenMu    *sync.Mutex
 	screenBuf   *strings.Builder
-	readyCh     chan struct{}
-	logsBefore  map[string]bool
+	readyCh      chan struct{}
+	bootNoticeCh chan *agyScreenError
+	logsBefore   map[string]bool
 	convID      string
 	dbPath      string
 	knownDBs    map[string]bool
@@ -329,8 +330,9 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		exitedCh:   make(chan error, 1),
 		screenMu:   &sync.Mutex{},
 		screenBuf:  &strings.Builder{},
-		readyCh:    make(chan struct{}, 1),
-		logsBefore: logsBefore,
+		readyCh:      make(chan struct{}, 1),
+		bootNoticeCh: make(chan *agyScreenError, 1),
+		logsBefore:   logsBefore,
 		convID:     convID,
 		dbPath:     dbPath,
 		knownDBs:   knownDBs,
@@ -371,6 +373,12 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 						case term.readyCh <- struct{}{}:
 						default:
 						}
+					} else if se := detectAgyStartupRefusal(cur); se != nil {
+						readySent = true
+						select {
+						case term.bootNoticeCh <- se:
+						default:
+						}
 					}
 				}
 			}
@@ -386,35 +394,85 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 	go func() {
 		defer close(term.bootDone)
 		defer cancelBoot()
-		select {
-		case <-term.readyCh:
-		case <-term.exitedCh:
-			term.screenMu.Lock()
-			snippet := summarizePTYOutput(term.screenBuf.String())
-			term.screenMu.Unlock()
-			msg := "agy exited before showing prompt"
-			if snippet != "" {
-				msg += ": " + snippet
+		logPoll := time.NewTicker(500 * time.Millisecond)
+		defer logPoll.Stop()
+		for {
+			select {
+			case <-term.readyCh:
+				goto ready
+			case se := <-term.bootNoticeCh:
+				term.bootStatus = se.Status
+				term.bootErrCode = se.ErrCode
+				term.bootErr = fmt.Errorf("%s", se.Message)
+				term.cleanup()
+				return
+			case <-logPoll.C:
+				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
+			case <-term.exitedCh:
+				term.screenMu.Lock()
+				raw := term.screenBuf.String()
+				term.screenMu.Unlock()
+				if se := detectAgyStartupRefusal(raw); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
+				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
+				snippet := summarizePTYOutput(raw)
+				msg := "agy exited before showing prompt"
+				if snippet != "" {
+					msg += ": " + snippet
+				}
+				term.bootStatus = 502
+				term.bootErrCode = "agy_exited_early"
+				term.bootErr = fmt.Errorf("%s", msg)
+				term.cleanup()
+				return
+			case <-bootCtx.Done():
+				term.screenMu.Lock()
+				raw := term.screenBuf.String()
+				term.screenMu.Unlock()
+				if se := detectAgyStartupRefusal(raw); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
+				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
+					term.bootStatus = se.Status
+					term.bootErrCode = se.ErrCode
+					term.bootErr = fmt.Errorf("%s", se.Message)
+					term.cleanup()
+					return
+				}
+				snippet := summarizePTYOutput(raw)
+				msg := "timed out waiting for agy TUI prompt"
+				if snippet != "" {
+					msg += ": " + snippet
+				}
+				term.bootStatus = 504
+				term.bootErrCode = "agy_start_timeout"
+				term.bootErr = fmt.Errorf("%s", msg)
+				term.cleanup()
+				return
 			}
-			term.bootStatus = 502
-			term.bootErrCode = "agy_exited_early"
-			term.bootErr = fmt.Errorf("%s", msg)
-			term.cleanup()
-			return
-		case <-bootCtx.Done():
-			term.screenMu.Lock()
-			snippet := summarizePTYOutput(term.screenBuf.String())
-			term.screenMu.Unlock()
-			msg := "timed out waiting for agy TUI prompt"
-			if snippet != "" {
-				msg += ": " + snippet
-			}
-			term.bootStatus = 504
-			term.bootErrCode = "agy_start_timeout"
-			term.bootErr = fmt.Errorf("%s", msg)
-			term.cleanup()
-			return
 		}
+	ready:
 
 		if len(term.logsBefore) > 0 {
 			settleDeadline := time.Now().Add(3 * time.Second)
