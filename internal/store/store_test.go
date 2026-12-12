@@ -539,4 +539,19 @@ func TestSetAccountAlertAndClearLifecycle(t *testing.T) {
 	if strings.Contains(acc.FamilyLimitsJSON, "meta:alert_code") {
 		t.Fatalf("expected alert cleared by ClearFamilyCooldown, got %s", acc.FamilyLimitsJSON)
 	}
+
+	// FindDuplicateHiveByEmail matches same provider case-insensitively, ignores self & cross-provider.
+	if err := st.SetHiveEmail(ctx, "agy-alert-01", "User@Example.com"); err != nil {
+		t.Fatal(err)
+	}
+	dup, err := st.FindDuplicateHiveByEmail(ctx, provider.ProviderAgy, "  user@example.com ", "agy-other")
+	if err != nil || dup == nil || dup.ID != "agy-alert-01" {
+		t.Fatalf("expected duplicate agy-alert-01, got dup=%+v err=%v", dup, err)
+	}
+	if self, err := st.FindDuplicateHiveByEmail(ctx, provider.ProviderAgy, "user@example.com", "agy-alert-01"); err != nil || self != nil {
+		t.Fatalf("expected self excluded, got %+v err=%v", self, err)
+	}
+	if cross, err := st.FindDuplicateHiveByEmail(ctx, provider.ProviderCodex, "user@example.com", "codex-1"); err != nil || cross != nil {
+		t.Fatalf("expected cross-provider allowed, got %+v err=%v", cross, err)
+	}
 }

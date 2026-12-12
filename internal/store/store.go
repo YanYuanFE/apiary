@@ -469,6 +469,35 @@ func (s *Store) SetHiveEmail(ctx context.Context, accountID, email string) error
 	return err
 }
 
+// FindDuplicateHiveByEmail returns another HiveAccount under the same provider that already owns email
+// (case-insensitive, excluding excludeID). Mirrors Magpie's single-holder invariant so two hives never
+// compete on the same OAuth refresh token and sign each other out.
+func (s *Store) FindDuplicateHiveByEmail(ctx context.Context, prov provider.ProviderName, email, excludeID string) (*HiveAccount, error) {
+	clean := strings.ToLower(strings.TrimSpace(email))
+	if clean == "" || !strings.Contains(clean, "@") || prov == "" {
+		return nil, nil
+	}
+	var a HiveAccount
+	var provStr, statusStr string
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT id, provider, group_id, label, email, status
+		FROM hive_accounts
+		WHERE provider = ? AND LOWER(TRIM(email)) = ? AND id <> ?
+		ORDER BY created_at ASC
+		LIMIT 1`,
+		string(prov), clean, strings.TrimSpace(excludeID),
+	).Scan(&a.ID, &provStr, &a.GroupID, &a.Label, &a.Email, &statusStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.Provider = provider.ProviderName(provStr)
+	a.Status = hive.Status(statusStr)
+	return &a, nil
+}
+
 // DeleteHiveAccount atomically removes a HiveAccount, its identities, and its auth_sessions
 // (while preserving historical usage_rollups, guard_events, and audit_logs) and records a delete audit entry.
 func (s *Store) DeleteHiveAccount(ctx context.Context, accountID, actor string) (*HiveAccount, error) {

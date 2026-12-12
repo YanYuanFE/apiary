@@ -153,6 +153,24 @@ func main() {
 	markHiveAuthReadyLocked := func(ctx context.Context, accountID, actor, detail string) {
 		markHiveAuthReadyInternal(ctx, accountID, actor, detail, true)
 	}
+	wipeHiveCredentials := func(prov provider.ProviderName, volDir string) {
+		if strings.TrimSpace(volDir) == "" {
+			return
+		}
+		switch prov {
+		case provider.ProviderCodex:
+			_ = os.Remove(codexbridge.AuthFilePath(volDir))
+			_ = os.Remove(filepath.Join(volDir, "auth.json"))
+		case provider.ProviderGrok:
+			_ = os.Remove(filepath.Join(volDir, "auth.json"))
+		case provider.ProviderAgy:
+			_ = os.Remove(filepath.Join(volDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+		default:
+			_ = os.Remove(filepath.Join(volDir, ".credentials.json"))
+			_ = os.Remove(filepath.Join(volDir, ".claude.json"))
+			provider.PurgeVolumeMemo(volDir)
+		}
+	}
 	lockAccountOp := func(accountID string) func() {
 		v, _ := accountOpLocks.LoadOrStore(accountID, &sync.Mutex{})
 		mu := v.(*sync.Mutex)
@@ -1545,6 +1563,15 @@ func main() {
 				}
 				provider.PurgeVolumeMemo(volDir)
 				if vm := provider.DiscoverClaudeVolume(volDir); vm.Email != "" {
+					if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, vm.Email, accountID); derr == nil && dup != nil {
+						wipeHiveCredentials(acc.Provider, volDir)
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", vm.Email, dup.ID),
+							"code":                "duplicate_account",
+							"existing_account_id": dup.ID,
+						})
+						return
+					}
 					_ = st.SetHiveEmail(r.Context(), accountID, vm.Email)
 				}
 				nextStatus := acc.Status
@@ -1586,6 +1613,17 @@ func main() {
 					}
 					provider.PurgeVolumeMemo(volDir)
 					vm := provider.DiscoverClaudeVolume(volDir)
+					if vm.Email != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, vm.Email, accountID); derr == nil && dup != nil {
+							wipeHiveCredentials(acc.Provider, volDir)
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", vm.Email, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
+					}
 					_ = st.SetHiveEmail(r.Context(), accountID, vm.Email)
 				}
 				provider.PurgeVolumeMemo(volDir)
@@ -2321,8 +2359,16 @@ func main() {
 							return
 						}
 						if creds.Email != "" {
+							if dup, derr := st.FindDuplicateHiveByEmail(context.Background(), provider.ProviderCodex, creds.Email, accountID); derr == nil && dup != nil {
+								wipeHiveCredentials(provider.ProviderCodex, volDir)
+								_ = st.SetAccountAlert(context.Background(), accountID, "duplicate_account", fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入", creds.Email, dup.ID))
+								log.Printf("codex device-auth %s rejected duplicate email %s (existing %s)", accountID, creds.Email, dup.ID)
+								eventBus.Broadcast("refresh")
+								return
+							}
 							_ = st.UpdateHiveEmailIfEmpty(context.Background(), accountID, creds.Email)
 						}
+						_ = st.SetAccountAlert(context.Background(), accountID, "", "")
 						markHiveAuthReady(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
 						eventBus.Broadcast("refresh")
 					}()
@@ -2371,8 +2417,16 @@ func main() {
 							return
 						}
 						if cred != nil && cred.Email != "" {
+							if dup, derr := st.FindDuplicateHiveByEmail(context.Background(), provider.ProviderGrok, cred.Email, accountID); derr == nil && dup != nil {
+								wipeHiveCredentials(provider.ProviderGrok, volDir)
+								_ = st.SetAccountAlert(context.Background(), accountID, "duplicate_account", fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入", cred.Email, dup.ID))
+								log.Printf("grok login %s rejected duplicate email %s (existing %s)", accountID, cred.Email, dup.ID)
+								eventBus.Broadcast("refresh")
+								return
+							}
 							_ = st.UpdateHiveEmailIfEmpty(context.Background(), accountID, cred.Email)
 						}
+						_ = st.SetAccountAlert(context.Background(), accountID, "", "")
 						markHiveAuthReady(context.Background(), accountID, "cli-login", `{"provider":"grok"}`)
 						eventBus.Broadcast("refresh")
 					}()
@@ -2456,6 +2510,22 @@ func main() {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 					return
 				}
+				if accObj, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && accObj != nil {
+					agyVol := resolveVolumeDir(*accObj)
+					if em := agybridge.ExtractEmailFromHome(agyVol); em != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), provider.ProviderAgy, em, accountID); derr == nil && dup != nil {
+							wipeHiveCredentials(provider.ProviderAgy, agyVol)
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", em, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
+						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, em)
+					}
+				}
+				_ = st.SetAccountAlert(r.Context(), accountID, "", "")
 				markHiveAuthReady(r.Context(), accountID, "cli-login", `{"provider":"agy"}`)
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "completed": true})
@@ -2495,6 +2565,16 @@ func main() {
 						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 						return
 					}
+					if creds.Email != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, creds.Email, accountID); derr == nil && dup != nil {
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", creds.Email, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
+					}
 					if err := atomicWrite(codexbridge.AuthFilePath(volDir), rawCreds); err != nil {
 						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 						return
@@ -2507,6 +2587,16 @@ func main() {
 					if err != nil {
 						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 						return
+					}
+					if cred.Email != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, cred.Email, accountID); derr == nil && dup != nil {
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", cred.Email, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
 					}
 					if err := atomicWrite(filepath.Join(volDir, "auth.json"), rawCreds); err != nil {
 						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2521,6 +2611,15 @@ func main() {
 						return
 					}
 					if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, em, accountID); derr == nil && dup != nil {
+							wipeHiveCredentials(acc.Provider, volDir)
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", em, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
 						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, em)
 					}
 				default:
