@@ -505,6 +505,9 @@ func main() {
 	}
 
 	go reconcileHives(bgCtx)
+	go func() {
+		_, _ = codexbridge.RefreshLatestCodexVersion(bgCtx)
+	}()
 
 	// Periodic cooldown recovery, netd/container reconciliation, and log pruning loop.
 	go func() {
@@ -517,6 +520,11 @@ func main() {
 				return
 			case <-ticker.C:
 				ticks++
+				if ticks%720 == 0 {
+					go func() {
+						_, _ = codexbridge.RefreshLatestCodexVersion(bgCtx)
+					}()
+				}
 				reconcileHives(bgCtx)
 				if n, err := st.RecoverExpiredCooldowns(bgCtx); err == nil && n > 0 {
 					loadTracker.Signal()

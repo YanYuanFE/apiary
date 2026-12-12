@@ -23,9 +23,110 @@ const (
 	DefaultIssuer       = "https://auth.openai.com"
 	DefaultCodexBase    = "https://chatgpt.com/backend-api/codex"
 	DefaultCodexClient  = "app_EMoamEEZ73f0CkXaXp7hrann"
-	DefaultCodexVersion = "0.169.1"
+	DefaultCodexVersion = "0.177.3"
+	codexNpmLatestURL   = "https://registry.npmjs.org/@openai/codex/latest"
 	refreshMargin       = 3 * time.Minute
 )
+
+var (
+	latestCodexVerMu sync.RWMutex
+	latestCodexVer   = DefaultCodexVersion
+)
+
+// LatestCodexVersion returns the highest known @openai/codex release version
+// (initialized to DefaultCodexVersion and periodically bumped via RefreshLatestCodexVersion).
+func LatestCodexVersion() string {
+	latestCodexVerMu.RLock()
+	v := latestCodexVer
+	latestCodexVerMu.RUnlock()
+	if strings.TrimSpace(v) == "" {
+		return DefaultCodexVersion
+	}
+	return v
+}
+
+// RefreshLatestCodexVersion queries npm for the latest @openai/codex version and monotonically
+// updates LatestCodexVersion if a valid higher semver X.Y.Z is published.
+func RefreshLatestCodexVersion(ctx context.Context) (string, error) {
+	return refreshLatestCodexVersionFrom(ctx, codexNpmLatestURL, nil)
+}
+
+func refreshLatestCodexVersionFrom(ctx context.Context, registryURL string, client *http.Client) (string, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, registryURL, nil)
+	if err != nil {
+		return LatestCodexVersion(), err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return LatestCodexVersion(), err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return LatestCodexVersion(), fmt.Errorf("npm registry HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil {
+		return LatestCodexVersion(), err
+	}
+	cand := strings.TrimSpace(payload.Version)
+	if !isStrictSemver(cand) {
+		return LatestCodexVersion(), fmt.Errorf("invalid codex version %q", cand)
+	}
+	latestCodexVerMu.Lock()
+	if compareSemver(cand, latestCodexVer) > 0 {
+		latestCodexVer = cand
+	}
+	cur := latestCodexVer
+	latestCodexVerMu.Unlock()
+	return cur, nil
+}
+
+func isStrictSemver(v string) bool {
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || len(p) > 6 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func compareSemver(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	for i := 0; i < 3; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va != vb {
+			if va > vb {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
 
 // ErrAuthExpired is wrapped when Codex OAuth credentials are permanently invalid
 // (missing refresh_token, 400/401 invalid_grant / refresh_token_reused / session ended).
@@ -75,9 +176,6 @@ func (c *Config) normalize() {
 	if strings.TrimSpace(c.ClientID) == "" {
 		c.ClientID = DefaultCodexClient
 	}
-	if strings.TrimSpace(c.CodexVersion) == "" {
-		c.CodexVersion = DefaultCodexVersion
-	}
 	if c.HTTPClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.IdleConnTimeout = 30 * time.Second
@@ -87,11 +185,18 @@ func (c *Config) normalize() {
 	}
 }
 
+func (c *Config) effectiveCodexVersion() string {
+	if v := strings.TrimSpace(c.CodexVersion); v != "" {
+		return v
+	}
+	return LatestCodexVersion()
+}
+
 // ApplyClientHeaders attaches the Codex CLI / Desktop originator and User-Agent headers
 // required by ChatGPT's backend (/codex/responses, /codex/models, /wham/usage, /oauth/token).
 func ApplyClientHeaders(h http.Header, version, clientKind string) {
 	if strings.TrimSpace(version) == "" {
-		version = DefaultCodexVersion
+		version = LatestCodexVersion()
 	}
 	arch := runtime.GOARCH
 	if arch == "amd64" {

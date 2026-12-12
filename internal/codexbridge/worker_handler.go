@@ -233,7 +233,8 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 			}
 			return nil, http.StatusBadGateway, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+h.cfg.CodexVersion, nil)
+		ver := h.cfg.effectiveCodexVersion()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+ver, nil)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -242,7 +243,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 			req.Header.Set("chatgpt-account-id", accountID)
 		}
 		req.Header.Set("Accept", "application/json")
-		ApplyClientHeaders(req.Header, h.cfg.CodexVersion, h.cfg.ClientKind)
+		ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
 
 		resp, err := h.cfg.HTTPClient.Do(req)
 		if err != nil {
@@ -743,7 +744,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, t
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
-	ver := h.cfg.CodexVersion
+	ver := h.cfg.effectiveCodexVersion()
 	if strings.TrimSpace(clientVer) != "" {
 		ver = strings.TrimSpace(clientVer)
 	}

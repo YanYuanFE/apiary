@@ -41,7 +41,7 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 			req.Header.Set("chatgpt-account-id", accountID)
 		}
 		req.Header.Set("Accept", "application/json")
-		ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+		ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
 		return cfg.HTTPClient.Do(req)
 	}
 

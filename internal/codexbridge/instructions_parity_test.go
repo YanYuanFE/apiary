@@ -159,6 +159,7 @@ func TestPrepareResponsesInstructionsMagpieParity(t *testing.T) {
 			"gpt-6-luna":         false,
 			"gpt-6.1-sol":        false,
 			"gpt-6.2-sol":        true,
+			"gpt-6.3-astra":      true,
 			"openai/gpt-6.2-sol": true,
 			"gpt-6.10":           true,
 			"gpt-7":              true,
