@@ -348,12 +348,16 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 	// before inspecting auth.json so we never spawn two concurrent CLI renewals on the same GROK_HOME.
 	for m.renewInFlight != nil {
 		ch := m.renewInFlight
+		fallback := m.lastGood
 		m.mu.Unlock()
 		waitTimer := time.NewTimer(renewCallerWait)
 		select {
 		case <-ch:
 			waitTimer.Stop()
 		case <-waitTimer.C:
+			if !forceRenew && fallback != nil && (fallback.ExpiresAt.IsZero() || fallback.ExpiresAt.After(time.Now())) {
+				return fallback, nil
+			}
 			return nil, errors.New("timed out waiting for in-flight grok credential renewal")
 		case <-ctx.Done():
 			waitTimer.Stop()
@@ -416,35 +420,68 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 	m.renewInFlight = inFlight
 
 	// Never hard-kill `grok models` on short caller cancel while it may be mid-refresh-token rotation:
-	// run on a detached 60s safety timeout while the caller waits at most min(ctx, 15s).
+	// run on a detached 60s safety timeout and commit all terminalAuth/backoff/lastGood state under m.mu
+	// BEFORE clearing renewInFlight and waking waiters.
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), renewSubprocessMax)
 	cmd := exec.CommandContext(bgCtx, m.cfg.GrokBin, "models")
 	cmd.Env = cleanGrokEnv(os.Environ(), m.cfg.VolumeDir, m.cfg.ProxyURL, extraEnv...)
 
-	type runRes struct {
-		out []byte
-		err error
+	type renewOutcome struct {
+		cred *Credential
+		err  error
 	}
-	resCh := make(chan runRes, 1)
+	resCh := make(chan renewOutcome, 1)
 	go func() {
 		defer bgCancel()
 		out, rerr := cmd.CombinedOutput()
-		resCh <- runRes{out: out, err: rerr}
+		manualLogin, selfHealing := inspectGrokUnifiedLog(m.cfg.VolumeDir, logOffset)
+
+		var outcome renewOutcome
 		m.mu.Lock()
+		switch {
+		case manualLogin:
+			m.terminalAuth = true
+			outcome.err = ErrAuthExpired
+		case rerr != nil || selfHealing:
+			m.recordRenewFailureLocked()
+			if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+				outcome.cred = cred
+			} else if rerr != nil {
+				outcome.err = fmt.Errorf("grok models renew failed: %w (%s)", rerr, strings.TrimSpace(string(out)))
+			} else {
+				outcome.err = errors.New("grok models reported transient self-healing refresh failure")
+			}
+		default:
+			fresh, readErr := ReadCredential(m.cfg.VolumeDir)
+			if readErr != nil {
+				m.recordRenewFailureLocked()
+				outcome.err = readErr
+			} else if forceRenew && ((rejectedKey != "" && fresh.Key == rejectedKey) || (cred != nil && fresh.Key == cred.Key)) {
+				m.recordRenewFailureLocked()
+				outcome.err = errors.New("grok models did not replace rejected credential")
+			} else {
+				m.lastGood = fresh
+				m.renewFailures = 0
+				m.renewBackoffTo = time.Time{}
+				m.terminalAuth = false
+				outcome.cred = fresh
+			}
+		}
 		if m.renewInFlight == inFlight {
 			m.renewInFlight = nil
 		}
 		close(inFlight)
 		m.mu.Unlock()
+		resCh <- outcome
 	}()
 
 	// Release lock while waiting so other callers can observe renewInFlight and wait cleanly.
 	m.mu.Unlock()
 	waitTimer := time.NewTimer(renewCallerWait)
-	var res runRes
+	var outcome renewOutcome
 	var waitErr error
 	select {
-	case res = <-resCh:
+	case outcome = <-resCh:
 		waitTimer.Stop()
 	case <-waitTimer.C:
 		waitErr = errors.New("timed out waiting for grok models credential renewal")
@@ -454,43 +491,12 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 	}
 	m.mu.Lock()
 	if waitErr != nil {
-		if !forceRenew && errors.Is(waitErr, context.Canceled) == false && cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+		if !forceRenew && !errors.Is(waitErr, context.Canceled) && cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
 		return nil, waitErr
 	}
-
-	manualLogin, selfHealing := inspectGrokUnifiedLog(m.cfg.VolumeDir, logOffset)
-	if manualLogin {
-		m.terminalAuth = true
-		return nil, ErrAuthExpired
-	}
-
-	if res.err != nil || selfHealing {
-		m.recordRenewFailureLocked()
-		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
-			return cred, nil
-		}
-		if res.err != nil {
-			return nil, fmt.Errorf("grok models renew failed: %w (%s)", res.err, strings.TrimSpace(string(res.out)))
-		}
-		return nil, errors.New("grok models reported transient self-healing refresh failure")
-	}
-
-	fresh, rerr := ReadCredential(m.cfg.VolumeDir)
-	if rerr != nil {
-		m.recordRenewFailureLocked()
-		return nil, rerr
-	}
-	if forceRenew && ((rejectedKey != "" && fresh.Key == rejectedKey) || (cred != nil && fresh.Key == cred.Key)) {
-		m.recordRenewFailureLocked()
-		return nil, errors.New("grok models did not replace rejected credential")
-	}
-	m.lastGood = fresh
-	m.renewFailures = 0
-	m.renewBackoffTo = time.Time{}
-	m.terminalAuth = false
-	return fresh, nil
+	return outcome.cred, outcome.err
 }
 
 func (m *AuthManager) recordRenewFailureLocked() {
