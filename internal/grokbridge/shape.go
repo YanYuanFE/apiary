@@ -5,10 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 const liteNamespace = "functions"
+
+var grokSafeIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,60}$`)
+
+var grokRequiredIDPrefix = map[string]string{
+	"custom_tool_call":   "ctc_",
+	"tool_search_call":   "tsc_",
+	"tool_search_output": "tso_",
+}
 
 // allowedGrokTools matches the exact tool types accepted by cli-chat-proxy.grok.com.
 var allowedGrokTools = map[string]bool{
@@ -35,19 +47,33 @@ func FlatName(namespace, name string) string {
 	return flat[:55] + "_" + hex.EncodeToString(sum[:4])
 }
 
-// ShapeResponsesBody normalizes an OpenAI Responses request body for Grok's backend:
+// ShapeResponsesBody normalizes an OpenAI Responses request body for Grok's backend.
+func ShapeResponsesBody(body []byte) []byte {
+	return ShapeResponsesBodyWithOptions(body, false)
+}
+
+// ShapeResponsesBodyWithOptions normalizes an OpenAI Responses request body for Grok's backend
+// (matching Magpie @magpie-community/opencode-grok-auth@0.2.16):
 //   - Filters unsupported tool types and strips `external_web_access` from web_search.
+//   - Optionally injects `{type: "x_search"}` when autoXSearch is enabled and tool_choice is empty/"auto".
 //   - Flattens `type: "namespace"` tools into top-level functions (`namespace__name`).
 //   - Folds top-level `anyOf`/`oneOf`/`allOf` in function parameters into a plain object root.
 //   - Drops `tool_choice` when no tools remain (avoids Grok 400).
+//   - Strips `"output.encrypted_content"` from `include` (deletes `include` if emptied).
+//   - Synthesizes deterministic `id` (`ctc_`/`tsc_`/`tso_`) for `custom_tool_call`/`tool_search_call`/`tool_search_output`.
 //   - Strips `"content": null` on `type: "reasoning"` input items.
 //   - Converts unsealed Codex `agent_message` items into plain user messages.
-func ShapeResponsesBody(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"tools"`)) &&
+func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
+	if !autoXSearch &&
+		!bytes.Contains(body, []byte(`"tools"`)) &&
 		!bytes.Contains(body, []byte(`"reasoning"`)) &&
 		!bytes.Contains(body, []byte(`"tool_choice"`)) &&
 		!bytes.Contains(body, []byte(`"namespace"`)) &&
-		!bytes.Contains(body, []byte(`"agent_message"`)) {
+		!bytes.Contains(body, []byte(`"agent_message"`)) &&
+		!bytes.Contains(body, []byte(`"include"`)) &&
+		!bytes.Contains(body, []byte(`"custom_tool_call"`)) &&
+		!bytes.Contains(body, []byte(`"tool_search_call"`)) &&
+		!bytes.Contains(body, []byte(`"tool_search_output"`)) {
 		return body
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -57,6 +83,26 @@ func ShapeResponsesBody(body []byte) []byte {
 		return body
 	}
 	dirty := false
+
+	// P0 #4: Grok rejects "output.encrypted_content" inside `include`.
+	if inc, ok := m["include"].([]any); ok {
+		keptInc := make([]any, 0, len(inc))
+		for _, v := range inc {
+			if s, ok := v.(string); ok && s == "output.encrypted_content" {
+				dirty = true
+				continue
+			}
+			keptInc = append(keptInc, v)
+		}
+		if len(keptInc) == 0 {
+			if len(inc) > 0 {
+				dirty = true
+			}
+			delete(m, "include")
+		} else if len(keptInc) != len(inc) {
+			m["include"] = keptInc
+		}
+	}
 
 	if tools, ok := m["tools"].([]any); ok {
 		kept := make([]any, 0, len(tools))
@@ -83,8 +129,15 @@ func ShapeResponsesBody(body []byte) []byte {
 			kept = append(kept, tm)
 		}
 		for _, t := range kept {
-			if tm, ok := t.(map[string]any); ok && tm["type"] == "function" {
-				if ps, ok := tm["parameters"].(map[string]any); ok && ObjectRoot(ps) {
+			tm, ok := t.(map[string]any)
+			if !ok || tm["type"] != "function" {
+				continue
+			}
+			if ps, ok := tm["parameters"].(map[string]any); ok && ObjectRoot(ps) {
+				dirty = true
+			}
+			if fn, ok := tm["function"].(map[string]any); ok {
+				if ps, ok := fn["parameters"].(map[string]any); ok && ObjectRoot(ps) {
 					dirty = true
 				}
 			}
@@ -101,6 +154,25 @@ func ShapeResponsesBody(body []byte) []byte {
 		}
 	}
 
+	// Optional auto x_search injection when tool_choice is empty or "auto" (Magpie x-search).
+	if autoXSearch {
+		tcStr, _ := m["tool_choice"].(string)
+		if m["tool_choice"] == nil || tcStr == "" || tcStr == "auto" {
+			tools, _ := m["tools"].([]any)
+			hasXSearch := false
+			for _, t := range tools {
+				if tm, ok := t.(map[string]any); ok && tm["type"] == "x_search" {
+					hasXSearch = true
+					break
+				}
+			}
+			if !hasXSearch {
+				m["tools"] = append(tools, map[string]any{"type": "x_search"})
+				dirty = true
+			}
+		}
+	}
+
 	if tools, _ := m["tools"].([]any); len(tools) == 0 {
 		if _, ok := m["tool_choice"]; ok {
 			delete(m, "tool_choice")
@@ -109,6 +181,14 @@ func ShapeResponsesBody(body []byte) []byte {
 	}
 
 	if input, ok := m["input"].([]any); ok {
+		usedIDs := map[string]bool{}
+		for _, it := range input {
+			if im, ok := it.(map[string]any); ok {
+				if id, _ := im["id"].(string); id != "" {
+					usedIDs[id] = true
+				}
+			}
+		}
 		for i, it := range input {
 			if msg, ok := convertAgentMessage(it); ok {
 				input[i], it = msg, msg
@@ -116,6 +196,9 @@ func ShapeResponsesBody(body []byte) []byte {
 			}
 			if im, ok := it.(map[string]any); ok {
 				if flattenCallName(im) {
+					dirty = true
+				}
+				if ensureGrokItemID(im, i, usedIDs) {
 					dirty = true
 				}
 				if im["type"] == "reasoning" {
@@ -136,6 +219,44 @@ func ShapeResponsesBody(body []byte) []byte {
 		return body
 	}
 	return b
+}
+
+// ensureGrokItemID fills missing `id` on custom_tool_call / tool_search_call / tool_search_output
+// input items (xAI Responses rejects missing `id` with HTTP 400, plugins#2150).
+func ensureGrokItemID(im map[string]any, idx int, used map[string]bool) bool {
+	ty, _ := im["type"].(string)
+	prefix, needed := grokRequiredIDPrefix[ty]
+	if !needed {
+		return false
+	}
+	if id, _ := im["id"].(string); strings.TrimSpace(id) != "" {
+		return false
+	}
+	callID, _ := im["call_id"].(string)
+	callID = strings.TrimSpace(callID)
+	var base string
+	if callID != "" && grokSafeIDRe.MatchString(callID) {
+		if strings.HasPrefix(callID, prefix) {
+			base = callID
+		} else {
+			base = prefix + callID
+		}
+		if len(base) > 64 {
+			sum := sha256.Sum256([]byte(ty + "\x00" + callID))
+			base = prefix + hex.EncodeToString(sum[:12])
+		}
+	} else {
+		raw, _ := json.Marshal(im)
+		sum := sha256.Sum256(append([]byte(fmt.Sprintf("%s:%d:", ty, idx)), raw...))
+		base = prefix + hex.EncodeToString(sum[:12])
+	}
+	cand := base
+	for n := 2; used[cand]; n++ {
+		cand = base + "_" + strconv.Itoa(n)
+	}
+	used[cand] = true
+	im["id"] = cand
+	return true
 }
 
 func flattenNamespace(ns map[string]any) []any {
@@ -285,8 +406,10 @@ func objectRootIn(root, ps map[string]any, depth int) bool {
 				continue
 			}
 			for k, v := range bp {
-				if _, exists := props[k]; !exists {
+				if existing, exists := props[k]; !exists {
 					props[k] = v
+				} else if !reflect.DeepEqual(existing, v) {
+					props[k] = mergePropSchemas(existing, v)
 				}
 			}
 			rs := map[string]bool{}
@@ -327,19 +450,51 @@ func objectRootIn(root, ps map[string]any, depth int) bool {
 	return true
 }
 
+func mergePropSchemas(a, b any) map[string]any {
+	var alts []any
+	if am, ok := a.(map[string]any); ok {
+		if existing, ok := am["anyOf"].([]any); ok && len(am) == 1 {
+			alts = append(alts, existing...)
+		} else {
+			alts = append(alts, a)
+		}
+	} else {
+		alts = append(alts, a)
+	}
+	for _, e := range alts {
+		if reflect.DeepEqual(e, b) {
+			return map[string]any{"anyOf": alts}
+		}
+	}
+	alts = append(alts, b)
+	return map[string]any{"anyOf": alts}
+}
+
 func resolveLocalRef(root map[string]any, raw any) map[string]any {
 	bm, ok := raw.(map[string]any)
 	if !ok {
 		return nil
 	}
 	ref, _ := bm["$ref"].(string)
-	if !strings.HasPrefix(ref, "#/$defs/") {
+	var containerKey, name string
+	switch {
+	case strings.HasPrefix(ref, "#/$defs/"):
+		containerKey = "$defs"
+		name = strings.TrimPrefix(ref, "#/$defs/")
+	case strings.HasPrefix(ref, "#/definitions/"):
+		containerKey = "definitions"
+		name = strings.TrimPrefix(ref, "#/definitions/")
+	default:
 		return bm
 	}
-	name := strings.TrimPrefix(ref, "#/$defs/")
-	defs, _ := root["$defs"].(map[string]any)
+	defs, _ := root[containerKey].(map[string]any)
 	if target, ok := defs[name].(map[string]any); ok {
-		return target
+		// Shallow-clone so unfolding nested anyOf/oneOf never mutates shared $defs/definitions.
+		clone := make(map[string]any, len(target))
+		for k, v := range target {
+			clone[k] = v
+		}
+		return clone
 	}
 	return bm
 }

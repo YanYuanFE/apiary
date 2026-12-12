@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,18 +24,29 @@ import (
 
 const (
 	DefaultGrokBase      = "https://cli-chat-proxy.grok.com/v1"
-	DefaultClientVersion = "1.0.92"
+	DefaultClientVersion = "1.0.106"
 	refreshMargin        = 5 * time.Minute
 	maxBinarySize        = 512 << 20
+	renewCallerWait      = 15 * time.Second
+	renewSubprocessMax   = 60 * time.Second
+	renewBackoffBase     = 60 * time.Second
+	renewBackoffCap      = time.Hour
 )
 
+// ErrAuthExpired indicates Grok OAuth refresh failed terminally (ManualLogin / invalid_grant)
+// and requires re-login via `grok login --device-auth`.
+var ErrAuthExpired = errors.New("grok authentication expired")
+
 var (
-	grokCLIBases  = []string{"https://x.ai/cli", "https://storage.googleapis.com/grok-build-public-artifacts/cli"}
-	grokVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$`)
-	unifiedBuild  = regexp.MustCompile(`(?i)^agent-host(?:-|$)`)
-	ansiStripRe   = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
-	linkRe        = regexp.MustCompile(`https://\S+`)
-	failedLineRe  = regexp.MustCompile(`(?i)\berror\b`)
+	grokCLIBases    = []string{"https://x.ai/cli", "https://storage.googleapis.com/grok-build-public-artifacts/cli"}
+	grokVersionRe   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$`)
+	grokSemverFind  = regexp.MustCompile(`\b([0-9]+\.[0-9]+\.[0-9]+)\b`)
+	unifiedBuild    = regexp.MustCompile(`(?i)^agent-host(?:-|$)`)
+	ansiStripRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	linkRe          = regexp.MustCompile(`https://\S+`)
+	failedLineRe    = regexp.MustCompile(`(?i)\berror\b`)
+	manualLoginRe   = regexp.MustCompile(`(?i)(?:Failed\(ManualLogin\)|invalid_grant|refresh token (?:is )?(?:invalid|expired|revoked))`)
+	selfHealingRe   = regexp.MustCompile(`(?i)Failed\(SelfHealing\)`)
 )
 
 // Credential mirrors Grok Build CLI's <GROK_HOME>/auth.json entry.
@@ -72,6 +85,7 @@ func (c *Config) normalize() {
 }
 
 // ParseCredentialJSON validates and parses raw Grok auth.json bytes in memory without touching disk.
+// Skips Grok Build 2 `cursor::` scopes (plugins#1910) which sort lexicographically before https://auth.x.ai::.
 func ParseCredentialJSON(b []byte) (*Credential, error) {
 	var all map[string]Credential
 	if err := json.Unmarshal(b, &all); err != nil {
@@ -79,6 +93,9 @@ func ParseCredentialJSON(b []byte) (*Credential, error) {
 	}
 	keys := make([]string, 0, len(all))
 	for k := range all {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "cursor::") {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -91,13 +108,135 @@ func ParseCredentialJSON(b []byte) (*Credential, error) {
 	return nil, errors.New("grok auth.json contains no active key")
 }
 
-// ReadCredential reads the active credential from <grokHome>/auth.json without mutating it.
+// ReadCredential reads the active credential from <grokHome>/auth.json with brief torn-read
+// retries (6 x 100ms, matching Magpie) in case `grok` is mid-write.
 func ReadCredential(grokHome string) (*Credential, error) {
-	b, err := os.ReadFile(filepath.Join(grokHome, "auth.json"))
-	if err != nil {
-		return nil, err
+	path := filepath.Join(grokHome, "auth.json")
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		cred, perr := ParseCredentialJSON(b)
+		if perr == nil {
+			return cred, nil
+		}
+		lastErr = perr
+		if attempt < 5 {
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
-	return ParseCredentialJSON(b)
+	return nil, lastErr
+}
+
+// cleanGrokEnv strips GROK_AUTH_* / GROK_HOME variables that would redirect `grok 1.0.62+`
+// away from our isolated per-account GROK_HOME (matching Magpie).
+func cleanGrokEnv(base []string, grokHome, proxyURL string, extra ...string) []string {
+	drop := map[string]bool{
+		"GROK_HOME":                       true,
+		"GROK_AUTH_PATH":                  true,
+		"GROK_AUTH_PROVIDER_COMMAND":      true,
+		"GROK_AUTH_EXPIRED":               true,
+		"GROK_AUTH_EARLY_INVALIDATION_SECS": true,
+	}
+	out := make([]string, 0, len(base)+len(extra)+8)
+	for _, kv := range base {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && drop[kv[:eq]] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GROK_HOME="+grokHome)
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		out = append(out,
+			"HTTP_PROXY="+p,
+			"HTTPS_PROXY="+p,
+			"ALL_PROXY="+p,
+			"http_proxy="+p,
+			"https_proxy="+p,
+			"all_proxy="+p,
+			"NO_PROXY=",
+			"no_proxy=",
+		)
+	}
+	out = append(out, extra...)
+	return out
+}
+
+// grokEarlyInvalidationSecs computes GROK_AUTH_EARLY_INVALIDATION_SECS when forcing a refresh
+// of an access token whose `expires_at` is still in the future (matching Magpie `early(c)`).
+func grokEarlyInvalidationSecs(cred *Credential, now time.Time) int {
+	if cred == nil || cred.ExpiresAt.IsZero() {
+		return 0
+	}
+	left := int(cred.ExpiresAt.Sub(now).Seconds())
+	if left <= 240 {
+		return 0
+	}
+	early := left + 60
+	// Cap below (exp - iat) - 30 when JWT iat is present so grok CLI accepts the threshold.
+	if iat, exp, ok := parseJWTIatExp(cred.Key); ok && exp > iat {
+		maxEarly := int(exp-iat) - 30
+		if maxEarly > 0 && early > maxEarly {
+			early = maxEarly
+		}
+	}
+	if early < 300 {
+		early = 300
+	}
+	return early
+}
+
+func parseJWTIatExp(tok string) (iat, exp int64, ok bool) {
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	var claims struct {
+		Iat int64 `json:"iat"`
+		Exp int64 `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil || claims.Iat <= 0 || claims.Exp <= 0 {
+		return 0, 0, false
+	}
+	return claims.Iat, claims.Exp, true
+}
+
+// inspectGrokUnifiedLog tails the new portion of <grokHome>/logs/unified.jsonl written during
+// `grok models` to distinguish terminal ManualLogin / invalid_grant from transient SelfHealing.
+func inspectGrokUnifiedLog(grokHome string, offsetBefore int64) (manualLogin bool, selfHealing bool) {
+	logPath := filepath.Join(grokHome, "logs", "unified.jsonl")
+	f, err := os.Open(logPath)
+	if err != nil {
+		return false, false
+	}
+	defer f.Close()
+	if offsetBefore > 0 {
+		_, _ = f.Seek(offsetBefore, io.SeekStart)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 256<<10))
+	if err != nil || len(data) == 0 {
+		return false, false
+	}
+	if manualLoginRe.Match(data) {
+		manualLogin = true
+	}
+	if selfHealingRe.Match(data) {
+		selfHealing = true
+	}
+	return manualLogin, selfHealing
+}
+
+func unifiedLogSize(grokHome string) int64 {
+	if fi, err := os.Stat(filepath.Join(grokHome, "logs", "unified.jsonl")); err == nil {
+		return fi.Size()
+	}
+	return 0
 }
 
 // IsUnifiedBuild reports whether binPath points to Grok's unified `agent-host` binary,
@@ -111,10 +250,19 @@ func IsUnifiedBuild(binPath string) bool {
 	return unifiedBuild.MatchString(name)
 }
 
-// AuthManager serializes credential reads and CLI-driven token renewals per Hive Pod.
+// AuthManager serializes credential reads, CLI-driven token renewals, backoff, and version detection per Hive Pod.
 type AuthManager struct {
 	cfg Config
 	mu  sync.Mutex
+
+	lastGood       *Credential
+	renewFailures  int
+	renewBackoffTo time.Time
+	terminalAuth   bool
+
+	verMu      sync.Mutex
+	verChecked time.Time
+	cachedVer  string
 }
 
 func NewAuthManager(cfg Config) *AuthManager {
@@ -122,15 +270,91 @@ func NewAuthManager(cfg Config) *AuthManager {
 	return &AuthManager{cfg: cfg}
 }
 
-// Credential returns the current Grok access key, renewing via `grok models` when within 5m of expiry.
+// ClientVersion returns the higher of the configured DefaultClientVersion and the staged
+// `grok --version` output (cached 10m, matching Magpie).
+func (m *AuthManager) ClientVersion(ctx context.Context) string {
+	m.verMu.Lock()
+	if m.cachedVer != "" && time.Since(m.verChecked) < 10*time.Minute {
+		v := m.cachedVer
+		m.verMu.Unlock()
+		return v
+	}
+	m.verMu.Unlock()
+
+	best := m.cfg.ClientVersion
+	if strings.TrimSpace(m.cfg.GrokBin) != "" {
+		vctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		out, err := exec.CommandContext(vctx, m.cfg.GrokBin, "--version").CombinedOutput()
+		cancel()
+		if err == nil {
+			if match := grokSemverFind.FindStringSubmatch(string(out)); len(match) == 2 {
+				if compareGrokSemver(match[1], best) > 0 {
+					best = match[1]
+				}
+			}
+		}
+	}
+
+	m.verMu.Lock()
+	m.cachedVer = best
+	m.verChecked = time.Now()
+	m.verMu.Unlock()
+	return best
+}
+
+func compareGrokSemver(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	for i := 0; i < 3; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va != vb {
+			if va > vb {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
+// Credential returns the current Grok access key, renewing via `grok models` when within 5m of expiry
+// or when forceRenew is true (passing GROK_AUTH_EARLY_INVALIDATION_SECS when token hasn't expired yet).
 func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credential, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	cred, err := ReadCredential(m.cfg.VolumeDir)
+	if err == nil && cred != nil {
+		// If auth.json was updated out-of-band (e.g. re-login), clear terminal/backoff flags.
+		if m.lastGood == nil || cred.Key != m.lastGood.Key {
+			m.terminalAuth = false
+			m.renewFailures = 0
+			m.renewBackoffTo = time.Time{}
+		}
+		m.lastGood = cred
+	} else if m.lastGood != nil && !forceRenew {
+		cred = m.lastGood
+		err = nil
+	}
+
 	needsRenew := forceRenew || err != nil || (!cred.ExpiresAt.IsZero() && time.Now().Add(refreshMargin).After(cred.ExpiresAt))
 	if !needsRenew {
 		return cred, nil
+	}
+	if m.terminalAuth {
+		return nil, ErrAuthExpired
+	}
+	if !forceRenew && time.Now().Before(m.renewBackoffTo) {
+		if cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+			return cred, nil
+		}
+		return nil, fmt.Errorf("grok renew backing off until %s", m.renewBackoffTo.UTC().Format(time.RFC3339))
 	}
 	if strings.TrimSpace(m.cfg.GrokBin) == "" {
 		if cred != nil && !forceRenew {
@@ -142,25 +366,91 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 		return nil, errors.New("staged grok binary is unified agent-host build which cannot renew auth.json; stage native grok 1.x")
 	}
 
-	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(rctx, m.cfg.GrokBin, "models")
-	env := append(os.Environ(), "GROK_HOME="+m.cfg.VolumeDir)
-	if p := strings.TrimSpace(m.cfg.ProxyURL); p != "" {
-		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+	var extraEnv []string
+	if forceRenew {
+		if early := grokEarlyInvalidationSecs(cred, time.Now()); early > 0 {
+			extraEnv = append(extraEnv, "GROK_AUTH_EARLY_INVALIDATION_SECS="+strconv.Itoa(early))
+		}
 	}
-	cmd.Env = env
-	if out, rerr := cmd.CombinedOutput(); rerr != nil {
+
+	logOffset := unifiedLogSize(m.cfg.VolumeDir)
+	// Never hard-kill `grok models` on short caller cancel while it may be mid-refresh-token rotation:
+	// run on a detached 60s safety timeout while the caller waits at most min(ctx, 15s).
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), renewSubprocessMax)
+	cmd := exec.CommandContext(bgCtx, m.cfg.GrokBin, "models")
+	cmd.Env = cleanGrokEnv(os.Environ(), m.cfg.VolumeDir, m.cfg.ProxyURL, extraEnv...)
+
+	type runRes struct {
+		out []byte
+		err error
+	}
+	resCh := make(chan runRes, 1)
+	go func() {
+		defer bgCancel()
+		out, rerr := cmd.CombinedOutput()
+		resCh <- runRes{out: out, err: rerr}
+	}()
+
+	waitTimer := time.NewTimer(renewCallerWait)
+	defer waitTimer.Stop()
+
+	var res runRes
+	select {
+	case res = <-resCh:
+	case <-waitTimer.C:
 		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
-		return nil, fmt.Errorf("grok models renew failed: %w (%s)", rerr, strings.TrimSpace(string(out)))
+		return nil, errors.New("timed out waiting for grok models credential renewal")
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return ReadCredential(m.cfg.VolumeDir)
+
+	manualLogin, _ := inspectGrokUnifiedLog(m.cfg.VolumeDir, logOffset)
+	if manualLogin {
+		m.terminalAuth = true
+		return nil, ErrAuthExpired
+	}
+
+	if res.err != nil {
+		m.recordRenewFailureLocked()
+		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+			return cred, nil
+		}
+		return nil, fmt.Errorf("grok models renew failed: %w (%s)", res.err, strings.TrimSpace(string(res.out)))
+	}
+
+	fresh, rerr := ReadCredential(m.cfg.VolumeDir)
+	if rerr != nil {
+		m.recordRenewFailureLocked()
+		return nil, rerr
+	}
+	if forceRenew && cred != nil && fresh.Key == cred.Key {
+		m.recordRenewFailureLocked()
+		return fresh, nil
+	}
+	m.lastGood = fresh
+	m.renewFailures = 0
+	m.renewBackoffTo = time.Time{}
+	m.terminalAuth = false
+	return fresh, nil
 }
 
-// StartCLILogin launches `grok login` inside an isolated GROK_HOME (routed through proxyURL when non-empty)
-// and extracts the OAuth/device URL.
+func (m *AuthManager) recordRenewFailureLocked() {
+	m.renewFailures++
+	shift := m.renewFailures - 1
+	if shift > 6 {
+		shift = 6
+	}
+	dur := renewBackoffBase << shift
+	if dur > renewBackoffCap {
+		dur = renewBackoffCap
+	}
+	m.renewBackoffTo = time.Now().Add(dur)
+}
+
+// StartCLILogin launches `grok login --device-auth` inside an isolated GROK_HOME (routed through proxyURL
+// when non-empty) and extracts the OAuth/device URL.
 func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (authURL string, waitFn func() (*Credential, error), err error) {
 	if strings.TrimSpace(grokBin) == "" {
 		return "", nil, errors.New("grok binary not configured")
@@ -168,21 +458,12 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 	if err := os.MkdirAll(grokHome, 0o700); err != nil {
 		return "", nil, err
 	}
-	cmd := exec.CommandContext(ctx, grokBin, "login")
-	env := append(os.Environ(), "GROK_HOME="+grokHome, "NO_COLOR=1")
-	if p := strings.TrimSpace(proxyURL); p != "" {
-		env = append(env,
-			"HTTP_PROXY="+p,
-			"HTTPS_PROXY="+p,
-			"ALL_PROXY="+p,
-			"http_proxy="+p,
-			"https_proxy="+p,
-			"all_proxy="+p,
-			"NO_PROXY=",
-			"no_proxy=",
-		)
+	cmd := exec.CommandContext(ctx, grokBin, "login", "--device-auth")
+	extra := []string{"NO_COLOR=1"}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		extra = append(extra, "BROWSER=true")
 	}
-	cmd.Env = env
+	cmd.Env = cleanGrokEnv(os.Environ(), grokHome, proxyURL, extra...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", nil, err

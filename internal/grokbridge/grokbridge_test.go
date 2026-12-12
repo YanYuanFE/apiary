@@ -173,3 +173,125 @@ func TestWorkerHandlerHeadersAndTransient401(t *testing.T) {
 		t.Fatalf("unexpected usage: %d %s", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestGrokMagpieParityP0AndP1(t *testing.T) {
+	// P0 #6: ParseCredentialJSON skips cursor:: scopes even though they sort before https://auth.x.ai::.
+	cred, err := ParseCredentialJSON([]byte(`{
+		"cursor::session": {"key": "bad-cursor-tok", "email": "cursor@example.com"},
+		"https://auth.x.ai::default": {"key": "good-grok-tok", "email": "grok@example.com"}
+	}`))
+	if err != nil || cred.Key != "good-grok-tok" {
+		t.Fatalf("expected cursor:: skipped, got cred=%+v err=%v", cred, err)
+	}
+
+	// P0 #2: grokEarlyInvalidationSecs computes early threshold for unexpired token.
+	early := grokEarlyInvalidationSecs(&Credential{
+		Key:       "tok",
+		ExpiresAt: time.Now().Add(20 * time.Minute),
+	}, time.Now())
+	if early < 1200 {
+		t.Fatalf("expected early invalidation >= 1200s for 20m remaining, got %d", early)
+	}
+
+	// P0 #4 & #5 & P1 #6 & #8: include stripping, item IDs, nested function.parameters + #/definitions/ + anyOf prop merge + autoXSearch.
+	shaped := ShapeResponsesBodyWithOptions([]byte(`{
+		"model": "grok-4.7",
+		"include": ["output.encrypted_content"],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "do_thing",
+				"parameters": {
+					"definitions": {
+						"A": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+						"B": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+					},
+					"anyOf": [{"$ref": "#/definitions/A"}, {"$ref": "#/definitions/B"}]
+				}
+			}
+		}],
+		"input": [
+			{"type": "custom_tool_call", "call_id": "call_99", "name": "apply_patch", "input": "diff"},
+			{"type": "tool_search_call", "call_id": "search_1"},
+			{"type": "tool_search_output", "call_id": "search_1", "output": "ok"}
+		]
+	}`), true)
+
+	var out map[string]any
+	if err := json.Unmarshal(shaped, &out); err != nil {
+		t.Fatalf("unmarshal shaped: %v", err)
+	}
+	if _, hasInc := out["include"]; hasInc {
+		t.Fatalf("expected emptied include deleted, got %v", out["include"])
+	}
+	tools := out["tools"].([]any)
+	if len(tools) != 2 || tools[1].(map[string]any)["type"] != "x_search" {
+		t.Fatalf("expected x_search injected alongside function tool, got %#v", tools)
+	}
+	fnParams := tools[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+	xProp := fnParams["properties"].(map[string]any)["x"].(map[string]any)
+	if alts, ok := xProp["anyOf"].([]any); !ok || len(alts) != 2 {
+		t.Fatalf("expected conflicting anyOf branch property merged into anyOf, got %#v", xProp)
+	}
+	input := out["input"].([]any)
+	if input[0].(map[string]any)["id"] != "ctc_call_99" ||
+		input[1].(map[string]any)["id"] != "tsc_search_1" ||
+		input[2].(map[string]any)["id"] != "tso_search_1" {
+		t.Fatalf("unexpected synthesized item IDs: %#v", input)
+	}
+
+	// P0 #1 & #3 & P1 #2: x-xai-token-auth header, @500k model rewrite + override headers, 429 Retry-After passthrough & virtual usage window.
+	var gotTokenAuth, gotOverride, gotCtxWin, gotBodyModel string
+	mode := "ok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTokenAuth = r.Header.Get("x-xai-token-auth")
+		if r.URL.Path == "/v1/billing" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"config":{"creditUsagePercent":0,"billingPeriodEnd":"2026-12-20T00:00:00Z"}}`))
+			return
+		}
+		if mode == "429" {
+			w.Header().Set("Retry-After", "120")
+			w.Header().Set("x-ratelimit-remaining", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		gotOverride = r.Header.Get("x-grok-model-override")
+		gotCtxWin = r.Header.Get("x-grok-context-window")
+		var bm map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&bm)
+		gotBodyModel, _ = bm["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
+	}))
+	defer srv.Close()
+
+	volDir := t.TempDir()
+	authJSON := `{"https://auth.x.ai::default":{"key":"tok_x","email":"u@example.com","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}}`
+	if err := os.WriteFile(filepath.Join(volDir, "auth.json"), []byte(authJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewWorkerHandler(Config{VolumeDir: volDir, BaseURL: srv.URL + "/v1", HTTPClient: srv.Client()})
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"grok-4.7@500k","input":"hi"}`)))
+	if rec.Code != http.StatusOK || gotTokenAuth != "xai-grok-cli" || gotOverride != "grok-4.7" || gotCtxWin != "500000" || gotBodyModel != "grok-4.7" {
+		t.Fatalf("unexpected @500k handling: code=%d tokenAuth=%q override=%q win=%q bodyModel=%q", rec.Code, gotTokenAuth, gotOverride, gotCtxWin, gotBodyModel)
+	}
+
+	mode = "429"
+	rec429 := httptest.NewRecorder()
+	mux.ServeHTTP(rec429, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"grok-4.7","input":"hi"}`)))
+	if rec429.Code != http.StatusTooManyRequests || rec429.Header().Get("Retry-After") != "120" || rec429.Header().Get("x-ratelimit-remaining") != "0" {
+		t.Fatalf("expected 429 headers forwarded, got code=%d ra=%q rl=%q", rec429.Code, rec429.Header().Get("Retry-After"), rec429.Header().Get("x-ratelimit-remaining"))
+	}
+
+	recUsage := httptest.NewRecorder()
+	mux.ServeHTTP(recUsage, httptest.NewRequest(http.MethodGet, "/_internal/usage", nil))
+	if recUsage.Code != http.StatusOK || !strings.Contains(recUsage.Body.String(), `"quota_5h_used_pct":100`) {
+		t.Fatalf("expected virtual 100%% rate-limit window after 429, got %d %s", recUsage.Code, recUsage.Body.String())
+	}
+}

@@ -180,12 +180,7 @@ func ModelPool(prov ProviderName, model string) string {
 		}
 		return "gpt"
 	case ProviderGrok:
-		if strings.Contains(low, "code") {
-			return "grok-code"
-		}
-		if strings.Contains(low, "fast") || strings.Contains(low, "mini") {
-			return "grok-fast"
-		}
+		// SuperGrok / X Premium+ bills all models from one shared credit pool (/v1/billing?format=credits).
 		return "grok"
 	default:
 		return ModelFamily(model)
