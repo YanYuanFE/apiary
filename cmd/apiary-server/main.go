@@ -2018,9 +2018,10 @@ func main() {
 			}
 			defer mresp.Body.Close()
 			var parsed struct {
-				Models []provider.ModelOption `json:"models"`
-				Source string                 `json:"source"`
-				Error  string                 `json:"error"`
+				Models    []provider.ModelOption `json:"models"`
+				Source    string                 `json:"source"`
+				Error     string                 `json:"error"`
+				ErrorCode string                 `json:"error_code"`
 			}
 			derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed)
 			if mresp.StatusCode == http.StatusUnauthorized {
@@ -2032,6 +2033,30 @@ func main() {
 					"source":   "error",
 					"error":    parsed.Error,
 					"models":   []provider.ModelOption{},
+				})
+				return
+			}
+			if mresp.StatusCode == http.StatusForbidden {
+				cls := gateway.ClassifyForbidden(parsed.ErrorCode, parsed.Error, "")
+				if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
+					alertCode := strings.TrimSpace(parsed.ErrorCode)
+					if alertCode == "" {
+						if cls == gateway.ForbiddenVerify {
+							alertCode = "agy_verification_required"
+						} else {
+							alertCode = "account_restricted"
+						}
+					}
+					_ = st.SetAccountAlert(r.Context(), accountID, alertCode, parsed.Error)
+					eventBus.Broadcast("refresh")
+				}
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"id":         accountID,
+					"provider":   acc.Provider,
+					"source":     "error",
+					"error":      parsed.Error,
+					"error_code": parsed.ErrorCode,
+					"models":     []provider.ModelOption{},
 				})
 				return
 			}

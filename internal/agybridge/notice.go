@@ -26,10 +26,13 @@ var (
 	agyResetRe      = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
 	agyQuotaRe      = regexp.MustCompile(`(?i)(?:third-party quota reached|individual quota reached|quota reached|quota exceeded|quota_exhausted|resource_exhausted|model_capacity_exhausted|rate[ -]?limit|too many requests|code 429|http 429)`)
 	agyCreditsRe    = regexp.MustCompile(`(?i)ai credits balance is too low`)
-	agyLicenseRe    = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
-	agyDisabledRe   = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
-	agyVerifyRe     = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
-	agySafetyRe     = regexp.MustCompile(`(?i)blocked by content safety filters`)
+	agyLicenseRe     = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
+	agyDisabledRe    = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
+	agyVerifyRe      = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
+	agyEligibilityRe = regexp.MustCompile(`(?i)(?:eligibility check failed|not eligible|unsupported (?:country|region)|does not support google tos|not currently available in your location)`)
+	agyNetworkErrRe  = regexp.MustCompile(`(?i)\b(?:eof|timeout|timed out|deadline exceeded|no such host|connection (?:refused|reset)|network|proxy|tls|ssl|certificate)\b`)
+	agyGlogLineRe    = regexp.MustCompile(`^\s*[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]`)
+	agySafetyRe      = regexp.MustCompile(`(?i)blocked by content safety filters`)
 	agyBusyRe       = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
 	agyAuthRe       = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
 	agyStatusLineRe = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
@@ -200,6 +203,8 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 		return &agyScreenError{Status: http.StatusTooManyRequests, ErrType: "rate_limit_error", ErrCode: "agy_credits_low", Message: said}
 	case agyVerifyRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_verification_required", Message: said}
+	case agyEligibilityRe.MatchString(said) && !agyNetworkErrRe.MatchString(said):
+		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_not_eligible", Message: said}
 	case agyBusyRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusServiceUnavailable, ErrType: "overloaded_error", ErrCode: "agy_overloaded", Message: said}
 	case agyAuthRe.MatchString(said):
@@ -256,9 +261,21 @@ func extractMatchingLine(clean string, re *regexp.Regexp, fallback string) strin
 	return summarizePTYOutput(fallback)
 }
 
+func stripAgyGlogDiagnostics(clean string) string {
+	lines := strings.Split(clean, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if agyGlogLineRe.MatchString(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
 // detectAgyStartupRefusal inspects agy's PTY screen or cli.log during startup (before `? for shortcuts`)
-// so fatal 403/401 refusals such as #3501 license errors or account verification prompts fail
-// fast in seconds instead of hanging 90s until agy_start_timeout.
+// so fatal 403/401 refusals such as #3501 license errors, region/eligibility refusals, or account
+// verification prompts fail fast in seconds instead of hanging 90s until agy_start_timeout.
 func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
 	if se := detectAgyScreenNotice(rawScreen); se != nil {
 		return se
@@ -278,6 +295,13 @@ func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
 	case agyAuthRe.MatchString(collapsed):
 		return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: extractMatchingLine(clean, agyAuthRe, rawScreen)}
 	default:
+		// Mirror Magpie agy-tui's agyRefusal: strip glog diagnostic lines before
+		// classifying generic eligibility/region refusals, and ignore network errors.
+		withoutDiag := stripAgyGlogDiagnostics(clean)
+		withoutDiagCollapsed := strings.Join(strings.Fields(withoutDiag), " ")
+		if agyEligibilityRe.MatchString(withoutDiagCollapsed) && !agyNetworkErrRe.MatchString(withoutDiagCollapsed) {
+			return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_not_eligible", Message: extractMatchingLine(withoutDiag, agyEligibilityRe, rawScreen)}
+		}
 		return nil
 	}
 }

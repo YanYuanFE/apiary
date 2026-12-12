@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -540,5 +541,52 @@ func TestDetectAgyStartupRefusalAndLogRefusal(t *testing.T) {
 	got := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-123", before)
 	if got == nil || got.Status != 403 || got.ErrCode != "agy_license_invalid" {
 		t.Fatalf("expected log refusal 403 agy_license_invalid, got %+v", got)
+	}
+}
+
+func TestDetectAgyEligibilityRefusalAndModelsFastFail(t *testing.T) {
+	// Region / eligibility refusal matches Magpie's ELIGIBILITY pattern.
+	se := detectAgyStartupRefusal("Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.\n")
+	if se == nil || se.Status != 403 || se.ErrCode != "agy_not_eligible" {
+		t.Fatalf("expected 403 agy_not_eligible, got %+v", se)
+	}
+	if !strings.Contains(se.Message, "not currently available in your location") {
+		t.Fatalf("unexpected message: %q", se.Message)
+	}
+
+	// Transient network failures during eligibility check must NOT be classified as permanent refusal.
+	if netErr := detectAgyStartupRefusal("Error: Eligibility check failed: Post https://cloudcode-pa.googleapis.com: EOF\n"); netErr != nil {
+		t.Fatalf("network EOF must not be classified as refusal, got %+v", netErr)
+	}
+
+	// Glog diagnostic lines are stripped before eligibility classification.
+	if diag := detectAgyStartupRefusal("W1212 08:00:00.123456 12345 cache.go:42] Eligibility check failed: not eligible\n"); diag != nil {
+		t.Fatalf("glog diagnostic line must be ignored, got %+v", diag)
+	}
+
+	// handleModels returns HTTP 403 + error_code + empty models on eligibility refusal (no fake builtin models).
+	home := t.TempDir()
+	fakeBin := filepath.Join(t.TempDir(), "agy")
+	script := "#!/bin/sh\necho 'Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := NewWorkerHandler(Config{HomeDir: home, AgyBin: fakeBin})
+	rec := httptest.NewRecorder()
+	h.handleModels(rec, httptest.NewRequest(http.MethodGet, "/_internal/models?refresh=1", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("handleModels status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Source    string `json:"source"`
+		Error     string `json:"error"`
+		ErrorCode string `json:"error_code"`
+		Models    []any  `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Source != "error" || resp.ErrorCode != "agy_not_eligible" || len(resp.Models) != 0 {
+		t.Fatalf("unexpected handleModels response: %+v", resp)
 	}
 }

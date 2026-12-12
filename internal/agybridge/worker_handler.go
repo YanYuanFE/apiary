@@ -1,6 +1,7 @@
 package agybridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -439,24 +440,48 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	mctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(mctx, h.cfg.AgyBin, "--settings", `{"modelProvider":""}`, "models")
 	env := AgyEnv(h.cfg.HomeDir, os.Environ())
 	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
 		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 	}
-	cmd.Env = env
-	outBytes, err := cmd.Output()
+	runModels := func(args ...string) (string, string, error) {
+		cmd := exec.CommandContext(mctx, h.cfg.AgyBin, args...)
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+	outStr, errStr, err := runModels("--settings", `{"modelProvider":""}`, "models")
 	if err != nil {
 		// Retry plain `agy models` in case an older build doesn't accept --settings before subcommand.
-		cmd2 := exec.CommandContext(mctx, h.cfg.AgyBin, "models")
-		cmd2.Env = env
-		outBytes, err = cmd2.Output()
+		if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
+			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+		}
+		outStr, errStr, err = runModels("models")
 		if err != nil {
+			if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
+				return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+			}
+			detail := strings.TrimSpace(errStr)
+			if detail == "" {
+				detail = strings.TrimSpace(outStr)
+			}
+			if detail != "" {
+				if len(detail) > 400 {
+					detail = detail[len(detail)-400:]
+				}
+				return nil, fmt.Errorf("agy models failed: %w (%s)", err, detail)
+			}
 			return nil, fmt.Errorf("agy models failed: %w", err)
 		}
 	}
-	rawModels := parseAgyModelsOutput(string(outBytes))
+	rawModels := parseAgyModelsOutput(outStr)
 	if len(rawModels) == 0 {
+		if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
+			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+		}
 		return nil, fmt.Errorf("agy models returned no models for this account")
 	}
 	models, routes := foldAgyModels(rawModels)
@@ -478,6 +503,19 @@ func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
 	models, err := h.fetchModels(r.Context(), forceRefresh)
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		var refusal *UsageRefusalError
+		if errors.As(err, &refusal) {
+			w.WriteHeader(refusal.Status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models":     []provider.ModelOption{},
+				"source":     "error",
+				"error":      refusal.Message,
+				"error_code": refusal.ErrCode,
+			})
+			return
+		}
+	}
 	if err != nil || len(models) == 0 {
 		errMsg := ""
 		if err != nil {

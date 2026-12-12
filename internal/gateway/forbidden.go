@@ -37,7 +37,8 @@ var (
 		`oauth authentication is currently not allowed for this organization|` +
 		`account can(?:'|` + "\u2019" + `|no)t receive (?:replies|responses) from claude|` +
 		`deactivated_workspace|` +
-		`account has been (?:suspended|banned|disabled)`)
+		`account has been (?:suspended|banned|disabled)|` +
+		`eligibility check failed|not eligible for antigravity|not currently available in your location`)
 )
 
 // ClassifyForbidden inspects the error code, message, and raw upstream body of an HTTP 403
@@ -47,7 +48,7 @@ func ClassifyForbidden(errCode, errMsg, rawBody string) ForbiddenClass {
 	switch code {
 	case "agy_verification_required":
 		return ForbiddenVerify
-	case "agy_account_disabled", "agy_license_invalid", "deactivated_workspace":
+	case "agy_account_disabled", "agy_license_invalid", "agy_not_eligible", "deactivated_workspace":
 		return ForbiddenRestricted
 	}
 	combined := strings.TrimSpace(errMsg + " " + rawBody)
