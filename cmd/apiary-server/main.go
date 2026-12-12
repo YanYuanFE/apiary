@@ -1241,6 +1241,16 @@ func main() {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid hive id: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"})
 				return
 			}
+			if em := strings.TrimSpace(req.Email); strings.Contains(em, "@") {
+				if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), req.Provider, em, req.ID); derr == nil && dup != nil {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", em, dup.ID),
+						"code":                "duplicate_account",
+						"existing_account_id": dup.ID,
+					})
+					return
+				}
+			}
 			if strings.TrimSpace(req.Label) == "" {
 				req.Label = req.ID
 			}
