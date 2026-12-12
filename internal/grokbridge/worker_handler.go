@@ -22,7 +22,7 @@ import (
 
 var (
 	turnedAwayRe   = regexp.MustCompile(`(?i)invalid or expired credentials`)
-	grokCutErrRe   = regexp.MustCompile(`(?i)(?:unexpected eof|eof|connection reset|broken pipe|http2:.*stream|tls:.*closed|read:.*reset)`)
+	grokCutErrRe   = regexp.MustCompile(`(?i)(?:unexpected eof|eof|connection reset|connection refused|broken pipe|i/o timeout|use of closed network connection|internal_error|http2:.*stream|tls:.*closed|read:.*reset)`)
 	grokWindowRe   = regexp.MustCompile(`^([0-9]+)(k|m)?$`)
 )
 
@@ -96,8 +96,8 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	}
 	h.modelsMu.Unlock()
 
-	doFetch := func(forceRenew bool) (int, []byte, *Credential, error) {
-		cred, err := h.auth.Credential(ctx, forceRenew)
+	doFetch := func(forceRenew bool, rejectedKey string) (int, []byte, *Credential, error) {
+		cred, err := h.auth.CredentialWithRejected(ctx, forceRenew, rejectedKey)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -116,7 +116,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		return resp.StatusCode, body, cred, nil
 	}
 
-	status, body, cred, err := doFetch(false)
+	status, body, cred, err := doFetch(false, "")
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,11 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		if !turnedAwayRe.Match(body) && cred != nil && !cred.ExpiresAt.IsZero() && time.Until(cred.ExpiresAt) > 0 {
 			return nil, fmt.Errorf("grok models transient 401: %s", strings.TrimSpace(string(body)))
 		}
-		status, body, _, err = doFetch(true)
+		rej := ""
+		if cred != nil {
+			rej = cred.Key
+		}
+		status, body, _, err = doFetch(true, rej)
 		if err != nil {
 			return nil, err
 		}
@@ -208,41 +212,52 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	doUsage := func(forceRenew bool) (int, []byte, error) {
-		cred, err := h.auth.Credential(r.Context(), forceRenew)
+	doUsage := func(forceRenew bool, rejectedKey string) (int, []byte, *Credential, bool, error) {
+		cred, err := h.auth.CredentialWithRejected(r.Context(), forceRenew, rejectedKey)
 		if err != nil {
-			return http.StatusUnauthorized, nil, err
+			return http.StatusUnauthorized, nil, nil, true, err
 		}
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.cfg.BaseURL+"/billing?format=credits", nil)
 		if err != nil {
-			return http.StatusInternalServerError, nil, err
+			return http.StatusInternalServerError, nil, cred, false, err
 		}
 		h.applyHeaders(r.Context(), req.Header, cred.Key, "", "", "", false, nil)
 		req.Header.Set("Accept", "application/json")
 		resp, err := h.cfg.HTTPClient.Do(req)
 		if err != nil {
-			return http.StatusBadGateway, nil, err
+			return http.StatusBadGateway, nil, cred, false, err
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return resp.StatusCode, body, nil
+		return resp.StatusCode, body, cred, false, nil
 	}
 
-	status, body, err := doUsage(false)
+	status, body, cred, isAuthErr, err := doUsage(false, "")
 	if err != nil {
-		code := "grok_usage_upstream_error"
-		errType := "api_error"
-		if status == http.StatusUnauthorized {
-			code = "grok_auth_error"
-			errType = "authentication_error"
+		if isAuthErr {
+			writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_error", err.Error())
+		} else {
+			writeErr(w, status, "api_error", "grok_usage_upstream_error", err.Error())
 		}
-		writeErr(w, status, errType, code, err.Error())
 		return
 	}
 	if status == http.StatusUnauthorized {
-		status, body, err = doUsage(true)
+		if !turnedAwayRe.Match(body) && cred != nil && !cred.ExpiresAt.IsZero() && time.Until(cred.ExpiresAt) > 0 {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_transient_401", strings.TrimSpace(string(body)))
+			return
+		}
+		rej := ""
+		if cred != nil {
+			rej = cred.Key
+		}
+		status, body, _, isAuthErr, err = doUsage(true, rej)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", err.Error())
+			if isAuthErr {
+				writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", err.Error())
+			} else {
+				writeErr(w, http.StatusBadGateway, "api_error", "grok_usage_upstream_error", err.Error())
+			}
 			return
 		}
 	}
@@ -378,21 +393,42 @@ func rewriteGrokModelInBody(body []byte, baseModel string) []byte {
 	return body
 }
 
+func (h *WorkerHandler) clearRateLimit() {
+	h.rlMu.Lock()
+	h.rateLimitedUntil = time.Time{}
+	h.rlMu.Unlock()
+}
+
 func (h *WorkerHandler) recordRateLimit(hdr http.Header) {
 	dur := 5 * time.Minute
+	now := time.Now()
 	if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
 		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
 			dur = time.Duration(secs) * time.Second
-		} else if t, err := http.ParseTime(ra); err == nil && t.After(time.Now()) {
-			dur = time.Until(t)
+		} else if t, err := http.ParseTime(ra); err == nil && t.After(now) {
+			dur = t.Sub(now)
 		}
 	} else if reset := strings.TrimSpace(hdr.Get("x-ratelimit-reset")); reset != "" {
-		if ts, err := strconv.ParseInt(reset, 10, 64); err == nil && ts > time.Now().Unix() {
-			dur = time.Until(time.Unix(ts, 0))
+		if ts, err := strconv.ParseInt(reset, 10, 64); err == nil && ts > 0 {
+			switch {
+			case ts > 1_000_000_000_000: // epoch milliseconds
+				if t := time.UnixMilli(ts); t.After(now) {
+					dur = t.Sub(now)
+				}
+			case ts > 1_000_000_000: // epoch seconds
+				if t := time.Unix(ts, 0); t.After(now) {
+					dur = t.Sub(now)
+				}
+			default: // relative seconds
+				dur = time.Duration(ts) * time.Second
+			}
 		}
 	}
+	if dur > 24*time.Hour {
+		dur = 24 * time.Hour
+	}
 	h.rlMu.Lock()
-	until := time.Now().Add(dur)
+	until := now.Add(dur)
 	if until.After(h.rateLimitedUntil) {
 		h.rateLimitedUntil = until
 	}
@@ -433,8 +469,8 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = json.Unmarshal(shaped, &meta)
 
-	// P0 #3: Rewrite @<window> variant (e.g. grok-4.7@500k) to base model + override headers.
-	modelOverride, ctxWindow := "", ""
+	// P0 #3 & Magpie modelOf: always send x-grok-model-override for any model, and rewrite @<window> variants.
+	modelOverride, ctxWindow := strings.TrimSpace(meta.Model), ""
 	if base, win := splitGrokModelWindow(meta.Model); win != "" {
 		modelOverride, ctxWindow = base, win
 		shaped = rewriteGrokModelInBody(shaped, base)
@@ -444,9 +480,9 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	const maxCutAttempts = 3
 	renewedOnce := false
 	for attempt := 0; attempt < maxCutAttempts; attempt++ {
-		resp, cred, uerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, false)
+		resp, cred, isAuthErr, uerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, false, "")
 		if uerr != nil {
-			if errors.Is(uerr, ErrAuthExpired) {
+			if isAuthErr || errors.Is(uerr, ErrAuthExpired) {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", uerr.Error())
 				return
 			}
@@ -468,9 +504,20 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			}
 			if !renewedOnce {
 				renewedOnce = true
-				retryResp, _, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, true)
+				rej := ""
+				if cred != nil {
+					rej = cred.Key
+				}
+				retryResp, _, retryAuthErr, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, true, rej)
 				if rerr != nil {
-					writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", rerr.Error())
+					if retryAuthErr || errors.Is(rerr, ErrAuthExpired) {
+						writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", rerr.Error())
+						return
+					}
+					if attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
+						continue
+					}
+					writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_error", rerr.Error())
 					return
 				}
 				resp = retryResp
@@ -492,6 +539,8 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
+		h.clearRateLimit()
+
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 			wroteAny, sseErr := h.relaySSE(r.Context(), w, resp)
 			resp.Body.Close()
@@ -506,8 +555,12 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		resp.Body.Close()
-		if rerr != nil && len(rawResp) == 0 && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
-			continue
+		if rerr != nil {
+			if len(rawResp) == 0 && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
+				continue
+			}
+			writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_read_error", rerr.Error())
+			return
 		}
 		if inTok, outTok, crTok := extractJSONUsage(rawResp); inTok > 0 || outTok > 0 {
 			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
@@ -519,19 +572,19 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, convID, modelOverride, ctxWindow string, incomingHdr http.Header, forceRenew bool) (*http.Response, *Credential, error) {
-	cred, err := h.auth.Credential(ctx, forceRenew)
+func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, convID, modelOverride, ctxWindow string, incomingHdr http.Header, forceRenew bool, rejectedKey string) (*http.Response, *Credential, bool, error) {
+	cred, err := h.auth.CredentialWithRejected(ctx, forceRenew, rejectedKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, true, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.BaseURL+"/responses", bytes.NewReader(body))
 	if err != nil {
-		return nil, cred, err
+		return nil, cred, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	h.applyHeaders(ctx, req.Header, cred.Key, convID, modelOverride, ctxWindow, true, incomingHdr)
 	resp, err := h.cfg.HTTPClient.Do(req)
-	return resp, cred, err
+	return resp, cred, false, err
 }
 
 func (h *WorkerHandler) applyHeaders(ctx context.Context, hdr http.Header, key, convID, modelOverride, ctxWindow string, isResponses bool, incomingHdr http.Header) {

@@ -63,12 +63,12 @@ var codexBuiltinCatalog = []ModelOption{
 }
 
 var grokBuiltinCatalog = []ModelOption{
-	{ID: "grok-4.7", Name: "Grok 4.7", Family: "grok-4"},
-	{ID: "grok-4.20", Name: "Grok 4.20", Family: "grok-4"},
-	{ID: "grok-4-fast", Name: "Grok 4 Fast", Family: "grok-4-fast"},
-	{ID: "grok-code-fast-1", Name: "Grok Code Fast 1", Family: "grok-code"},
-	{ID: "grok-3", Name: "Grok 3", Family: "grok-3"},
-	{ID: "grok-3-mini", Name: "Grok 3 Mini", Family: "grok-3-mini"},
+	{ID: "grok-4.7", Name: "Grok 4.7", Family: "grok"},
+	{ID: "grok-4.20", Name: "Grok 4.20", Family: "grok"},
+	{ID: "grok-4-fast", Name: "Grok 4 Fast", Family: "grok"},
+	{ID: "grok-code-fast-1", Name: "Grok Code Fast 1", Family: "grok"},
+	{ID: "grok-3", Name: "Grok 3", Family: "grok"},
+	{ID: "grok-3-mini", Name: "Grok 3 Mini", Family: "grok"},
 }
 
 var agyBuiltinCatalog = []ModelOption{

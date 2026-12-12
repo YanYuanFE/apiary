@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -293,5 +294,36 @@ func TestGrokMagpieParityP0AndP1(t *testing.T) {
 	mux.ServeHTTP(recUsage, httptest.NewRequest(http.MethodGet, "/_internal/usage", nil))
 	if recUsage.Code != http.StatusOK || !strings.Contains(recUsage.Body.String(), `"quota_5h_used_pct":100`) {
 		t.Fatalf("expected virtual 100%% rate-limit window after 429, got %d %s", recUsage.Code, recUsage.Body.String())
+	}
+
+	// Review fix #3: 2xx response clears virtual rate-limit window, and epoch-ms x-ratelimit-reset does not overflow.
+	mode = "ok"
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"grok-4.7","input":"hi"}`)))
+	if recOK.Code != http.StatusOK || gotOverride != "grok-4.7" || gotCtxWin != "" {
+		t.Fatalf("expected x-grok-model-override on non-@window model, got code=%d ov=%q win=%q", recOK.Code, gotOverride, gotCtxWin)
+	}
+	recUsageCleared := httptest.NewRecorder()
+	mux.ServeHTTP(recUsageCleared, httptest.NewRequest(http.MethodGet, "/_internal/usage", nil))
+	if !strings.Contains(recUsageCleared.Body.String(), `"quota_5h_used_pct":0`) {
+		t.Fatalf("expected 2xx to clear virtual 429 window, got %s", recUsageCleared.Body.String())
+	}
+
+	// Review fix #2: autoXSearch must NOT inject on object tool_choice or plain-text requests with no tools.
+	noTools := ShapeResponsesBodyWithOptions([]byte(`{"model":"grok-4.7","input":"hi"}`), true)
+	if strings.Contains(string(noTools), "x_search") {
+		t.Fatalf("autoXSearch must not inject on plain-text request without tools: %s", string(noTools))
+	}
+	objTC := ShapeResponsesBodyWithOptions([]byte(`{"model":"grok-4.7","tools":[{"type":"function","name":"f"}],"tool_choice":{"type":"function","name":"f"},"input":"hi"}`), true)
+	if strings.Contains(string(objTC), "x_search") {
+		t.Fatalf("autoXSearch must not inject when tool_choice is an object: %s", string(objTC))
+	}
+
+	// Review fix #3b: epoch-ms x-ratelimit-reset parses cleanly within 24h cap.
+	hdrMs := http.Header{}
+	hdrMs.Set("x-ratelimit-reset", strconv.FormatInt(time.Now().Add(90*time.Second).UnixMilli(), 10))
+	h.recordRateLimit(hdrMs)
+	if time.Until(h.rateLimitedUntil) > 2*time.Minute || time.Until(h.rateLimitedUntil) < 30*time.Second {
+		t.Fatalf("unexpected epoch-ms reset duration: %v", time.Until(h.rateLimitedUntil))
 	}
 }

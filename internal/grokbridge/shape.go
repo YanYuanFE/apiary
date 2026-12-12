@@ -104,6 +104,9 @@ func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
 		}
 	}
 
+	// Snapshot original tool_choice before filtering (for autoXSearch eligibility, matching Magpie).
+	origToolChoice := m["tool_choice"]
+
 	if tools, ok := m["tools"].([]any); ok {
 		kept := make([]any, 0, len(tools))
 		for _, t := range tools {
@@ -154,11 +157,14 @@ func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
 		}
 	}
 
-	// Optional auto x_search injection when tool_choice is empty or "auto" (Magpie x-search).
+	// Optional auto x_search injection (matching Magpie x-search.test.mjs):
+	// only when original tool_choice is omitted or "auto" (NEVER when it is an object or "none"/"required")
+	// AND either tool_choice was explicitly "auto" or the request already carried tools.
 	if autoXSearch {
-		tcStr, _ := m["tool_choice"].(string)
-		if m["tool_choice"] == nil || tcStr == "" || tcStr == "auto" {
-			tools, _ := m["tools"].([]any)
+		tcStr, isStr := origToolChoice.(string)
+		tcAllowsAuto := origToolChoice == nil || (isStr && tcStr == "auto")
+		tools, _ := m["tools"].([]any)
+		if tcAllowsAuto && ((isStr && tcStr == "auto") || len(tools) > 0) {
 			hasXSearch := false
 			for _, t := range tools {
 				if tm, ok := t.(map[string]any); ok && tm["type"] == "x_search" {
@@ -252,7 +258,12 @@ func ensureGrokItemID(im map[string]any, idx int, used map[string]bool) bool {
 	}
 	cand := base
 	for n := 2; used[cand]; n++ {
-		cand = base + "_" + strconv.Itoa(n)
+		suf := "_" + strconv.Itoa(n)
+		head := base
+		if len(head)+len(suf) > 64 {
+			head = head[:64-len(suf)]
+		}
+		cand = head + suf
 	}
 	used[cand] = true
 	im["id"] = cand
@@ -389,6 +400,12 @@ func objectRootIn(root, ps map[string]any, depth int) bool {
 		}
 	}
 
+	// Track keys already defined on root or allOf so anyOf/oneOf branches never overwrite them (Magpie schema.test.mjs).
+	baseKeys := make(map[string]bool, len(props))
+	for k := range props {
+		baseKeys[k] = true
+	}
+
 	for _, unionKey := range []string{"anyOf", "oneOf"} {
 		branches, ok := ps[unionKey].([]any)
 		if !ok || len(branches) == 0 {
@@ -406,6 +423,9 @@ func objectRootIn(root, ps map[string]any, depth int) bool {
 				continue
 			}
 			for k, v := range bp {
+				if baseKeys[k] {
+					continue
+				}
 				if existing, exists := props[k]; !exists {
 					props[k] = v
 				} else if !reflect.DeepEqual(existing, v) {
@@ -452,21 +472,33 @@ func objectRootIn(root, ps map[string]any, depth int) bool {
 
 func mergePropSchemas(a, b any) map[string]any {
 	var alts []any
-	if am, ok := a.(map[string]any); ok {
-		if existing, ok := am["anyOf"].([]any); ok && len(am) == 1 {
-			alts = append(alts, existing...)
-		} else {
-			alts = append(alts, a)
+	addUnique := func(x any) {
+		if xm, ok := x.(map[string]any); ok {
+			if sub, ok := xm["anyOf"].([]any); ok && len(xm) == 1 {
+				for _, e := range sub {
+					dup := false
+					for _, prev := range alts {
+						if reflect.DeepEqual(prev, e) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						alts = append(alts, e)
+					}
+				}
+				return
+			}
 		}
-	} else {
-		alts = append(alts, a)
-	}
-	for _, e := range alts {
-		if reflect.DeepEqual(e, b) {
-			return map[string]any{"anyOf": alts}
+		for _, prev := range alts {
+			if reflect.DeepEqual(prev, x) {
+				return
+			}
 		}
+		alts = append(alts, x)
 	}
-	alts = append(alts, b)
+	addUnique(a)
+	addUnique(b)
 	return map[string]any{"anyOf": alts}
 }
 

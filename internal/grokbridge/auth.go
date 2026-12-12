@@ -45,7 +45,7 @@ var (
 	ansiStripRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	linkRe          = regexp.MustCompile(`https://\S+`)
 	failedLineRe    = regexp.MustCompile(`(?i)\berror\b`)
-	manualLoginRe   = regexp.MustCompile(`(?i)(?:Failed\(ManualLogin\)|invalid_grant|refresh token (?:is )?(?:invalid|expired|revoked))`)
+	manualLoginRe   = regexp.MustCompile(`(?i)(?:Failed\(ManualLogin\)|Failed\(ProviderLogin\)|RefreshTokenRejected|auth\.refresh\.permanent_failure|invalid_grant|refresh token (?:is )?(?:invalid|expired|revoked))`)
 	selfHealingRe   = regexp.MustCompile(`(?i)Failed\(SelfHealing\)`)
 )
 
@@ -166,6 +166,7 @@ func cleanGrokEnv(base []string, grokHome, proxyURL string, extra ...string) []s
 
 // grokEarlyInvalidationSecs computes GROK_AUTH_EARLY_INVALIDATION_SECS when forcing a refresh
 // of an access token whose `expires_at` is still in the future (matching Magpie `early(c)`).
+// Returns 0 when the token was just minted (secs >= life - 30) so we do not force-refresh a dead fresh token.
 func grokEarlyInvalidationSecs(cred *Credential, now time.Time) int {
 	if cred == nil || cred.ExpiresAt.IsZero() {
 		return 0
@@ -175,11 +176,10 @@ func grokEarlyInvalidationSecs(cred *Credential, now time.Time) int {
 		return 0
 	}
 	early := left + 60
-	// Cap below (exp - iat) - 30 when JWT iat is present so grok CLI accepts the threshold.
 	if iat, exp, ok := parseJWTIatExp(cred.Key); ok && exp > iat {
 		maxEarly := int(exp-iat) - 30
-		if maxEarly > 0 && early > maxEarly {
-			early = maxEarly
+		if maxEarly <= 0 || early >= maxEarly {
+			return 0
 		}
 	}
 	if early < 300 {
@@ -259,6 +259,7 @@ type AuthManager struct {
 	renewFailures  int
 	renewBackoffTo time.Time
 	terminalAuth   bool
+	renewInFlight  chan struct{}
 
 	verMu      sync.Mutex
 	verChecked time.Time
@@ -324,14 +325,46 @@ func compareGrokSemver(a, b string) int {
 }
 
 // Credential returns the current Grok access key, renewing via `grok models` when within 5m of expiry
-// or when forceRenew is true (passing GROK_AUTH_EARLY_INVALIDATION_SECS when token hasn't expired yet).
+// or when forceRenew is true.
 func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credential, error) {
+	rejected := ""
+	if forceRenew {
+		m.mu.Lock()
+		if m.lastGood != nil {
+			rejected = m.lastGood.Key
+		}
+		m.mu.Unlock()
+	}
+	return m.CredentialWithRejected(ctx, forceRenew, rejected)
+}
+
+// CredentialWithRejected returns the current Grok access key, renewing via `grok models` when needed.
+// When forceRenew is true and rejectedKey is non-empty, a concurrent renewal that already replaced
+// rejectedKey is reused immediately without spawning a redundant `grok models`.
+func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew bool, rejectedKey string) (*Credential, error) {
 	m.mu.Lock()
+
+	// If another goroutine already has a detached `grok models` in flight, wait for it (up to 15s)
+	// before inspecting auth.json so we never spawn two concurrent CLI renewals on the same GROK_HOME.
+	for m.renewInFlight != nil {
+		ch := m.renewInFlight
+		m.mu.Unlock()
+		waitTimer := time.NewTimer(renewCallerWait)
+		select {
+		case <-ch:
+			waitTimer.Stop()
+		case <-waitTimer.C:
+			return nil, errors.New("timed out waiting for in-flight grok credential renewal")
+		case <-ctx.Done():
+			waitTimer.Stop()
+			return nil, ctx.Err()
+		}
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 
 	cred, err := ReadCredential(m.cfg.VolumeDir)
 	if err == nil && cred != nil {
-		// If auth.json was updated out-of-band (e.g. re-login), clear terminal/backoff flags.
 		if m.lastGood == nil || cred.Key != m.lastGood.Key {
 			m.terminalAuth = false
 			m.renewFailures = 0
@@ -343,6 +376,11 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 		err = nil
 	}
 
+	// Concurrent 401 dedup: if another caller already rotated past rejectedKey, reuse the fresh token.
+	if forceRenew && rejectedKey != "" && cred != nil && cred.Key != "" && cred.Key != rejectedKey {
+		return cred, nil
+	}
+
 	needsRenew := forceRenew || err != nil || (!cred.ExpiresAt.IsZero() && time.Now().Add(refreshMargin).After(cred.ExpiresAt))
 	if !needsRenew {
 		return cred, nil
@@ -350,8 +388,8 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 	if m.terminalAuth {
 		return nil, ErrAuthExpired
 	}
-	if !forceRenew && time.Now().Before(m.renewBackoffTo) {
-		if cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+	if time.Now().Before(m.renewBackoffTo) {
+		if !forceRenew && cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
 		return nil, fmt.Errorf("grok renew backing off until %s", m.renewBackoffTo.UTC().Format(time.RFC3339))
@@ -374,6 +412,9 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 	}
 
 	logOffset := unifiedLogSize(m.cfg.VolumeDir)
+	inFlight := make(chan struct{})
+	m.renewInFlight = inFlight
+
 	// Never hard-kill `grok models` on short caller cancel while it may be mid-refresh-token rotation:
 	// run on a detached 60s safety timeout while the caller waits at most min(ctx, 15s).
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), renewSubprocessMax)
@@ -389,35 +430,51 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 		defer bgCancel()
 		out, rerr := cmd.CombinedOutput()
 		resCh <- runRes{out: out, err: rerr}
+		m.mu.Lock()
+		if m.renewInFlight == inFlight {
+			m.renewInFlight = nil
+		}
+		close(inFlight)
+		m.mu.Unlock()
 	}()
 
+	// Release lock while waiting so other callers can observe renewInFlight and wait cleanly.
+	m.mu.Unlock()
 	waitTimer := time.NewTimer(renewCallerWait)
-	defer waitTimer.Stop()
-
 	var res runRes
+	var waitErr error
 	select {
 	case res = <-resCh:
+		waitTimer.Stop()
 	case <-waitTimer.C:
-		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
+		waitErr = errors.New("timed out waiting for grok models credential renewal")
+	case <-ctx.Done():
+		waitTimer.Stop()
+		waitErr = ctx.Err()
+	}
+	m.mu.Lock()
+	if waitErr != nil {
+		if !forceRenew && errors.Is(waitErr, context.Canceled) == false && cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
-		return nil, errors.New("timed out waiting for grok models credential renewal")
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, waitErr
 	}
 
-	manualLogin, _ := inspectGrokUnifiedLog(m.cfg.VolumeDir, logOffset)
+	manualLogin, selfHealing := inspectGrokUnifiedLog(m.cfg.VolumeDir, logOffset)
 	if manualLogin {
 		m.terminalAuth = true
 		return nil, ErrAuthExpired
 	}
 
-	if res.err != nil {
+	if res.err != nil || selfHealing {
 		m.recordRenewFailureLocked()
 		if cred != nil && !forceRenew && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
-		return nil, fmt.Errorf("grok models renew failed: %w (%s)", res.err, strings.TrimSpace(string(res.out)))
+		if res.err != nil {
+			return nil, fmt.Errorf("grok models renew failed: %w (%s)", res.err, strings.TrimSpace(string(res.out)))
+		}
+		return nil, errors.New("grok models reported transient self-healing refresh failure")
 	}
 
 	fresh, rerr := ReadCredential(m.cfg.VolumeDir)
@@ -425,9 +482,9 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 		m.recordRenewFailureLocked()
 		return nil, rerr
 	}
-	if forceRenew && cred != nil && fresh.Key == cred.Key {
+	if forceRenew && ((rejectedKey != "" && fresh.Key == rejectedKey) || (cred != nil && fresh.Key == cred.Key)) {
 		m.recordRenewFailureLocked()
-		return fresh, nil
+		return nil, errors.New("grok models did not replace rejected credential")
 	}
 	m.lastGood = fresh
 	m.renewFailures = 0
@@ -454,6 +511,9 @@ func (m *AuthManager) recordRenewFailureLocked() {
 func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (authURL string, waitFn func() (*Credential, error), err error) {
 	if strings.TrimSpace(grokBin) == "" {
 		return "", nil, errors.New("grok binary not configured")
+	}
+	if IsUnifiedBuild(grokBin) {
+		return "", nil, errors.New("staged grok binary is unified agent-host build which cannot write xAI auth.json; stage native grok 1.x")
 	}
 	if err := os.MkdirAll(grokHome, 0o700); err != nil {
 		return "", nil, err
