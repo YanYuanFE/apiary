@@ -45,13 +45,30 @@ func LatestCodexVersion() string {
 	return v
 }
 
+// FetchLatestNpmCodexVersion queries npm for the latest @openai/codex release without mutating local state.
+func FetchLatestNpmCodexVersion(ctx context.Context) (string, error) {
+	return fetchLatestNpmCodexVersionFrom(ctx, codexNpmLatestURL, nil)
+}
+
+// SetLatestCodexVersion updates LatestCodexVersion to ver if it is a valid strict semver X.Y.Z.
+func SetLatestCodexVersion(ver string) (string, error) {
+	cand := strings.TrimSpace(strings.TrimPrefix(ver, "v"))
+	if !isStrictSemver(cand) {
+		return LatestCodexVersion(), fmt.Errorf("invalid codex version %q (expected X.Y.Z)", ver)
+	}
+	latestCodexVerMu.Lock()
+	latestCodexVer = cand
+	latestCodexVerMu.Unlock()
+	return cand, nil
+}
+
 // RefreshLatestCodexVersion queries npm for the latest @openai/codex version and monotonically
 // updates LatestCodexVersion if a valid higher semver X.Y.Z is published.
 func RefreshLatestCodexVersion(ctx context.Context) (string, error) {
 	return refreshLatestCodexVersionFrom(ctx, codexNpmLatestURL, nil)
 }
 
-func refreshLatestCodexVersionFrom(ctx context.Context, registryURL string, client *http.Client) (string, error) {
+func fetchLatestNpmCodexVersionFrom(ctx context.Context, registryURL string, client *http.Client) (string, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 8 * time.Second}
 	}
@@ -59,26 +76,34 @@ func refreshLatestCodexVersionFrom(ctx context.Context, registryURL string, clie
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, registryURL, nil)
 	if err != nil {
-		return LatestCodexVersion(), err
+		return "", err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return LatestCodexVersion(), err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return LatestCodexVersion(), fmt.Errorf("npm registry HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("npm registry HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Version string `json:"version"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil {
-		return LatestCodexVersion(), err
+		return "", err
 	}
 	cand := strings.TrimSpace(payload.Version)
 	if !isStrictSemver(cand) {
-		return LatestCodexVersion(), fmt.Errorf("invalid codex version %q", cand)
+		return "", fmt.Errorf("invalid codex version %q", cand)
+	}
+	return cand, nil
+}
+
+func refreshLatestCodexVersionFrom(ctx context.Context, registryURL string, client *http.Client) (string, error) {
+	cand, err := fetchLatestNpmCodexVersionFrom(ctx, registryURL, client)
+	if err != nil {
+		return LatestCodexVersion(), err
 	}
 	latestCodexVerMu.Lock()
 	if compareSemver(cand, latestCodexVer) > 0 {

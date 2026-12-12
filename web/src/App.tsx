@@ -3018,6 +3018,7 @@ export function App() {
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="claude">Claude Code (claude)</SelectItem>
+                            <SelectItem value="codex">OpenAI Codex (codex 协议版本)</SelectItem>
                             <SelectItem value="grok">Grok Build Native (grok)</SelectItem>
                             <SelectItem value="agy">Antigravity CLI (agy)</SelectItem>
                           </SelectContent>
@@ -3940,7 +3941,7 @@ export function App() {
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="text-[13px] text-[var(--muted-foreground)]">
-                  支持在界面一键下载安装官方二进制并检测最新版本（Claude Code / Grok Build / Antigravity CLI）
+                  支持在界面一键下载安装官方二进制并检测最新版本（Claude Code / OpenAI Codex / Grok Build / Antigravity CLI）
                 </div>
                 <Button
                   variant="outline"
@@ -3952,12 +3953,17 @@ export function App() {
                   {checkingUpdates ? "正在检查更新..." : "检查更新"}
                 </Button>
               </div>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 {[
                   {
                     id: "claude",
                     title: "Claude Code (claude)",
                     desc: "Anthropic 官方二进制（容器只读挂载）",
+                  },
+                  {
+                    id: "codex",
+                    title: "OpenAI Codex (codex)",
+                    desc: "内置 HTTP 协议直连（同步 npm @openai/codex 版本）",
                   },
                   {
                     id: "grok",
@@ -3975,12 +3981,17 @@ export function App() {
                   const hostBin = summary?.host_bin || "";
                   const upd = runtimeUpdates[meta.id];
                   const isBusy = submitting && stagingTool === meta.id;
+                  const isCodex = meta.id === "codex";
                   const buttonLabel = isBusy
-                    ? "安装中..."
+                    ? isCodex
+                      ? "同步中..."
+                      : "安装中..."
                     : upd?.has_update
                       ? `更新至 v${upd.latest_version}`
                       : activeVer
-                        ? "拉取最新版"
+                        ? isCodex
+                          ? "同步最新版"
+                          : "拉取最新版"
                         : "一键安装";
                   return (
                     <div
@@ -4018,7 +4029,7 @@ export function App() {
                         </div>
                       )}
                       <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-                        <span>已落盘 {summary?.staged_count ?? 0} 个版本</span>
+                        <span>{isCodex ? "协议版本（免下载二进制）" : `已落盘 ${summary?.staged_count ?? 0} 个版本`}</span>
                         <Button
                           variant={upd?.has_update || !activeVer ? "default" : "outline"}
                           size="sm"

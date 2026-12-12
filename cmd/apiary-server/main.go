@@ -3065,6 +3065,12 @@ func main() {
 		if items == nil {
 			items = []apruntime.StagedBinary{}
 		}
+		toolSummaries = append(toolSummaries, map[string]any{
+			"tool":           "codex",
+			"staged_count":   1,
+			"active_version": codexbridge.LatestCodexVersion(),
+			"host_bin":       "builtin:http-direct",
+		})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"runtimes_dir":      runtimeMgr.RootDir(),
 			"active_claude_bin": claudeBin,
@@ -3094,6 +3100,7 @@ func main() {
 			hostBin string
 		}{
 			{"claude", claudeBin},
+			{"codex", ""},
 			{"grok", strings.TrimSpace(os.Getenv("APIARY_GROK_BIN"))},
 			{"agy", strings.TrimSpace(os.Getenv("APIARY_AGY_BIN"))},
 		}
@@ -3104,7 +3111,9 @@ func main() {
 			go func(idx int, name, hostBin string) {
 				defer wg.Done()
 				item := updateItem{Tool: name}
-				if list, err := runtimeMgr.ListStagedTool(name, hostBin); err == nil {
+				if name == "codex" {
+					item.CurrentVersion = codexbridge.LatestCodexVersion()
+				} else if list, err := runtimeMgr.ListStagedTool(name, hostBin); err == nil {
 					for _, s := range list {
 						if s.Active {
 							item.CurrentVersion = s.Version
@@ -3117,6 +3126,8 @@ func main() {
 				switch name {
 				case "claude":
 					latest, lerr = runtimeMgr.LatestVersion(checkCtx)
+				case "codex":
+					latest, lerr = codexbridge.FetchLatestNpmCodexVersion(checkCtx)
 				case "grok":
 					latest, lerr = grokbridge.LatestNativeVersion(checkCtx, nil)
 				case "agy":
@@ -3187,6 +3198,29 @@ func main() {
 				return
 			}
 			staged = s
+		case "codex":
+			reqVer := strings.TrimSpace(req.Version)
+			var ver string
+			var err error
+			if reqVer == "" || strings.EqualFold(reqVer, "latest") {
+				ver, err = codexbridge.RefreshLatestCodexVersion(r.Context())
+			} else {
+				ver, err = codexbridge.SetLatestCodexVersion(reqVer)
+			}
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "同步 Codex 协议版本失败: " + err.Error()})
+				return
+			}
+			staged = &apruntime.StagedBinary{
+				Tool:       "codex",
+				Version:    ver,
+				ABI:        "http-direct",
+				Active:     true,
+				ModifiedAt: time.Now().UTC().Format(time.RFC3339),
+			}
+			eventBus.Broadcast("refresh")
+			writeJSON(w, http.StatusCreated, map[string]any{"staged": staged})
+			return
 		case "grok":
 			// Grok runs directly on the host (in-process worker + host CLI login),
 			// so always download the native binary matching the host OS/arch.
