@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 )
@@ -22,10 +24,23 @@ type parkedMetadataKey struct{}
 type usageMetadataKey struct{}
 type errorMetadataKey struct{}
 type internalSessionKey struct{}
+type keepParkedKey struct{}
+type joinWakeupKey struct{}
+type wakeupPartKey struct{}
+type retryHeadersKey struct{}
+
+// Keep the shared session's upstream authentication status internal.
+func sharedSessionUnavailable(w http.ResponseWriter, status int) bool {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	writeErr(w, 503, "api_error", "shared_turn_failed", "The shared worker session is unavailable.")
+	return true
+}
 
 // ParkedCallback is attached to request context by Gateway so streaming Worker responses
 // can register parked (callID, sessionID) routes in real time as SSE chunks flow through.
-type ParkedCallback func(callID, sessionID string)
+type ParkedCallback func(callID, sessionID string, match ...string)
 
 // UsageCallback reports per-turn token usage parsed from Worker headers or SSE metadata comments.
 type UsageCallback func(inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens int64)
@@ -114,7 +129,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				MaxIdleConns:          8,
 				MaxIdleConnsPerHost:   8,
 				IdleConnTimeout:       90 * time.Second,
-				ResponseHeaderTimeout: 5 * time.Minute,
+				ResponseHeaderTimeout: 10 * time.Minute,
 			},
 		}
 		clients[accountID] = c
@@ -124,65 +139,11 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 	forward := func(ctx context.Context, seat scheduler.Seat, origReq *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
 		client := getClient(seat.AccountID)
 
-		if strings.HasSuffix(origReq.URL.Path, "/responses/compact") {
-			if seat.Provider != "" && seat.Provider != provider.ProviderCodex {
-				writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_endpoint", "/v1/responses/compact is only supported for Codex accounts")
-				return http.StatusBadRequest, false
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker/v1/responses/compact", bytes.NewReader(body))
-			if err != nil {
-				return http.StatusInternalServerError, false
-			}
-			req.Header.Set("Content-Type", "application/json")
-			if gk := strings.TrimSpace(origReq.Header.Get("X-Apiary-Gateway-Key-Id")); gk != "" {
-				req.Header.Set("X-Apiary-Gateway-Key-Id", gk)
-			}
-			if v := strings.TrimSpace(origReq.Header.Get("version")); v != "" {
-				req.Header.Set("version", v)
-			}
-			if cs := firstNonEmpty(origReq.Header.Get("Session-Id"), origReq.Header.Get("session-id"), origReq.Header.Get("session_id")); cs != "" {
-				req.Header.Set("Session-Id", cs)
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				return http.StatusBadGateway, true
-			}
-			defer resp.Body.Close()
-			if onUsage := getUsageCallback(ctx); onUsage != nil {
-				if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
-					inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
-					onUsage(inTok, outTok, ccTok, crTok)
-				}
-			}
-			if onQuota := getQuotaCallback(ctx); onQuota != nil {
-				if rawQuota := strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")); rawQuota != "" {
-					var rep provider.UsageReport
-					if json.Unmarshal([]byte(rawQuota), &rep) == nil {
-						onQuota(&rep)
-					}
-				}
-			}
-			// Decide retryability BEFORE writing headers/body to the client so failover never
-			// concatenates two responses into one HTTP body.
-			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529 || resp.StatusCode >= 500 {
-				return resp.StatusCode, true
-			}
-			const maxCompactRespBytes = 32 << 20
-			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxCompactRespBytes+1))
-			if rerr != nil {
-				writeErr(w, http.StatusBadGateway, "api_error", "compact_read_error", rerr.Error())
-				return http.StatusBadGateway, false
-			}
-			if len(respBody) > maxCompactRespBytes {
-				writeErr(w, http.StatusBadGateway, "api_error", "compact_response_too_large", "compaction response exceeded 32 MiB limit")
-				return http.StatusBadGateway, false
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(respBody)
-			return resp.StatusCode, false
+		compact := strings.HasSuffix(origReq.URL.Path, "/responses/compact")
+		if compact && seat.Provider != "" && seat.Provider != provider.ProviderCodex {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_endpoint", "/v1/responses/compact is only supported for Codex accounts")
+			return http.StatusBadRequest, false
 		}
-
 		fromProto := provider.ProtocolForPath(origReq.URL.Path)
 		toProto := fromProto
 		if seat.Provider != "" {
@@ -194,13 +155,20 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		_ = json.Unmarshal(body, &reqMeta)
 		_, strippedModel := provider.InferProvider(reqMeta.Model)
 
-		sendBody, clientStream, terr := TranslateRequestBody(fromProto, toProto, body, strippedModel)
+		translation := protocolTranslation{liveTools: getInternalSessionID(ctx) != ""}
+		if fromProto != toProto && toProto == provider.ProtocolResponses {
+			translation.carry, _ = ctx.Value(reasoningContextKey{}).(*reasoningAttempt)
+		}
+		sendBody, clientStream, terr := translation.request(fromProto, toProto, body, strippedModel)
 		if terr != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request_error", "protocol_translate_error", terr.Error())
 			return http.StatusBadRequest, false
 		}
 		targetPath := origReq.URL.Path
-		if fromProto != toProto {
+		if compact {
+			targetPath = "/v1/responses/compact"
+			clientStream = false
+		} else if fromProto != toProto {
 			targetPath = toProto.EndpointPath()
 		}
 
@@ -216,9 +184,26 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		// Only propagate server-verified internal session ID and gateway key ID, never untrusted client headers!
 		if sid := getInternalSessionID(ctx); sid != "" {
 			req.Header.Set("X-Apiary-Session-Id", sid)
+			if part, _ := ctx.Value(wakeupPartKey{}).(*wakeupPart); part != nil && !part.replayable {
+				req.Header.Set("X-Apiary-Live-Only", "1")
+			}
+			if ctx.Value(joinWakeupKey{}) == true {
+				req.Header.Set("X-Apiary-Join-Wakeup", "1")
+			}
 		}
 		if gk := strings.TrimSpace(origReq.Header.Get("X-Apiary-Gateway-Key-Id")); gk != "" {
 			req.Header.Set("X-Apiary-Gateway-Key-Id", gk)
+			if seat.Provider == provider.ProviderCodex {
+				req.Header.Set("X-Apiary-History", "gateway")
+				if ctx.Value(checkpointKey{}) == true {
+					req.Header.Set("X-Apiary-Checkpoint", "1")
+				}
+			}
+			if seat.Provider == provider.ProviderClaudeCode {
+				if hint := hashSessionAffinityKey(gk, extractClientSessionHint(origReq, body)); hint != "" {
+					req.Header.Set("X-Apiary-Conversation", hint)
+				}
+			}
 		}
 		if v := strings.TrimSpace(origReq.Header.Get("version")); v != "" {
 			req.Header.Set("version", v)
@@ -226,14 +211,23 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if cs := firstNonEmpty(origReq.Header.Get("Session-Id"), origReq.Header.Get("session-id"), origReq.Header.Get("session_id")); cs != "" {
 			req.Header.Set("Session-Id", cs)
 		}
-		if tm := strings.TrimSpace(origReq.Header.Get("X-Codex-Turn-Metadata")); tm != "" {
-			req.Header.Set("X-Codex-Turn-Metadata", tm)
-		}
-		if ts := strings.TrimSpace(origReq.Header.Get("X-Codex-Turn-State")); ts != "" {
-			req.Header.Set("X-Codex-Turn-State", ts)
+		if seat.Provider == provider.ProviderCodex {
+			codexbridge.CopyTurnHeaders(req.Header, origReq.Header)
+			if ts := strings.TrimSpace(origReq.Header.Get("X-Codex-Turn-State")); ts != "" {
+				req.Header.Set("X-Codex-Turn-State", ts)
+			}
 		}
 
-		resp, err := client.Do(req)
+		resp, err := requestWorker(client, req)
+		if err == nil && ctx.Err() == nil && translation.carry.rejected(resp) {
+			if retry, _, e := translation.request(fromProto, toProto, body, strippedModel); e == nil {
+				resp.Body.Close()
+				next := req.Clone(ctx)
+				next.Body = io.NopCloser(bytes.NewReader(retry))
+				next.ContentLength, next.GetBody = int64(len(retry)), nil
+				resp, err = requestWorker(client, next)
+			}
+		}
 		if err != nil {
 			// If caller disconnected (499), never failover to another account.
 			if ctx.Err() != nil {
@@ -250,6 +244,10 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 		defer resp.Body.Close()
 
+		keepParked := resp.Header.Get("X-Apiary-Keep-Parked") == "1"
+		if keep, _ := ctx.Value(keepParkedKey{}).(*bool); keep != nil && keepParked {
+			*keep = true
+		}
 		onParked := getParkedCallback(ctx)
 		onUsage := getUsageCallback(ctx)
 		onQuota := getQuotaCallback(ctx)
@@ -261,42 +259,59 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				if json.Unmarshal([]byte(rawQuota), &rep) == nil {
 					onQuota(&rep)
 				}
-			} else if seat.Provider == provider.ProviderAgy && resp.StatusCode == http.StatusTooManyRequests {
-				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-					if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
-						const maxResetSeconds = 7 * 24 * 3600
-						if secs > maxResetSeconds {
-							secs = maxResetSeconds
-						}
-						modelForPool := strippedModel
-						if modelForPool == "" {
-							modelForPool = reqMeta.Model
-						}
-						poolName := provider.ModelPool(seat.Provider, modelForPool)
-						onQuota(&provider.UsageReport{
-							UsageScope: "partial",
-							Windows: []provider.UsageWindow{{
-								Name:        poolName,
-								Pool:        poolName,
-								Utilization: 100,
-								ResetsAt:    time.Now().UTC().Add(time.Duration(secs) * time.Second).Format(time.RFC3339),
-							}},
-						})
-					}
-				}
 			}
 		}
 
+		// Each participant in a shared turn sent only part of the input.
+		// Replaying any one of them on another worker loses the other results.
+		sharedTurn := seat.Provider == provider.ProviderClaudeCode && resp.Header.Get("X-Apiary-Shared-Turn") == "1"
+		if part, _ := ctx.Value(wakeupPartKey{}).(*wakeupPart); part != nil {
+			part.shared = sharedTurn
+		}
 		// Retryable per-account or upstream failures before any response bytes are committed:
 		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
 		// 400 client/safety policy errors are NEVER retried.
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
-			http.StatusTooManyRequests, http.StatusServiceUnavailable, 529,
-			http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		if resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(resp.StatusCode) || compact && resp.StatusCode >= 500) {
+			headers := provider.ResponseErrorHeaders(resp.Header)
+			if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
+				*dst = headers
+			}
+			rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if e := provider.DecodeStreamError(rawSnippet); provider.IsPolicyError(e.Code) || provider.IsPolicyError(e.Type) {
+				e.WriteHTTP(w)
+				return e.Status, false
+			}
+			if sharedTurn || keepParked && resp.StatusCode == http.StatusTooManyRequests {
+				if keepParked && resp.StatusCode == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "2")
+				}
+				for k, v := range headers {
+					w.Header().Set(k, v)
+				}
+				if sharedSessionUnavailable(w, resp.StatusCode) {
+					return 503, false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(rawSnippet)
+				_, _ = io.Copy(w, resp.Body)
+				return resp.StatusCode, false
+			}
+			eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
+			// A short rate limit also carries Retry-After. Only a confirmed
+			// quota notice can supply a missing pool reset.
+			if onQuota != nil && seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 &&
+				eCode == "agy_quota_reached" && strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")) == "" {
+				secs, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+				pool := provider.ModelPool(seat.Provider, firstNonEmpty(strippedModel, reqMeta.Model))
+				if secs > 0 && pool != "" {
+					until := time.Now().UTC().Add(time.Duration(min(secs, 7*24*3600)) * time.Second)
+					onQuota(&provider.UsageReport{UsageScope: "partial", Windows: []provider.UsageWindow{{
+						Name: pool, Pool: pool, Utilization: 100, ResetsAt: until.Format(time.RFC3339),
+					}}})
+				}
+			}
 			if onErr := getErrorCallback(ctx); onErr != nil {
-				rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-				eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
 				rawStr := strings.TrimSpace(string(rawSnippet))
 				if len(rawStr) > 1024 {
 					rawStr = rawStr[:1024]
@@ -311,37 +326,68 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			if rawIDs := strings.TrimSpace(resp.Header.Get("X-Apiary-Tool-Call-Id")); rawIDs != "" {
 				for _, cid := range strings.Split(rawIDs, ",") {
 					if cid = strings.TrimSpace(cid); cid != "" {
-						onParked(cid, respSid)
+						onParked(cid, respSid, resp.Header.Get("X-Apiary-Tool-Match"))
 					}
 				}
 			}
 		}
-		if onUsage != nil {
+		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+		// A whole reply after a heartbeat must remain an SSE stream.
+		held, _ := ctx.Value(heldStreamKey{}).(*heldStream)
+		convert := resp.StatusCode >= 200 && resp.StatusCode < 300 && (fromProto != toProto || !isSSE && clientStream && held != nil && held.sent)
+		if onUsage != nil && !convert {
 			if rawUsage := strings.TrimSpace(resp.Header.Get("X-Apiary-Usage")); rawUsage != "" {
 				inTok, outTok, ccTok, crTok := parseUsageFields(rawUsage, ",")
 				onUsage(inTok, outTok, ccTok, crTok)
 			}
 		}
 
-		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+		if compact {
+			const maxCompactRespBytes = 32 << 20
+			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxCompactRespBytes+1))
+			if rerr != nil {
+				writeErr(w, http.StatusBadGateway, "api_error", "compact_read_error", rerr.Error())
+				return http.StatusBadGateway, false
+			}
+			if len(respBody) > maxCompactRespBytes {
+				writeErr(w, http.StatusBadGateway, "api_error", "compact_response_too_large", "compaction response exceeded 32 MiB limit")
+				return http.StatusBadGateway, false
+			}
+			for k, v := range provider.ResponseErrorHeaders(resp.Header) {
+				w.Header().Set(k, v)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+			return resp.StatusCode, false
+		}
+
 		if isSSE && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			peek := peekSSEBeforeCommitWithTimeout(ctx, resp.Body, defaultSSEPeekTTL)
 			if ctx.Err() != nil {
 				return 499, false
 			}
 			if peek.failed {
-				switch peek.status {
-				case 529, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusPaymentRequired:
-					// Retryable pre-content stream failure (e.g. Codex server_is_overloaded, 429, 402, 502):
-					// nothing has been written to w yet, so gateway can failover/retry transparently.
+				// The buffered prelude won't be replayed on a failed turn.
+				if onQuota != nil || onUsage != nil {
+					filterAndInspectSSE(string(peek.buffered), nil, onUsage, onQuota)
+				}
+				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) {
+					// No response bytes have been committed yet.
 					if onErr := getErrorCallback(ctx); onErr != nil {
 						onErr(peek.errCode, peek.errMsg, peek.errMsg)
 					}
 					return peek.status, true
-				case http.StatusBadRequest:
-					writeErr(w, http.StatusBadRequest, "invalid_request_error", firstNonEmpty(peek.errCode, "invalid_request_error"), peek.errMsg)
-					return http.StatusBadRequest, false
 				}
+				if sharedSessionUnavailable(w, peek.status) {
+					return 503, false
+				}
+				if peek.failure != nil {
+					peek.failure.WriteHTTP(w)
+				} else {
+					writeErr(w, peek.status, "api_error", peek.errCode, peek.errMsg)
+				}
+				return peek.status, false
 			}
 			restBody := peek.rest
 			if restBody != nil {
@@ -358,7 +404,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
-		if fromProto != toProto && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if convert {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
 				if strings.HasPrefix(lk, "x-apiary-") || lk == "content-type" || lk == "content-length" ||
@@ -373,7 +419,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			if modelForReply == "" {
 				modelForReply = reqMeta.Model
 			}
-			TranslateUpstreamResponse(ctx, fromProto, toProto, modelForReply, clientStream, resp, w, onParked, onUsage, onQuota)
+			translation.reply(ctx, fromProto, toProto, modelForReply, clientStream, resp, w, onParked, onUsage, onQuota)
 			if ctx.Err() != nil {
 				return 499, false
 			}
@@ -394,12 +440,25 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 
 		if isSSE {
 			streamWithKeepalive(ctx, w, resp.Body, onParked, onUsage, onQuota)
+			if ctx.Err() != nil {
+				return 499, false
+			}
 			return resp.StatusCode, false
 		}
 		_, _ = io.Copy(w, resp.Body)
 		return resp.StatusCode, false
 	}
 	return forward, purgeClient
+}
+
+func retryableWorkerStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired,
+		http.StatusTooManyRequests, http.StatusServiceUnavailable, 529,
+		http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.ReadCloser, onParked ParkedCallback, onUsage UsageCallback, onQuota QuotaCallback) {
@@ -409,78 +468,86 @@ func streamWithKeepalive(ctx context.Context, w http.ResponseWriter, src io.Read
 	})
 	defer stopClose()
 
-	type chunk struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan chunk, 16)
+	// A timer is only allowed between complete events. An arbitrary read
+	// may end inside a long JSON line, or between two data: lines.
+	frames := make(chan string, 1)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		defer close(ch)
-		buf := make([]byte, 16<<10)
+		defer close(frames)
+		reader := bufio.NewReaderSize(src, 16<<10)
+		var frame strings.Builder
+		var continued bool
+		send := func() bool {
+			select {
+			case frames <- frame.String():
+				frame.Reset()
+				return true
+			case <-done:
+				return false
+			case <-ctx.Done():
+				return false
+			}
+		}
 		for {
-			n, err := src.Read(buf)
-			if n > 0 {
-				cp := make([]byte, n)
-				copy(cp, buf[:n])
-				select {
-				case ch <- chunk{data: cp}:
-				case <-ctx.Done():
-					return
-				}
+			line, err := reader.ReadSlice('\n')
+			if frame.Len()+len(line) > maxSSELineBuf {
+				return
+			}
+			frame.Write(line)
+			if err == bufio.ErrBufferFull {
+				continued = true
+				continue
 			}
 			if err != nil {
-				select {
-				case ch <- chunk{err: err}:
-				case <-ctx.Done():
+				if frame.Len() > 0 {
+					if !strings.HasSuffix(frame.String(), "\n") {
+						frame.WriteByte('\n')
+					}
+					frame.WriteByte('\n')
+					send()
 				}
 				return
 			}
+			if !continued && (len(line) == 1 || len(line) == 2 && line[0] == '\r') && !send() {
+				return
+			}
+			continued = false
 		}
 	}()
-
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-
-	var sseCarry string
+	quiet := time.NewTimer(streamQuietLimit)
+	defer quiet.Stop()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
 	for {
+		var payload string
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			_, _ = w.Write([]byte(": keepalive\n\n"))
-			if flusher != nil {
-				flusher.Flush()
+		case <-quiet.C:
+			if tw, ok := w.(interface{ endQuietStream() }); ok {
+				tw.endQuietStream()
 			}
-		case c, ok := <-ch:
+			return
+		case <-timer.C:
+			payload = ": keepalive\n\n"
+		case frame, ok := <-frames:
 			if !ok {
-				if sseCarry != "" {
-					_, _ = w.Write([]byte(sseCarry))
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
 				return
 			}
-			if len(c.data) > 0 {
-				var forwardStr string
-				sseCarry, forwardStr = filterAndInspectSSE(sseCarry+string(c.data), onParked, onUsage, onQuota)
-				if forwardStr != "" {
-					_, _ = w.Write([]byte(forwardStr))
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
-			}
-			if c.err != nil {
-				if sseCarry != "" {
-					_, _ = w.Write([]byte(sseCarry))
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
-				return
+			quiet.Reset(streamQuietLimit)
+			_, payload = filterAndInspectSSE(frame, onParked, onUsage, onQuota)
+			if payload == "" {
+				continue
 			}
 		}
+		if _, err := io.WriteString(w, payload); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		timer.Reset(15 * time.Second)
 	}
 }
 
@@ -529,23 +596,7 @@ func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallb
 		buf = buf[idx+1:]
 
 		if after, ok := strings.CutPrefix(trimmed, ": apiary-parked "); ok {
-			if onParked != nil {
-				var cid, sid string
-				for _, part := range strings.Fields(after) {
-					if v, ok := strings.CutPrefix(part, "call_id="); ok {
-						cid = v
-					} else if v, ok := strings.CutPrefix(part, "session_id="); ok {
-						sid = v
-					}
-				}
-				if cid != "" {
-					for _, single := range strings.Split(cid, ",") {
-						if single = strings.TrimSpace(single); single != "" {
-							onParked(single, sid)
-						}
-					}
-				}
-			}
+			inspectParked(after, onParked)
 			// Swallow optional trailing blank line belonging to the internal comment block.
 			if strings.HasPrefix(buf, "\n") {
 				buf = buf[1:]

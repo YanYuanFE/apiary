@@ -779,7 +779,7 @@ func TestGatewayBoundGroupIsolationAndSessionAffinity(t *testing.T) {
 
 	// Cross-group tool wakeup forgery check: even if pod-b1 had a parked call, keyGroupA can NEVER wake pod-b1!
 	gw.RegisterParkedCallWithModel("gk-group-a", "toolu_cross", "pod-b1", "sess_b1", "claude-sonnet-4-6", 5*time.Minute)
-	wakeBody := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cross","content":"ok"}]}]}`
+	wakeBody := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"ask"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_cross","name":"calc","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cross","content":"ok"}]}]}`
 	reqWake, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(wakeBody))
 	reqWake.Header.Set("Authorization", "Bearer "+keyGroupA)
 	respWake, err := http.DefaultClient.Do(reqWake)

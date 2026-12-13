@@ -17,15 +17,18 @@ type agyScreenError struct {
 }
 
 var (
-	agyANSIRe       = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	agySurveyLineRe = regexp.MustCompile(`^(?:How.s the CLI experience so far\?.*|(?:\[\d\]\s*[A-Za-z]+\s*){2,})$`)
-	agyRuleLineRe   = regexp.MustCompile(`^\s*─{3,}`)
-	agyLinkLineRe   = regexp.MustCompile(`^[A-Z][A-Za-z ]{0,40}: https://\S+$`)
-	agyErrIDLineRe  = regexp.MustCompile(`^Error ID: [\w-]+$`)
-	agyRetriesRe    = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
-	agyResetRe      = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
-	agyQuotaRe      = regexp.MustCompile(`(?i)(?:third-party quota reached|individual quota reached|quota reached|quota exceeded|quota_exhausted|resource_exhausted|model_capacity_exhausted|rate[ -]?limit|too many requests|code 429|http 429)`)
-	agyCreditsRe    = regexp.MustCompile(`(?i)ai credits balance is too low`)
+	agyANSIRe        = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	agySurveyLineRe  = regexp.MustCompile(`^(?:How.s the CLI experience so far\?.*|(?:\[\d\]\s*[A-Za-z]+\s*){2,})$`)
+	agyRuleLineRe    = regexp.MustCompile(`^\s*─{3,}`)
+	agyLinkLineRe    = regexp.MustCompile(`^[A-Z][A-Za-z ]{0,40}: https://\S+$`)
+	agyErrIDLineRe   = regexp.MustCompile(`^Error ID: [\w-]+$`)
+	agyRetriesRe     = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
+	agyResetRe       = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
+	agyQuotaRe       = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)`)
+	agyShortRateRe   = regexp.MustCompile(`(?i)\bper[ _-]?(?:sec(?:ond)?|min(?:ute)?)\b|\b[rt]p[ms]\b|每分钟|每秒`)
+	agyRateRe        = regexp.MustCompile(`(?i)(?:resource_exhausted|model_capacity_exhausted|rate[ _-]?limit|too many requests|code 429|http 429)`)
+	agyRetry429Re    = regexp.MustCompile(`(?i)\battempt\s+(\d+)\s+failed\b.*(?:resource_exhausted|resourceexhausted|model_capacity_exhausted|quota_exhausted|http 429|code 429)`)
+	agyCreditsRe     = regexp.MustCompile(`(?i)ai credits balance is too low`)
 	agyLicenseRe     = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
 	agyDisabledRe    = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
 	agyVerifyRe      = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
@@ -33,9 +36,9 @@ var (
 	agyNetworkErrRe  = regexp.MustCompile(`(?i)\b(?:eof|timeout|timed out|deadline exceeded|no such host|connection (?:refused|reset)|network|proxy|tls|ssl|certificate)\b`)
 	agyGlogLineRe    = regexp.MustCompile(`^\s*[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]`)
 	agySafetyRe      = regexp.MustCompile(`(?i)blocked by content safety filters`)
-	agyBusyRe       = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
-	agyAuthRe       = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
-	agyStatusLineRe = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
+	agyBusyRe        = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
+	agyAuthRe        = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
+	agyStatusLineRe  = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
 
 	agyApprovalRe = regexp.MustCompile(`(?m)^[ \t>]*1\.\s+Yes\b[^\n]*\n(?:[^\n]*\n){0,8}?[ \t>]*\d+\.\s+No,\s*(?:deny|cancel)\b`)
 	agyQuestionRe = regexp.MustCompile(`(?m)^[ \t]*Question \d+/\d+:`)
@@ -191,7 +194,9 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_account_disabled", Message: said}
 	case agySafetyRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusBadRequest, ErrType: "invalid_request_error", ErrCode: "content_filter", Message: said}
-	case agyQuotaRe.MatchString(said):
+	case agyCreditsRe.MatchString(said):
+		return &agyScreenError{Status: http.StatusTooManyRequests, ErrType: "rate_limit_error", ErrCode: "agy_credits_low", Message: said}
+	case agyQuotaRe.MatchString(said) && !agyShortRateRe.MatchString(said):
 		return &agyScreenError{
 			Status:            http.StatusTooManyRequests,
 			ErrType:           "rate_limit_error",
@@ -199,8 +204,15 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 			Message:           "Antigravity quota reached: " + said,
 			RetryAfterSeconds: parseAgyResetSeconds(said),
 		}
-	case agyCreditsRe.MatchString(said):
-		return &agyScreenError{Status: http.StatusTooManyRequests, ErrType: "rate_limit_error", ErrCode: "agy_credits_low", Message: said}
+	case agyRateRe.MatchString(said) || agyQuotaRe.MatchString(said):
+		// A generic 429 or model capacity error says nothing about remaining quota.
+		return &agyScreenError{
+			Status:            http.StatusTooManyRequests,
+			ErrType:           "rate_limit_error",
+			ErrCode:           "agy_rate_limited",
+			Message:           said,
+			RetryAfterSeconds: parseAgyResetSeconds(said),
+		}
 	case agyVerifyRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_verification_required", Message: said}
 	case agyEligibilityRe.MatchString(said) && !agyNetworkErrRe.MatchString(said):
@@ -212,15 +224,6 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 	default:
 		if m := agyStatusLineRe.FindStringSubmatch(said); len(m) == 4 {
 			code, _ := strconv.Atoi(m[2])
-			if code == http.StatusTooManyRequests || agyQuotaRe.MatchString(said) {
-				return &agyScreenError{
-					Status:            http.StatusTooManyRequests,
-					ErrType:           "rate_limit_error",
-					ErrCode:           "agy_quota_reached",
-					Message:           "Antigravity quota or rate limit reached: " + said,
-					RetryAfterSeconds: parseAgyResetSeconds(said),
-				}
-			}
 			if code == http.StatusUnauthorized {
 				return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: said}
 			}
@@ -304,4 +307,44 @@ func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
 		}
 		return nil
 	}
+}
+
+// detectAgyRetryRateLimit inspects newly appended cli.log lines from the current turn.
+// agy's internal machine_generate loop retries HTTP 429 with exponential backoff for
+// 140-160s before printing a terminal TUI notice, which causes upstream clients to
+// cancel with 499. Once agy hits attempt >= 2 on a 429/ResourceExhausted (~5s), fail
+// fast with 429 so the gateway can immediately cool down or fail over to another seat.
+func detectAgyRetryRateLimit(logDelta string) *agyScreenError {
+	if strings.TrimSpace(logDelta) == "" {
+		return nil
+	}
+	for _, rawLine := range strings.Split(logDelta, "\n") {
+		m := agyRetry429Re.FindStringSubmatch(rawLine)
+		if len(m) < 2 {
+			continue
+		}
+		attempt, err := strconv.Atoi(m[1])
+		if err != nil || attempt < 2 {
+			continue
+		}
+		line := strings.Join(strings.Fields(rawLine), " ")
+		if idx := strings.Index(line, "] "); idx >= 0 && idx+2 < len(line) {
+			line = strings.TrimSpace(line[idx+2:])
+		}
+		if len(line) > 400 {
+			line = line[:400]
+		}
+		errCode := "agy_rate_limited"
+		if agyQuotaRe.MatchString(line) && !agyShortRateRe.MatchString(line) {
+			errCode = "agy_quota_reached"
+		}
+		return &agyScreenError{
+			Status:            http.StatusTooManyRequests,
+			ErrType:           "rate_limit_error",
+			ErrCode:           errCode,
+			Message:           line,
+			RetryAfterSeconds: parseAgyResetSeconds(line),
+		}
+	}
+	return nil
 }

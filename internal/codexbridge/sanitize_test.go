@@ -1,7 +1,11 @@
 package codexbridge
 
 import (
+	"encoding/json"
+	"fmt"
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
@@ -87,15 +91,26 @@ func TestSanitizeCodexToolsAndCallPairs(t *testing.T) {
 	}
 	repaired := sanitizeCodexInputCalls(items)
 	if len(repaired) != 3 {
-		t.Fatalf("expected 3 repaired items (call + synthetic output + user), got %d: %#v", len(repaired), repaired)
+		t.Fatalf("expected orphan note, call and user message, got %d: %#v", len(repaired), repaired)
 	}
 	if _, hasID := repaired[2].(map[string]any)["id"]; hasID {
 		t.Fatalf("expected rs_ item id stripped for store=false backend, got %#v", repaired[2])
 	}
-	if repaired[0].(map[string]any)["call_id"] != "call_dangling" {
-		t.Fatalf("expected orphan dropped and call_dangling first, got %#v", repaired[0])
+	if repaired[0].(map[string]any)["content"] != "[Previous tool result; call_id=orphan_1]: stale" || repaired[1].(map[string]any)["call_id"] != "call_dangling" {
+		t.Fatalf("lost a historical result or changed the pending call: %v", repaired)
 	}
-	if repaired[1].(map[string]any)["type"] != "function_call_output" || repaired[1].(map[string]any)["call_id"] != "call_dangling" {
-		t.Fatalf("expected synthetic output for dangling call, got %#v", repaired[1])
+}
+
+func TestStandaloneOutputKeptOnCodex(t *testing.T) {
+	h := &WorkerHandler{modelsFetched: time.Now()}
+	for _, typ := range []string{"function_call_output", "custom_tool_call_output"} {
+		for _, id := range []string{"", `,"call_id":""`} {
+			req := fmt.Sprintf(`{"model":"gpt-5","input":[{"id":"fc_notification","type":%q,"name":"send_message_to_thread","namespace":"codex_app","output":"native notice"%s}]}`, typ, id)
+			body, _, _, err := h.prepareResponsesBody(t.Context(), []byte(req))
+			var got, want struct{ Input []any }
+			if err != nil || json.Unmarshal([]byte(req), &want) != nil || json.Unmarshal(body, &got) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatal(string(body), err)
+			}
+		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,10 @@ func isValidGroupID(groupID string) bool {
 }
 
 func main() {
+	strategy, strategyErr := scheduler.ParseStrategy(os.Getenv("APIARY_ROUTING_STRATEGY"))
+	if strategyErr != nil {
+		log.Fatal(strategyErr)
+	}
 	listenAddr := envOr("APIARY_LISTEN_ADDR", "127.0.0.1:8080")
 	dataDir := envOr("APIARY_DATA_DIR", "./data")
 	netdSock := envOr("APIARY_NETD_SOCK", filepath.Join(dataDir, "netd.sock"))
@@ -805,14 +810,14 @@ func main() {
 	gw := &gateway.Gateway{
 		Store:          st,
 		Guard:          g,
-		Strategy:       scheduler.StrategySmart,
+		Strategy:       strategy,
 		LoadTracker:    loadTracker,
 		Traffic:        trafficMeter,
 		Forward:        workerFwd,
 		OnPurgeAccount: purgeForwardClient,
 		ModelsFunc: func(ctx context.Context) ([]provider.ModelOption, error) {
 			var all []provider.ModelOption
-			for _, p := range []provider.ProviderName{provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy} {
+			for _, p := range provider.WorkerProviders() {
 				ms, err := buildModelCatalog(ctx, p, "", false, true)
 				if err == nil {
 					all = append(all, ms...)
@@ -822,7 +827,7 @@ func main() {
 		},
 		ModelsForGroupFunc: func(ctx context.Context, groupID string) ([]provider.ModelOption, error) {
 			var all []provider.ModelOption
-			for _, p := range []provider.ProviderName{provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy} {
+			for _, p := range provider.WorkerProviders() {
 				ms, err := buildModelCatalog(ctx, p, groupID, false, true)
 				if err == nil {
 					all = append(all, ms...)
@@ -870,11 +875,16 @@ func main() {
 					cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
 				}
 				var famMap, exhaustedPools map[string]time.Time
+				var poolQuotas map[string]provider.PoolQuota
 				extraUsageEnabled := false
 				if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
 					var rawFam map[string]string
 					if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil && len(rawFam) > 0 {
 						for fam, ts := range rawFam {
+							if fam == provider.PoolQuotaMetadata {
+								_ = json.Unmarshal([]byte(ts), &poolQuotas)
+								continue
+							}
 							if fam == "meta:extra_usage" {
 								extraUsageEnabled = ts == "1"
 								continue
@@ -929,6 +939,7 @@ func main() {
 					CooldownUntil:     cdUntil,
 					FamilyCooldowns:   famMap,
 					ExhaustedPools:    exhaustedPools,
+					PoolQuotas:        poolQuotas,
 					AllowedModels:     a.AllowedModels,
 					ExtraModels:       extraIDs,
 					DeniedModels:      deniedModels,
@@ -1221,9 +1232,7 @@ func main() {
 			if req.Provider == "" {
 				req.Provider = provider.ProviderClaudeCode
 			}
-			switch req.Provider {
-			case provider.ProviderClaudeCode, provider.ProviderCodex, provider.ProviderGrok, provider.ProviderAgy:
-			default:
+			if !slices.Contains(provider.WorkerProviders(), req.Provider) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的订阅平台: " + string(req.Provider)})
 				return
 			}

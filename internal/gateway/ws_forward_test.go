@@ -95,7 +95,7 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 	}
 
 	// 1c. Clean warmup (generate:false) followed by turn referencing previous_response_id merges
-	// warmup input/instructions at the gateway layer before Guard & Forward (Magpie-style).
+	// only the warmup input at the gateway layer before Guard & Forward (Magpie-style).
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","generate":false,"instructions":"be concise","input":"warmup context"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 		t.Fatalf("expected warmup response id, got %s", string(msg))
 	}
 
-	// 2. Clean 1st turn continuing from warmup selects codex-b, carries merged warmup input & instructions,
+	// 2. Clean 1st turn continuing from warmup selects codex-b, carries the input without inheriting instructions,
 	// strips previous_response_id, and succeeds with RPM=1!
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6-luna","previous_response_id":"`+warmDone.Response.ID+`","input":"hello"}`)); err != nil {
 		t.Fatal(err)
@@ -135,8 +135,8 @@ func TestGatewayWebSocketPerTurnPipeline(t *testing.T) {
 	}
 	fwdBodyStr := string(lastForwardBody)
 	mu.Unlock()
-	if !strings.Contains(fwdBodyStr, "warmup context") || !strings.Contains(fwdBodyStr, "be concise") || strings.Contains(fwdBodyStr, "previous_response_id") {
-		t.Fatalf("expected gateway-merged warmup input/instructions with previous_response_id stripped, got %s", fwdBodyStr)
+	if !strings.Contains(fwdBodyStr, "warmup context") || strings.Contains(fwdBodyStr, "be concise") || strings.Contains(fwdBodyStr, "previous_response_id") {
+		t.Fatalf("expected warmup input alone with previous_response_id stripped, got %s", fwdBodyStr)
 	}
 
 	// 3. 2nd turn hits RPM=1 limit.

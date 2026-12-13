@@ -191,7 +191,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?), (2, ?), (3, ?), (4, ?)`, now, now, now, now); err != nil {
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?), (2, ?), (3, ?), (4, ?), (5, ?)`, now, now, now, now, now); err != nil {
 		return fmt.Errorf("record migration: %w", err)
 	}
 	return tx.Commit()
@@ -629,60 +629,16 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 	_ = json.Unmarshal([]byte(rawFam), &limits)
 
 	if prov == provider.ProviderAgy && len(rep.Windows) > 0 {
-		// Aggregate all windows belonging to the same Agy pool FIRST (e.g. 5h + 7d windows in
-		// the same pool) so a healthy 7d window never erases an exhausted 5h window.
-		type poolAgg struct {
-			maxUtil float64
-			resetAt string
-		}
-		byPool := make(map[string]*poolAgg)
-		for _, w := range rep.Windows {
-			poolName := strings.TrimSpace(w.Pool)
-			if poolName == "" {
-				poolName = strings.TrimSpace(w.Name)
+		summary := mergeAgyWindows(limits, rep, now)
+		if rep.UsageScope != "partial" {
+			cur5h, cur7d = summary.Used5h, summary.Used7d
+			curReset5h, curReset7d = "", ""
+			if !summary.Reset5h.IsZero() {
+				curReset5h = summary.Reset5h.Format(time.RFC3339)
 			}
-			if poolName == "" {
-				poolName = strings.TrimSpace(w.Key)
+			if !summary.Reset7d.IsZero() {
+				curReset7d = summary.Reset7d.Format(time.RFC3339)
 			}
-			if poolName == "" {
-				continue
-			}
-			agg := byPool[poolName]
-			if agg == nil {
-				agg = &poolAgg{maxUtil: w.Utilization, resetAt: strings.TrimSpace(w.ResetsAt)}
-				byPool[poolName] = agg
-				continue
-			}
-			if w.Utilization > agg.maxUtil {
-				agg.maxUtil = w.Utilization
-				agg.resetAt = strings.TrimSpace(w.ResetsAt)
-			} else if w.Utilization == agg.maxUtil && strings.TrimSpace(w.ResetsAt) > agg.resetAt {
-				agg.resetAt = strings.TrimSpace(w.ResetsAt)
-			}
-		}
-		minPct := -1.0
-		minReset := ""
-		for poolName, agg := range byPool {
-			if minPct < 0 || agg.maxUtil < minPct || (agg.maxUtil == minPct && agg.resetAt != "" && (minReset == "" || agg.resetAt < minReset)) {
-				minPct = agg.maxUtil
-				minReset = agg.resetAt
-			}
-			quotaKey := "quota:" + poolName
-			if agg.maxUtil >= 100 {
-				until := agg.resetAt
-				if until == "" {
-					until = now.Add(30 * time.Minute).Format(time.RFC3339)
-				}
-				limits[quotaKey] = until
-			} else {
-				delete(limits, quotaKey)
-			}
-		}
-		if minPct >= 0 {
-			cur5h = minPct
-			cur7d = minPct
-			curReset5h = minReset
-			curReset7d = minReset
 		}
 	} else {
 		has5h := rep.Quota5hUsedPct > 0 || strings.TrimSpace(rep.Reset5hAt) != ""

@@ -1,7 +1,6 @@
 package codexbridge
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -22,21 +21,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const (
-	codexTurnStateTTL        = 2 * time.Hour
-	codexTurnStateMaxEntries = 512
-)
-
-type codexTurnStateEntry struct {
-	state string
-	at    time.Time
-}
-
 // WorkerHandler serves canonical /v1/responses, /_internal/usage, /_internal/models, and /healthz
 // inside a Codex Hive Pod over the pod-isolated network.
 type WorkerHandler struct {
-	cfg Config
-	tm  *TokenManager
+	sockets socketPool
+	cfg     Config
+	tm      *TokenManager
 
 	modelsMu      sync.Mutex
 	modelsFetched time.Time
@@ -44,8 +34,8 @@ type WorkerHandler struct {
 	basePrompts   map[string]string
 
 	turnStateMu     sync.Mutex
-	turnStates      map[string]codexTurnStateEntry // turnKey -> state
-	knownTurnStates map[string]time.Time           // state -> last seen (account-ownership validation)
+	turnStates      codexTurnCache // (gateway key, thread + turn) -> state
+	knownTurnStates codexTurnCache // (gateway key, state) -> last seen
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -54,103 +44,8 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		cfg:             cfg,
 		tm:              NewTokenManager(cfg),
 		basePrompts:     make(map[string]string),
-		turnStates:      make(map[string]codexTurnStateEntry),
-		knownTurnStates: make(map[string]time.Time),
-	}
-}
-
-// extractCodexTurnKey builds a Magpie-aligned turn-scoped cache key (thread + "\x00" + turn_id)
-// from X-Codex-Turn-Metadata (or body client_metadata.turn_id), falling back to cacheKey when
-// no turn_id is present so a new turn never inherits a stale turn's x-codex-turn-state.
-func extractCodexTurnKey(hdr http.Header, cacheKey, bodyTurnID string) string {
-	turnID := strings.TrimSpace(bodyTurnID)
-	if turnID == "" && hdr != nil {
-		if raw := strings.TrimSpace(hdr.Get("X-Codex-Turn-Metadata")); raw != "" {
-			var meta struct {
-				TurnID string `json:"turn_id"`
-			}
-			if json.Unmarshal([]byte(raw), &meta) == nil {
-				turnID = strings.TrimSpace(meta.TurnID)
-			}
-		}
-	}
-	if turnID != "" {
-		return cacheKey + "\x00" + turnID
-	}
-	return cacheKey
-}
-
-// loadTurnState returns the cached per-account x-codex-turn-state matching Magpie codex_turnstate.go:
-// if incomingState was previously issued by this account's upstream, prefer it; else return the
-// cached state for turnKey if still within TTL.
-func (h *WorkerHandler) loadTurnState(turnKey, incomingState string) string {
-	now := time.Now()
-	h.turnStateMu.Lock()
-	defer h.turnStateMu.Unlock()
-	if s := strings.TrimSpace(incomingState); s != "" {
-		if seenAt, ok := h.knownTurnStates[s]; ok && now.Sub(seenAt) <= codexTurnStateTTL {
-			h.knownTurnStates[s] = now
-			return s
-		}
-	}
-	if turnKey == "" {
-		return ""
-	}
-	ent, ok := h.turnStates[turnKey]
-	if !ok {
-		return ""
-	}
-	if now.Sub(ent.at) > codexTurnStateTTL {
-		delete(h.turnStates, turnKey)
-		return ""
-	}
-	ent.at = now
-	h.turnStates[turnKey] = ent
-	return ent.state
-}
-
-// saveTurnState stores the latest per-account x-codex-turn-state returned by the ChatGPT backend.
-func (h *WorkerHandler) saveTurnState(turnKey, state string) {
-	state = strings.TrimSpace(state)
-	if state == "" {
-		return
-	}
-	now := time.Now()
-	h.turnStateMu.Lock()
-	defer h.turnStateMu.Unlock()
-	if h.turnStates == nil {
-		h.turnStates = make(map[string]codexTurnStateEntry)
-	}
-	if h.knownTurnStates == nil {
-		h.knownTurnStates = make(map[string]time.Time)
-	}
-	if len(h.turnStates) >= codexTurnStateMaxEntries {
-		for k, v := range h.turnStates {
-			if now.Sub(v.at) > codexTurnStateTTL {
-				delete(h.turnStates, k)
-			}
-		}
-		for k, at := range h.knownTurnStates {
-			if now.Sub(at) > codexTurnStateTTL {
-				delete(h.knownTurnStates, k)
-			}
-		}
-		if len(h.turnStates) >= codexTurnStateMaxEntries {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, v := range h.turnStates {
-				if oldestKey == "" || v.at.Before(oldestAt) {
-					oldestKey, oldestAt = k, v.at
-				}
-			}
-			if oldestKey != "" {
-				delete(h.turnStates, oldestKey)
-			}
-		}
-	}
-	h.knownTurnStates[state] = now
-	if turnKey != "" {
-		h.turnStates[turnKey] = codexTurnStateEntry{state: state, at: now}
+		turnStates:      make(codexTurnCache),
+		knownTurnStates: make(codexTurnCache),
 	}
 }
 
@@ -162,7 +57,7 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/_internal/models", h.handleModels)
 }
 
-func (h *WorkerHandler) Close() {}
+func (h *WorkerHandler) Close() { h.sockets.close() }
 
 func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -349,6 +244,10 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 
 	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
+	// Managed workers receive complete input. Only standalone workers need a local store.
+	if r.Header.Get("X-Apiary-History") == "gateway" {
+		scopeKey = ""
+	}
 	prepared, err := h.prepareResponsesRequest(r.Context(), scopeKey, rawBody)
 	if err != nil {
 		code := "invalid_json"
@@ -361,96 +260,109 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cacheKey := prepared.cacheKey
-	if cacheKey == "" {
-		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
-	}
-	turnKey := extractCodexTurnKey(r.Header, cacheKey, prepared.turnID)
-	incomingTurnState := strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
-	resp, err := h.doUpstream(r.Context(), prepared.body, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
-	if err != nil {
-		if errors.Is(err, ErrAuthExpired) {
-			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
-			return
-		}
-		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
+	resp := h.sendPreparedResponses(w, r, prepared, prepared.body)
+	if resp == nil {
 		return
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), prepared.body, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), true)
-		if rerr != nil {
-			if errors.Is(rerr, ErrAuthExpired) {
-				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
-				return
-			}
-			writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", rerr.Error())
-			return
-		}
-		resp = retryResp
 	}
 	defer resp.Body.Close()
 
-	if quota := ParseCodexLimitHeaders(resp.Header, time.Now().UTC()); quota != nil {
-		if qb, err := json.Marshal(quota); err == nil {
-			w.Header().Set("X-Apiary-Quota", string(qb))
-		}
-	}
-
-	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		if resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(string(errBody)), "invalid_encrypted_content") {
-			if strippedBody, stripped := stripAllEncryptedContentFromBody(prepared.body); stripped {
-				retryResp, rerr := h.doUpstream(r.Context(), strippedBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
-				if rerr == nil {
-					defer retryResp.Body.Close()
-					if quota := ParseCodexLimitHeaders(retryResp.Header, time.Now().UTC()); quota != nil {
-						if qb, err := json.Marshal(quota); err == nil {
-							w.Header().Set("X-Apiary-Quota", string(qb))
-						}
-					}
-					if retryResp.StatusCode >= 400 {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(retryResp.StatusCode)
-						_, _ = io.Copy(w, io.LimitReader(retryResp.Body, 2<<20))
-						return
-					}
-					saveTurn := func(completedPayload []byte) {
-						if respID, outItems := extractCompletedResponse(completedPayload); respID != "" {
-							sharedPrevResponses.Save(scopeKey, respID, prepared.instructions, prepared.inputItems, outItems, time.Now())
-						}
-					}
-					if prepared.clientStream {
-						h.relaySSE(r.Context(), w, retryResp, saveTurn)
-						return
-					}
-					h.aggregateSSEToJSON(w, retryResp, saveTurn)
-					return
-				}
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(errBody)
-		return
-	}
-
 	saveTurn := func(completedPayload []byte) {
+		if scopeKey == "" {
+			return
+		}
 		if respID, outItems := extractCompletedResponse(completedPayload); respID != "" {
 			sharedPrevResponses.Save(scopeKey, respID, prepared.instructions, prepared.inputItems, outItems, time.Now())
 		}
 	}
 
 	if prepared.clientStream {
-		h.relaySSE(r.Context(), w, resp, saveTurn)
+		h.relaySSE(r.Context(), w, resp, saveTurn, prepared)
 		return
 	}
-	h.aggregateSSEToJSON(w, resp, saveTurn)
+	h.aggregateSSEToJSON(w, resp, saveTurn, prepared)
+}
+
+// sendPreparedResponses applies the same retry policy to a generation and a
+// compaction trigger. On success the caller owns the open response body.
+// On failure the upstream error has already been sent to the caller.
+func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Request, prepared *preparedResponses, body []byte) *http.Response {
+	cacheKey := prepared.cacheKey
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
+	}
+	turnKey := extractCodexTurnKey(r.Header, prepared.turn.Thread, prepared.turn.Turn)
+	incomingTurnState := prepared.turnState
+	if incomingTurnState == "" {
+		incomingTurnState = strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
+	}
+	client := r.Header
+	if prepared.liteMetadata {
+		client = client.Clone()
+		client.Set(liteHeader, "true")
+	}
+	protectedCheckpoint := r.Header.Get("X-Apiary-Checkpoint") == "1"
+	var refreshed, forceRefresh bool
+	// At most one retry without stale reasoning, then one without a
+	// foreign compaction if that too was explicitly refused.
+	contentRetries := 0
+	for {
+		resp, err := h.doUpstream(r.Context(), r.Header.Get("X-Apiary-Gateway-Key-Id"), body, cacheKey, turnKey, incomingTurnState, client, forceRefresh)
+		if err != nil {
+			if errors.Is(err, ErrAuthExpired) {
+				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
+			} else {
+				writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
+			}
+			return nil
+		}
+		forceRefresh = false
+		if quota := ParseCodexLimitHeaders(resp.Header, time.Now().UTC()); quota != nil {
+			if qb, err := json.Marshal(quota); err == nil {
+				w.Header().Set("X-Apiary-Quota", string(qb))
+			}
+		}
+		if resp.StatusCode < 400 {
+			if contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content":`)) && rejectedHistoryPrelude(r.Context(), resp) {
+				if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
+					resp.Body.Close()
+					body, contentRetries = stripped, contentRetries+1
+					continue
+				}
+			}
+			return resp
+		}
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		failure := provider.DecodeStreamError(errBody)
+		var progress responseProgress
+		if json.Valid(errBody) {
+			progress.observeEnvelope(errBody)
+			progress.writeHeaders(w)
+		}
+		if provider.IsPolicyError(failure.Code) || provider.IsPolicyError(failure.Type) {
+			resp.StatusCode = http.StatusBadRequest
+		} else if resp.StatusCode == http.StatusUnauthorized && !refreshed && !progress.started {
+			refreshed, forceRefresh = true, true
+			continue
+		} else if contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
+			if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
+				body, contentRetries = stripped, contentRetries+1
+				continue
+			}
+		}
+		for k, v := range provider.ResponseErrorHeaders(resp.Header) {
+			w.Header().Set(k, v)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(errBody)
+		return nil
+	}
 }
 
 // Fields rejected by ChatGPT Codex backend (/backend-api/codex/responses).
 var codexDroppedFields = []string{
-	"background", "conversation", "enable_thinking", "max_output_tokens", "max_tool_calls",
+	"background", "conversation", "enable_thinking", "max_output_tokens", "max_completion_tokens", "max_tool_calls",
 	"metadata", "moderation", "multi_agent", "prompt", "prompt_cache_options",
 	"prompt_cache_retention", "safety_identifier", "temperature", "thinking",
 	"top_logprobs", "top_p", "truncation", "user", "previous_response_id",
@@ -466,7 +378,7 @@ func filterCodexTools(tools []any) []any {
 	return slices.DeleteFunc(tools, func(t any) bool {
 		tm, _ := t.(map[string]any)
 		typ, _ := tm["type"].(string)
-		return slices.Contains(codexHostedTools, typ)
+		return slices.Contains(codexHostedTools, typ) && !(typ == "tool_search" && tm["execution"] == "client")
 	})
 }
 
@@ -476,10 +388,14 @@ var (
 )
 
 type preparedResponses struct {
+	names        map[string]string
+	model        string
 	body         []byte
 	clientStream bool
 	cacheKey     string
-	turnID       string
+	turn         codexTurnMetadata
+	turnState    string
+	liteMetadata bool
 	instructions string
 	inputItems   []any
 }
@@ -507,12 +423,13 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	if k, ok := m["prompt_cache_key"].(string); ok {
 		cacheKey = strings.TrimSpace(k)
 	}
-	var turnID string
-	if cm, ok := m["client_metadata"].(map[string]any); ok {
-		if tid, ok := cm["turn_id"].(string); ok {
-			turnID = strings.TrimSpace(tid)
-		}
-	}
+	cm, _ := m["client_metadata"].(map[string]any)
+	turn := codexMetadata(cm)
+	liteFlag, _ := cm[liteMetadata].(string)
+	// Socket clients carry the state in the body. Let the worker validate
+	// its owner before restoring it to a socket frame or HTTP header.
+	turnState, _ := cm["x-codex-turn-state"].(string)
+	delete(cm, "x-codex-turn-state")
 	if conv, hasConv := m["conversation"]; hasConv && conv != nil {
 		if s, ok := conv.(string); !ok || strings.TrimSpace(s) != "" {
 			return nil, errConversationUnsupported
@@ -555,9 +472,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 			if item["role"] == "system" {
 				item["role"] = "developer"
 			}
-			if tools, ok := item["tools"].([]any); ok && item["type"] == "additional_tools" {
-				item["tools"] = filterCodexTools(tools)
-			}
+
 		}
 		inputSlice = in
 	case map[string]any:
@@ -575,6 +490,12 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		inputSlice = combined
 	}
 	inputSlice = sanitizeCodexInputCalls(inputSlice)
+	for _, it := range inputSlice {
+		item, _ := it.(map[string]any)
+		if tools, ok := item["tools"].([]any); ok && (item["type"] == "additional_tools" || item["type"] == "tool_search_output") {
+			item["tools"] = sanitizeCodexTools(tools)
+		}
+	}
 	savedInputItems := inputSlice
 	m["input"] = inputSlice
 	sanitizeCodexEncryptedContent(m, false)
@@ -643,15 +564,21 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	// ChatGPT Codex backend requires store=false and stream=true.
 	m["store"] = false
 	m["stream"] = true
+	applyCodexDefaults(m, lite)
+	names := codexToolNames(m)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
 	}
 	return &preparedResponses{
+		names:        names,
+		model:        model,
 		body:         b,
 		clientStream: clientStream,
 		cacheKey:     cacheKey,
-		turnID:       turnID,
+		turn:         turn,
+		turnState:    strings.TrimSpace(turnState),
+		liteMetadata: cm[liteMetadata] == true || strings.EqualFold(liteFlag, "true"),
 		instructions: savedInstructions,
 		inputItems:   savedInputItems,
 	}, nil
@@ -728,7 +655,9 @@ func codexConversationKey(instructions string, input []any) string {
 	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:32]
 }
 
-func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, turnKey, incomingTurnState, clientVer string, forceRefresh bool) (*http.Response, error) {
+var codexClientVersionRE = regexp.MustCompile(`\d+\.\d+\.\d+`)
+
+func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byte, cacheKey, turnKey, incomingTurnState string, client http.Header, forceRefresh bool) (*http.Response, error) {
 	tok, accountID, err := h.tm.Token(ctx, forceRefresh)
 	if err != nil {
 		return nil, err
@@ -745,10 +674,11 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, t
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	ver := h.cfg.effectiveCodexVersion()
-	if strings.TrimSpace(clientVer) != "" {
-		ver = strings.TrimSpace(clientVer)
+	if requested := codexClientVersionRE.FindString(client.Get("version")); requested != "" && compareSemver(requested, ver) > 0 {
+		ver = requested
 	}
 	req.Header.Set("version", ver)
+	CopyTurnHeaders(req.Header, client)
 	req.Header.Set("x-client-request-id", uuid.NewString())
 	ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
 	if cacheKey != "" {
@@ -756,163 +686,94 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, cacheKey, t
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
 	}
-	if ts := h.loadTurnState(turnKey, incomingTurnState); ts != "" {
+	if ts := h.loadTurnState(scope, turnKey, incomingTurnState); ts != "" {
 		req.Header.Set("x-codex-turn-state", ts)
 	}
-	applyCodexZstdBody(req, body)
-	resp, err := h.cfg.HTTPClient.Do(req)
+	resp, err := h.socketResponse(req, body, scope)
+	if resp == nil && err == nil {
+		applyCodexZstdBody(req, body)
+		resp, err = h.cfg.HTTPClient.Do(req)
+	}
 	if err == nil && resp != nil {
 		if ts := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); ts != "" {
-			h.saveTurnState(turnKey, ts)
+			h.saveTurnState(scope, turnKey, ts)
 		}
 	}
 	return resp, err
 }
 
-func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response, onCompleted func([]byte)) {
+func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response, onCompleted func([]byte), prepared ...*preparedResponses) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64<<10), 4<<20)
-
-	var curEvent string
-	var curData strings.Builder
-	flushEvent := func() {
-		data := strings.TrimSpace(curData.String())
-		ev := curEvent
-		curEvent = ""
-		curData.Reset()
-		if data == "" {
-			return
-		}
-		if ev == "codex.rate_limits" || strings.Contains(data, `"codex.rate_limits"`) {
-			if q := ParseCodexRateLimitEvent([]byte(data), time.Now().UTC()); q != nil {
+	var ended, writeFailed bool
+	var progress responseProgress
+	var tail provider.ResponseTail
+	if len(prepared) > 0 {
+		tail.Model = prepared[0].model
+	}
+	readResponseEvents(ctx, resp.Body, &tail, func(e responseEvent) bool {
+		e.restoreToolNames(prepared)
+		ended = e.failed || provider.ResponseTerminal(e.Type)
+		if e.Type == "codex.rate_limits" {
+			if q := ParseCodexRateLimitEvent([]byte(e.data), time.Now().UTC()); q != nil {
 				if qb, err := json.Marshal(q); err == nil {
-					_, _ = fmt.Fprintf(w, ": apiary-quota %s\n\n", string(qb))
+					_, _ = fmt.Fprintf(w, ": apiary-quota %s\n\n", qb)
 				}
 			}
 		}
-		if ev == "response.completed" || strings.Contains(data, `"response.completed"`) {
+		if e.Type == "response.completed" && !e.failed && !e.incomplete && len(e.Response) > 0 {
 			if onCompleted != nil {
-				onCompleted([]byte(data))
-			}
-			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
-				_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=0 cr=%d\n\n", inTok, outTok, crTok)
+				onCompleted([]byte(e.data))
 			}
 		}
-		if ev != "" {
-			_, _ = fmt.Fprintf(w, "event: %s\n", ev)
+		progress.observe(e)
+		if ended {
+			progress.writeUsageComment(w)
 		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+		if e.name != "" {
+			_, _ = fmt.Fprintf(w, "event: %s\n", e.name)
+		}
+		_, err := fmt.Fprintf(w, "data: %s\n\n", strings.ReplaceAll(e.data, "\n", "\ndata: "))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		writeFailed = err != nil
+		return !writeFailed
+	})
+	// HTTP status is already committed. Report the lost turn on the wire
+	// without retrying it or replacing a terminal supplied by the upstream.
+	if !ended && !writeFailed && ctx.Err() == nil {
+		progress.writeUsageComment(w)
+		_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", tail.Cut())
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return
-		}
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" {
-			flushEvent()
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "event:"); ok {
-			curEvent = strings.TrimSpace(after)
-		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
-			if curData.Len() > 0 {
-				curData.WriteByte('\n')
-			}
-			curData.WriteString(strings.TrimSpace(after))
-		}
-	}
-	flushEvent()
 }
 
-func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response, onCompleted func([]byte)) {
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64<<10), 4<<20)
-
-	var completedResp json.RawMessage
-	var curData strings.Builder
-	var curEvent string
-
-	process := func() {
-		data := strings.TrimSpace(curData.String())
-		ev := curEvent
-		curData.Reset()
-		curEvent = ""
-		if data == "" {
-			return
-		}
-		if ev == "codex.rate_limits" || strings.Contains(data, `"codex.rate_limits"`) {
-			if q := ParseCodexRateLimitEvent([]byte(data), time.Now().UTC()); q != nil {
-				if qb, err := json.Marshal(q); err == nil {
-					w.Header().Set("X-Apiary-Quota", string(qb))
-				}
-			}
-		}
-		var env struct {
-			Type     string          `json:"type"`
-			Response json.RawMessage `json:"response"`
-		}
-		if json.Unmarshal([]byte(data), &env) == nil && env.Type == "response.completed" && len(env.Response) > 0 {
-			completedResp = env.Response
-			if onCompleted != nil {
-				onCompleted([]byte(data))
-			}
-			if inTok, outTok, crTok := extractCompletedUsage([]byte(data)); inTok > 0 || outTok > 0 {
-				w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
-			}
-		}
+func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response, onCompleted func([]byte), prepared ...*preparedResponses) {
+	ctx := context.Background()
+	if resp.Request != nil {
+		ctx = resp.Request.Context()
 	}
-
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" {
-			process()
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "event:"); ok {
-			curEvent = strings.TrimSpace(after)
-		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
-			if curData.Len() > 0 {
-				curData.WriteByte('\n')
-			}
-			curData.WriteString(strings.TrimSpace(after))
-		}
+	terminal := collectTerminal(ctx, resp.Body, w, prepared...)
+	if terminal.failed {
+		provider.DecodeStreamError([]byte(terminal.data)).WriteHTTP(w)
+		return
 	}
-	process()
-
-	if len(completedResp) == 0 {
+	if len(terminal.Response) == 0 {
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_incomplete_stream", "upstream stream ended without response.completed")
 		return
 	}
+	if onCompleted != nil && terminal.Type == "response.completed" && !terminal.incomplete {
+		onCompleted([]byte(terminal.data))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(completedResp)
-}
-
-func extractCompletedUsage(data []byte) (inTok, outTok, crTok int64) {
-	var env struct {
-		Response struct {
-			Usage struct {
-				InputTokens        int64 `json:"input_tokens"`
-				OutputTokens       int64 `json:"output_tokens"`
-				InputTokensDetails struct {
-					CachedTokens int64 `json:"cached_tokens"`
-				} `json:"input_tokens_details"`
-			} `json:"usage"`
-		} `json:"response"`
-	}
-	if json.Unmarshal(data, &env) != nil {
-		return 0, 0, 0
-	}
-	return env.Response.Usage.InputTokens, env.Response.Usage.OutputTokens, env.Response.Usage.InputTokensDetails.CachedTokens
+	_, _ = w.Write(terminal.Response)
 }
 
 func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {

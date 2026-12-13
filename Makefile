@@ -1,7 +1,8 @@
-.PHONY: all build build-linux test test-race web-install web-build web-typecheck web-dist-seed clean
+.PHONY: all build build-linux hive-image test test-race web-install web-build web-typecheck web-dist-seed clean
 
 BIN_DIR := bin
 LDFLAGS := -s -w
+APIARY_HIVE_IMAGE ?= apiary-hive:local
 
 all: web-build build
 
@@ -34,6 +35,9 @@ build-linux: web-build
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-init ./cmd/apiary-init
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-worker ./cmd/apiary-worker
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-mcp-helper ./cmd/apiary-mcp-helper
+
+hive-image: build-linux
+	docker build --platform linux/amd64 -f deploy/Dockerfile.hive -t "$(APIARY_HIVE_IMAGE)" $(BIN_DIR)/linux-amd64
 
 test: web-dist-seed
 	go test -count=1 ./...

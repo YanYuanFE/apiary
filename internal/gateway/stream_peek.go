@@ -5,60 +5,29 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 const (
-	maxSSEPeekBytes   = 512 << 10
+	maxSSEPeekBytes   = 1 << 20
+	holdLead          = 4 * time.Minute
 	defaultSSEPeekTTL = 15 * time.Second
 )
 
-// classifyStreamFailureStatus maps an upstream SSE response.failed / error payload
-// to a canonical HTTP status code, matching Magpie's streamStatus (fallback.go):
-//   - client/request validation errors (e.g. json_object, context_length_exceeded) -> 400
-//   - upstream server overload (server_is_overloaded) -> 529
-//   - billing / credit exhaustion -> 402
-//   - rate limit / quota exhaustion -> 429
-//   - all other upstream stream failures -> 502
-func classifyStreamFailureStatus(errCode, errMsg string) int {
-	l := strings.ToLower(strings.TrimSpace(errCode + " " + errMsg))
-	switch {
-	case strings.Contains(l, "context_length"),
-		strings.Contains(l, "too long"),
-		strings.Contains(l, "invalid_request"),
-		strings.Contains(l, "invalid_value"),
-		strings.Contains(l, "missing_required"),
-		strings.Contains(l, "must contain the word"),
-		strings.Contains(l, "json_object"),
-		strings.Contains(l, "unsupported_value"),
-		strings.Contains(l, "bad_request"):
-		return http.StatusBadRequest
-	case strings.Contains(l, "overloaded"),
-		strings.Contains(l, "server_is_overloaded"):
-		return 529
-	case (strings.Contains(l, "insufficient_quota") || strings.Contains(l, "insufficient_balance") || strings.Contains(l, "billing") || strings.Contains(l, "credit")) &&
-		!strings.Contains(l, "rate"):
-		return http.StatusPaymentRequired
-	case strings.Contains(l, "rate_limit"),
-		strings.Contains(l, "rate limit"),
-		strings.Contains(l, "too many requests"),
-		strings.Contains(l, "usage_limit"),
-		strings.Contains(l, "quota_exceeded"):
-		return http.StatusTooManyRequests
-	case strings.Contains(l, "invalid"):
-		return http.StatusBadRequest
-	default:
-		return http.StatusBadGateway
-	}
+func classifyStreamFailureStatus(code, msg string) int {
+	return provider.StreamFailureStatus(code, msg)
 }
 
 type ssePeekResult struct {
+	failure  *provider.StreamError
 	buffered []byte
 	rest     io.ReadCloser // non-nil when stream should be replayed from buffered + rest
 	failed   bool
+	started  bool
 	status   int
 	errCode  string
 	errMsg   string
@@ -174,6 +143,8 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 	var lineCarry []byte
 	var eventName string
 	var dataBuf bytes.Buffer
+	var failure *provider.StreamError
+	var started bool
 
 	flushEvent := func() (done bool, failed bool, code, msg string) {
 		ev := strings.TrimSpace(eventName)
@@ -188,31 +159,31 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			return false, false, "", ""
 		}
 		if bytes.Equal(payload, []byte("[DONE]")) {
-			return true, false, "", ""
+			return true, true, "empty_response", "Upstream returned an empty reply"
 		}
 
 		// Inspect JSON event envelope.
 		var env struct {
-			Type  string `json:"type"`
-			Delta any    `json:"delta"`
-			Error *struct {
-				Code    string `json:"code"`
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
-			Response *struct {
-				Status string `json:"status"`
-				Error  *struct {
-					Code    string `json:"code"`
-					Type    string `json:"type"`
-					Message string `json:"message"`
-				} `json:"error"`
-			} `json:"response"`
+			Type     string `json:"type"`
+			Delta    any    `json:"delta"`
+			Error    json.RawMessage
+			Response json.RawMessage
+			Text     string
+			Part     struct{ Text, Refusal string }
+			Choices  []struct {
+				Finish string `json:"finish_reason"`
+				Delta  struct {
+					Content, Refusal string
+					Tools            []json.RawMessage `json:"tool_calls"`
+					Call             *json.RawMessage  `json:"function_call"`
+				}
+			}
 			Item *struct {
-				Type string `json:"type"`
+				Type    string
+				Content []struct{ Text, Refusal string }
 			} `json:"item"`
 			ContentBlock *struct {
-				Type string `json:"type"`
+				Type, Text string
 			} `json:"content_block"`
 		}
 		if json.Unmarshal(payload, &env) != nil {
@@ -226,40 +197,56 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		}
 
 		// 1. Explicit failure before any substantive output.
-		if typ == "response.failed" || typ == "error" || (env.Response != nil && env.Response.Status == "failed") {
-			if env.Response != nil && env.Response.Error != nil {
-				c := firstNonEmpty(env.Response.Error.Code, env.Response.Error.Type, "response_failed")
-				m := firstNonEmpty(env.Response.Error.Message, c)
-				return true, true, c, m
-			}
-			if env.Error != nil {
-				c := firstNonEmpty(env.Error.Code, env.Error.Type, "upstream_error")
-				m := firstNonEmpty(env.Error.Message, c)
-				return true, true, c, m
-			}
-			return true, true, "upstream_stream_failed", "upstream stream failed"
+		var resp struct {
+			Status string
+			Error  json.RawMessage
+		}
+		if len(env.Response) > 0 {
+			_ = json.Unmarshal(env.Response, &resp)
+		}
+		// The refusal can omit usage already reported by an earlier event.
+		if !started && (len(env.Response) > 0 || bytes.Contains(payload, []byte(`"usage"`))) {
+			started = provider.ResponseStarted(payload)
+		}
+		if provider.StreamFailed(typ, env.Error, resp.Status, resp.Error) {
+			started = started || provider.ResponseStarted(payload)
+			e := provider.DecodeStreamError(payload)
+			failure = &e
+			return true, true, e.Code, e.Message
 		}
 
 		// 2. Pure framing / metadata / reasoning / lead events with no substantive answer or tool call yet -> keep peeking.
 		// Matches Magpie's eventThinking + eventLead (fallback.go:4435-4542), including codex.*
 		// (codex.rate_limits, codex.response.metadata) and response.metadata.
-		if strings.HasPrefix(typ, "codex.") || typ == "response.metadata" {
+		if strings.HasPrefix(typ, "codex.") || typ == "response.metadata" || typ == "keepalive" {
 			return false, false, "", ""
 		}
 		switch typ {
+		case "response.completed":
+			if provider.EmptyCompletion(env.Response) {
+				return true, true, "empty_response", "Upstream completed without output or tokens"
+			}
+			return true, false, "", ""
+		case "response.content_part.added", "response.content_part.done":
+			return env.Part.Text != "" || env.Part.Refusal != "", false, "", ""
+		case "response.output_text.done":
+			return env.Text != "", false, "", ""
 		case "response.created", "response.in_progress", "response.queued",
-			"message_start", "ping",
-			"response.content_part.added", "response.content_part.done",
+			"message_start", "ping", "content_block_stop",
 			"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 			"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
 			"response.reasoning_text.delta", "response.reasoning_text.done":
 			return false, false, "", ""
 		case "response.output_item.added", "response.output_item.done":
-			if env.Item != nil && (env.Item.Type == "function_call" || env.Item.Type == "custom_tool_call") {
+			if env.Item != nil && (env.Item.Type == "function_call" || env.Item.Type == "custom_tool_call" || env.Item.Type == "tool_search_call") {
 				return true, false, "", ""
 			}
-			if typ == "response.output_item.done" && env.Item != nil && env.Item.Type == "message" {
-				return true, false, "", ""
+			if env.Item != nil && env.Item.Type == "message" {
+				for _, p := range env.Item.Content {
+					if p.Text != "" || p.Refusal != "" {
+						return true, false, "", ""
+					}
+				}
 			}
 			return false, false, "", ""
 		case "response.output_text.delta":
@@ -268,18 +255,30 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			}
 			return true, false, "", ""
 		case "content_block_start":
-			if env.ContentBlock != nil && (env.ContentBlock.Type == "thinking" || env.ContentBlock.Type == "redacted_thinking") {
+			if env.ContentBlock != nil && (env.ContentBlock.Type == "thinking" || env.ContentBlock.Type == "redacted_thinking" || env.ContentBlock.Type == "text" && env.ContentBlock.Text == "") {
 				return false, false, "", ""
 			}
 			return true, false, "", ""
 		case "content_block_delta":
 			if dm, ok := env.Delta.(map[string]any); ok {
-				if dt, _ := dm["type"].(string); dt == "thinking_delta" || dt == "signature_delta" {
+				if dt, _ := dm["type"].(string); dt == "thinking_delta" || dt == "signature_delta" || dt == "text_delta" && dm["text"] == "" {
 					return false, false, "", ""
 				}
 			}
 			return true, false, "", ""
 		default:
+			if env.Choices != nil {
+				for _, ch := range env.Choices {
+					if ch.Finish == "error" {
+						return true, true, "upstream_stream_failed", "Upstream chat ended with an error"
+					}
+					d := ch.Delta
+					if ch.Finish != "" || d.Content != "" || d.Refusal != "" || len(d.Tools) > 0 || d.Call != nil {
+						return true, false, "", ""
+					}
+				}
+				return false, false, "", ""
+			}
 			return true, false, "", ""
 		}
 	}
@@ -289,7 +288,10 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		if len(trimmed) == 0 {
 			return flushEvent()
 		}
-		if bytes.HasPrefix(trimmed, []byte("event:")) {
+		if usage, ok := bytes.CutPrefix(trimmed, []byte(": apiary-usage ")); ok {
+			in, out, cc, cr := parseUsageFields(string(usage), "")
+			started = started || in > 0 || out > 0 || cc > 0 || cr > 0
+		} else if bytes.HasPrefix(trimmed, []byte("event:")) {
 			eventName = string(bytes.TrimSpace(trimmed[len("event:"):]))
 		} else if bytes.HasPrefix(trimmed, []byte("data:")) {
 			d := bytes.TrimPrefix(trimmed[len("data:"):], []byte{' '})
@@ -301,6 +303,15 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		return false, false, "", ""
 	}
 
+	var heartbeat <-chan time.Time
+	held, _ := ctx.Value(heldStreamKey{}).(*heldStream)
+	var ping *time.Timer
+	if held != nil {
+		maxWait = max(maxWait, holdLead)
+		ping = time.NewTimer(held.nextHeartbeat())
+		defer ping.Stop()
+		heartbeat = ping.C
+	}
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
 
@@ -312,13 +323,41 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 	}
 	failStream := func(code, msg string) ssePeekResult {
 		stopReader()
+		status := classifyStreamFailureStatus(code, msg)
+		if failure != nil {
+			status = failure.Status
+		}
 		return ssePeekResult{
+			failure:  failure,
 			buffered: rawBuf.Bytes(),
 			failed:   true,
-			status:   classifyStreamFailureStatus(code, msg),
+			started:  started,
+			status:   status,
 			errCode:  code,
 			errMsg:   msg,
 		}
+	}
+
+	// A cut after framing alone can still be retried. Honour a terminal
+	// without a blank line and preserve earlier usage on a cut.
+	endStream := func(err error) ssePeekResult {
+		if len(lineCarry) > 0 {
+			if done, failed, code, msg := processLine(lineCarry); done {
+				if failed {
+					return failStream(code, msg)
+				}
+				return commitStream(true, err)
+			}
+		}
+		if dataBuf.Len() > 0 || eventName != "" {
+			if done, failed, code, msg := flushEvent(); done {
+				if failed {
+					return failStream(code, msg)
+				}
+				return commitStream(true, err)
+			}
+		}
+		return failStream("upstream_stream_incomplete", "Upstream stream ended before content or a terminal event")
 	}
 
 	for rawBuf.Len() < maxSSEPeekBytes {
@@ -326,23 +365,17 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		case <-ctx.Done():
 			stopReader()
 			return commitStream(true, ctx.Err())
+		case <-heartbeat:
+			if err := held.keepAlive(); err != nil {
+				stopReader()
+				return commitStream(true, err)
+			}
+			ping.Reset(held.nextHeartbeat())
 		case <-timer.C:
-			// Bounded peek timeout (e.g. long high/xhigh reasoning): commit buffered bytes
-			// now so downstream proxies/clients receive HTTP 200 and keepalives without 499.
 			return commitStream(false, nil)
 		case ck, ok := <-ch:
 			if !ok {
-				if len(lineCarry) > 0 {
-					if done, failed, code, msg := processLine(lineCarry); done && failed {
-						return failStream(code, msg)
-					}
-				}
-				if dataBuf.Len() > 0 || eventName != "" {
-					if done, failed, code, msg := flushEvent(); done && failed {
-						return failStream(code, msg)
-					}
-				}
-				return commitStream(true, io.EOF)
+				return endStream(io.EOF)
 			}
 			if len(ck.data) > 0 {
 				rawBuf.Write(ck.data)
@@ -364,17 +397,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 				}
 			}
 			if ck.err != nil {
-				if len(lineCarry) > 0 {
-					if done, failed, code, msg := processLine(lineCarry); done && failed {
-						return failStream(code, msg)
-					}
-				}
-				if dataBuf.Len() > 0 || eventName != "" {
-					if done, failed, code, msg := flushEvent(); done && failed {
-						return failStream(code, msg)
-					}
-				}
-				return commitStream(true, ck.err)
+				return endStream(ck.err)
 			}
 		}
 	}

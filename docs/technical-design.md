@@ -113,10 +113,10 @@ type ProviderDriver interface {
    - 外部调用方的 `tools[]` 由 `apiary-mcp-helper` 以 stdio MCP 暴露给官方 `claude`；`tools/call` 阻塞等待时向调用方返回 `tool_use`，下一轮带回 `tool_result` 后唤醒同一轮进程；
    - **严格防泄漏边界**：
      - `parkLongest = 5m`（超过 5 分钟未回传 `tool_result` 强制回收挂起进程）；
-     - `parkedMost`（单舱最大挂起数，默认 8–12）+ `supersede`（同会话客户端改写历史重发旧轮次时自动销毁旧挂起 run）；
+     - `parkedMost`（单舱最大挂起数，默认 8–12）+ `supersede`（同会话客户端压缩历史、替换首条消息并回传原批次结果时，回收旧挂起进程。保留开头的分支独立执行）；
      - **执行并发与挂起槽位分离**：账号并发拆分为 `active_concurrency`（默认 `2–3`）与 `parked_slots`（默认 `8–12`），挂起等待期间释放执行槽，收到 `tool_result` 唤醒时重新申请执行槽。
 3. **凭据防窃取与沙箱加固**：
-   - 官方 CLI 强制传参：`--tools ""`、`--strict-mcp-config`、`--setting-sources ""`、`--dangerously-skip-permissions`（严禁以 UID 0 运行）；
+   - 官方 CLI 默认使用 `--tools ""`。客户端显式声明并允许搜索时，仅启用 `--tools WebSearch`。两种模式都使用 `--strict-mcp-config` 和 `--setting-sources ""`，交互模式限制允许调用的工具，`-p` 使用 `--dangerously-skip-permissions`（严禁以 UID 0 运行）。
    - 每次运行分配**独立空临时 `cwd`**（绝非 `$HOME` 或 `~/.claude`），禁止加载任何 `hooks` 或 `CLAUDE.md`；对租户工具名做防冲突映射与校验。
 4. **并发文件锁与签名思考块**：
    - 严格兼容 `proper-lockfile` 的 `mkdir` 锁与定时 `Chtimes` 续租；支持透传签名 `thinking` / `redacted_thinking` 块。
@@ -134,7 +134,7 @@ type ProviderDriver interface {
    - 临近耗尽加速探测（`NearOut`）：平时 5–15 分钟查一次，接近上限时切为每 1 分钟高频探测（且避免使用会意外激活未开启窗口的探针）；
    - 维护 1 小时半衰期衰减的 `Tokens` 热度与衰减 `TTFT`/`TPS`。
 2. **粘性路由与 Tool-Call 强绑定**：
-   - **Tool-Call 唤醒优先**：携带 `tool_result` 唤醒挂起 MCP 进程时，**强绑定原 Pod**（即使原 Pod 处于软冷却，只要未断网/未 401 仍允许完成当前挂起 turn；仅当原 Pod 彻底失联时显式降级为在健康 Pod 上以完整历史冷启动重建）；
+   - **Tool-Call 唤醒优先**：携带 `tool_result` 唤醒挂起 MCP 进程时，**强绑定原 Pod**（即使原 Pod 处于软冷却，只要未断网/未 401 仍允许完成当前挂起 turn；排队超时返回 429 并保留挂起调用，原 Pod 失联时仅允许携带完整调用历史和整批结果的请求在健康 Pod 上冷启动重建）；
    - **同会话并发竞争处理**：对同一 `session_id` 并发到达的侧边请求/重试，Worker 内实现队列等待或 session `branch`，防止盲目新建进程击穿 Prompt Cache。
 3. **可插拔策略与窗口预热防风控**：
    - 支持 `Smart`（默认：临期额度优先 `Soon`/`WeekLow` + `Pace` 速率均衡）、`Drain`（逐号烧干最大化 Cache）、`Pace`、`LeastUsed`、`Fastest`、`Weight`、`InOrder`；
@@ -210,7 +210,7 @@ type ProviderDriver interface {
 
 ### 6.2 数据面 API 契约细节
 - 同时兼容 `Authorization: Bearer <key>` 与 `x-api-key: <key>`；
-- 流式 SSE 每 15s 发送注释心跳（`: keepalive\n\n`），防止前置 Caddy/Nginx 60s 空闲断连；
+- HTTP SSE 等待响应头和首批有效事件时，在第 3 秒及之后每 5 秒保活。开始转发后，静默时每 15 秒在完整事件之间发送注释心跳（`: keepalive\n\n`）。连续静默 30 分钟后按当前协议发送 `upstream_timeout` 并记录 504。
 - 严格传播客户端 499 取消至 Worker 触发 session `branch` 回收执行槽，防止僵尸生成浪费额度。
 
 ---

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,9 +38,10 @@ type WorkerConfig struct {
 // against the official Claude CLI while enforcing dual active/parked quotas, empty temp cwd,
 // disabled native tools, interactive claudetui PTY sessions (1x quota) with -p fallback, and MCP Park/Wakeup.
 type WorkerHandler struct {
-	cfg     WorkerConfig
-	pool    *SlotPool
-	tuiPool *TUISessionPool
+	printOnly sync.Map // system prompt fingerprint -> expiry
+	cfg       WorkerConfig
+	pool      *SlotPool
+	tuiPool   *TUISessionPool
 }
 
 func NewWorkerHandler(cfg WorkerConfig) *WorkerHandler {
@@ -136,7 +138,7 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	sess := h.tuiPool.Get(sessionID)
-	if sess == nil || !sess.IsWaitingTurn() {
+	if sess == nil || !sess.acceptsCallback() {
 		http.Error(w, "no active waiting turn for session", http.StatusConflict)
 		return
 	}
@@ -156,6 +158,9 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sess.IsWaitingTurn() && sess.handleStructuredOutput(w, params.Name, params.Arguments) {
+		return
+	}
 	callID := ""
 	if params.Meta != nil {
 		if id, ok := params.Meta["claudecode/toolUseId"].(string); ok {
@@ -165,31 +170,33 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	if callID == "" {
 		callID = newToolCallID()
 	}
+	clientName, allowed := sess.callbackName(callID, params.Name)
+	if !allowed {
+		http.Error(w, "tool not offered for this turn", http.StatusBadRequest)
+		return
+	}
 	parkCtx, cancel := context.WithTimeout(r.Context(), h.pool.parkLongest)
 	defer cancel()
 
-	pc, err := h.pool.ParkLease(callID, sessionID, sess.ActiveLease(), cancel)
+	pc, err := sess.parkCallback(h.pool, ToolCallEvent{
+		CallID: callID, Name: clientName, Arguments: params.Arguments,
+	}, cancel)
+	if errors.Is(err, errTurnNotWaiting) {
+		http.Error(w, "turn no longer waiting for tool call", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 		return
 	}
-	defer h.pool.Unpark(callID)
-
-	if !sess.NotifyToolCall(ToolCallEvent{
-		CallID:    callID,
-		Name:      params.Name,
-		Arguments: params.Arguments,
-	}) {
-		http.Error(w, "turn no longer waiting for tool call", http.StatusConflict)
-		return
-	}
+	defer h.pool.UnparkIfCurrent(callID, pc)
 	h.tuiPool.SignalRoom()
 
 	resultPayload, err := pc.Wait(parkCtx)
 	if err != nil {
 		// Close the expired/abandoned parked TUI session so Claude never runs an unleased phantom turn in the background!
 		// If the caller later sends tool_result, ReplayPrompt seamlessly resumes on a fresh session.
-		h.tuiPool.CloseSession(sessionID)
+		h.tuiPool.closeSessionIfCurrent(sessionID, sess)
 		http.Error(w, "parked tool call timed out or superseded", http.StatusGatewayTimeout)
 		return
 	}
@@ -235,6 +242,15 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	turn := parseCanonicalTurn(r.URL.Path, rawBody)
+	turn.setScope(r.Header.Get("X-Apiary-Gateway-Key-Id"), r.Header.Get("X-Apiary-Conversation"))
+	if turn.ToolError != "" {
+		writeWorkerErr(w, 400, "invalid_request_error", "invalid_tools", turn.ToolError)
+		return
+	}
+	if turn.outputError != nil {
+		writeWorkerErr(w, 400, "invalid_request_error", "invalid_json_schema", turn.outputError.Error())
+		return
+	}
 	if turn.UnsupportedImageErr != "" {
 		writeWorkerErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_image_source", turn.UnsupportedImageErr)
 		return
@@ -246,26 +262,110 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	var heldLease *ActiveLease
 	replayedFromExpiredPark := false
 	if len(turn.ToolResults) > 0 {
-		resumedSessionID, lease, werr := h.pool.WakeupBatch(turn.ToolResults)
+		var resumedSessionID string
+		var finish func(bool)
+		var lease *ActiveLease
+		werr := ErrParkedNotFound
+		expected := r.Header.Get("X-Apiary-Session-Id")
+		sess := h.tuiPool.Get(expected)
+		joinOnly := r.Header.Get("X-Apiary-Join-Wakeup") == "1"
+		follows := sess != nil && sess.follows(turn)
+		liveOnly := r.Header.Get("X-Apiary-Live-Only") == "1"
+		if (joinOnly || liveOnly) && !follows {
+			writeWorkerErr(w, 400, "invalid_request_error", "tool_batch_mismatch", "Cannot join this tool batch")
+			return
+		}
+		if sess != nil && !follows {
+			if sess.compactedBy(turn) && h.pool.ownsBatch(expected, turn.ToolResults) {
+				h.tuiPool.closeSessionIfCurrent(expected, sess)
+			} else {
+				w.Header().Set("X-Apiary-Keep-Parked", "1")
+			}
+			r.Header.Del("X-Apiary-Session-Id")
+		} else if expected != "" || r.Header.Get("X-Apiary-Gateway-Key-Id") == "" {
+			if sess != nil {
+				sess.remapResults(&turn)
+				batch, owner, err := sess.joinResults(r.Context(), &turn)
+				if err != nil {
+					writeWorkerErr(w, 400, "invalid_request_error", "incomplete_tool_results", err.Error())
+					return
+				}
+				if joinOnly && batch == nil {
+					writeWorkerErr(w, 400, "invalid_request_error", "tool_batch_mismatch", "No pending parallel tool calls")
+					return
+				}
+				if batch != nil {
+					// Once combined, separate submissions cannot be replayed
+					// independently on another worker.
+					if batch.shared {
+						w.Header().Set("X-Apiary-Shared-Turn", "1")
+					}
+					if !owner {
+						batch.reply(r.Context(), w, turn, expected)
+						return
+					}
+					turn.batch = batch
+					defer sess.completeBatch(batch)
+				}
+			}
+			resumedSessionID, lease, finish, werr = h.pool.claimBatch(turn.ToolResults, expected)
+			if errors.Is(werr, errPartialBatch) {
+				turn.batch.reject(w, 400, "invalid_request_error", "incomplete_tool_results", werr.Error())
+				return
+			}
+		}
 		if werr != nil {
+			if joinOnly && turn.batch == nil {
+				writeWorkerErr(w, 400, "invalid_request_error", "tool_batch_mismatch", werr.Error())
+				return
+			}
 			if errors.Is(werr, ErrActiveQuotaFull) {
-				writeWorkerErr(w, http.StatusTooManyRequests, "rate_limit_error", "hive_busy", werr.Error())
+				w.Header().Set("X-Apiary-Keep-Parked", "1")
+				turn.batch.reject(w, http.StatusTooManyRequests, "rate_limit_error", "hive_busy", werr.Error())
 				return
 			}
 			replayedFromExpiredPark = true
 		} else {
+			defer func() {
+				if finish != nil {
+					finish(false)
+				}
+			}()
 			sess := h.tuiPool.AcquireExisting(resumedSessionID)
 			if sess != nil {
-				defer resumedLeaseRelease(lease, sess, h.tuiPool)
-				parked, _ := h.respondFromTUITurn(r.Context(), w, turn, resumedSessionID, sess, lease, true)
-				if !parked && sess.ExceedsRSSBudget(h.tuiPool.RSSBudgetBytes()) {
-					h.tuiPool.CloseSession(resumedSessionID)
+				defer lease.Release()
+				var parked bool
+				defer func() { h.finishTUITurn(sess, parked, true) }()
+				turn.prefixKey = turn.prefix(r.Header.Get("X-Apiary-Gateway-Key-Id"), r.Header.Get("X-Apiary-Conversation"))
+				turn.resumeReady = func() error {
+					tools := turn.interactiveTools()
+					if tools == nil && turn.beforeTools != (turnKey{}) {
+						tools = []mcpTool{}
+					}
+					sess.UpdateTools(tools)
+					if err := sess.queueFollowup(r.Context(), turn.latest); err != nil {
+						return err
+					}
+					finish(true)
+					finish = nil
+					return nil
 				}
+				parked, _ = h.respondFromTUITurn(r.Context(), w, turn, resumedSessionID, sess, lease, true)
 				return
 			}
 			// Parked TUI session exited or was closed; keep already-acquired lease directly for replay!
+			finish(false)
+			finish = nil
 			heldLease = lease
 			replayedFromExpiredPark = true
+		}
+		if replayedFromExpiredPark && (liveOnly || turn.batch != nil && turn.batch.shared) {
+			// A result-only request has no complete replay prompt.
+			if heldLease != nil {
+				heldLease.Release()
+			}
+			turn.batch.reject(w, 400, "invalid_request_error", "tool_batch_aborted", "The session expired. Resend the complete history and all tool results together.")
+			return
 		}
 		if replayedFromExpiredPark && turn.ReplayPrompt != "" {
 			turn.Prompt = turn.ReplayPrompt
@@ -307,34 +407,40 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	// PDF documents (application/pdf) and explicit thinking:disabled require `-p` mode
 	// (stream-json native `type: "document"` and `--thinking disabled` CLI flag).
-	if len(turn.Tools) == 0 && (turn.ThinkingDisabled || turnHasPDF(turn)) {
+	if len(turn.Tools) == 0 && (turn.ThinkingDisabled || h.preferPrint(turn) || turnHasPDF(turn) || turn.structured != nil && h.cfg.CallbackBase == "") {
 		wantMode = ModePrintFallback
 	}
 
 	// 3. Primary execution path: interactive claudetui PTY session (1x quota — including Base64 images via PTY file-path paste!).
 	if wantMode == ModeInteractiveTUI {
 		cliModel := normalizeClaudeCLIModel(turn.Model, len(turn.Prompt))
-		sess, serr := h.tuiPool.AcquireOrStart(r.Context(), claudeBin, h.cfg.MCPHelperBin, h.cfg.CallbackBase, sessionID, cliModel, turn.Tools)
+		if isEphemeral {
+			turn.prefixKey = turn.prefix(r.Header.Get("X-Apiary-Gateway-Key-Id"), r.Header.Get("X-Apiary-Conversation"))
+		}
+		var sess *TUISession
+		var snap *transcriptSnapshot
+		if len(turn.ToolResults) == 0 {
+			sess, snap = h.tuiPool.takeContinuation(turn.prefixKey)
+		}
+		live := sess != nil
+		var serr error
+		if live {
+			sessionID = sess.SessionID
+		} else {
+			sess, serr = h.tuiPool.acquireOrStart(r.Context(), claudeBin, h.cfg.MCPHelperBin, h.cfg.CallbackBase, sessionID, cliModel, turn.interactiveTools(), snap, turn.WebSearch)
+		}
 		if serr == nil {
-			released := false
-			releaseSess := func() {
-				if !released {
-					released = true
-					sess.ReleaseTurn()
-					h.tuiPool.SignalRoom()
-				}
+			tuiTurn := turn
+			if live || sess.resumed {
+				tuiTurn.Prompt = turn.latest
 			}
-			defer releaseSess()
-
-			parked, fallbackPrint := h.respondFromTUITurn(r.Context(), w, turn, sessionID, sess, lease, false)
+			var parked, fallbackPrint bool
+			defer func() { h.finishTUITurn(sess, parked, isEphemeral || replayedFromExpiredPark) }()
+			parked, fallbackPrint = h.respondFromTUITurn(r.Context(), w, tuiTurn, sessionID, sess, lease, false)
 			if fallbackPrint {
-				releaseSess()
 				h.tuiPool.CloseSession(sessionID)
 				h.runPrintFallback(r.Context(), w, claudeBin, sessionID, turn, lease)
 				return
-			}
-			if !parked && (isEphemeral || sess.ExceedsRSSBudget(h.tuiPool.RSSBudgetBytes())) {
-				h.tuiPool.CloseSession(sessionID)
 			}
 			return
 		}
@@ -349,94 +455,164 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	h.runPrintFallback(r.Context(), w, claudeBin, sessionID, turn, lease)
 }
 
-func resumedLeaseRelease(lease *ActiveLease, sess *TUISession, pool *TUISessionPool) {
+// A tool_result may contain only the result, so it cannot establish a
+// conversation prefix. Once all calls finish, the gateway drops the ID too.
+func (h *WorkerHandler) finishTUITurn(sess *TUISession, parked, needsPrefix bool) {
+	p, id := h.tuiPool, sess.SessionID
+	discard := !parked && ((needsPrefix && sess.continuation() == (turnKey{})) || sess.ExceedsRSSBudget(p.RSSBudgetBytes()))
+	// Release and detach together so a concurrent wakeup cannot acquire a
+	// process that we are about to close. Close outside the pool lock.
+	p.mu.Lock()
 	sess.ReleaseTurn()
-	pool.SignalRoom()
-	lease.Release()
+	if p.sessions[id] != sess || sess.IsBusyOrWaiting() || !sess.ParkedSince().IsZero() {
+		discard = false
+	} else if h.pool.hasParkedCalls(id) {
+		// A partial wakeup cleared parkedAt on acquisition. Siblings still wait.
+		sess.parkedAt.CompareAndSwap(0, time.Now().UnixNano())
+		discard = false
+	}
+	if discard {
+		delete(p.sessions, id)
+	}
+	p.signalRoomLocked()
+	p.mu.Unlock()
+	if discard {
+		sess.Close()
+	}
+	p.trimIdleExcess()
 }
 
 func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseWriter, turn CanonicalTurn, sessionID string, sess *TUISession, lease *ActiveLease, resumed bool) (parked bool, fallbackPrint bool) {
+	var sw *sseWriter
+	var onText func(string)
+	opts := TurnOptions{Effort: turn.Effort, resumeReady: turn.resumeReady, structured: turn.structured}
 	if turn.Stream {
-		sw := newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
-		opts := TurnOptions{
-			Effort:      turn.Effort,
-			OnThinking:  sw.WriteThinkingDelta,
-			OnSignature: sw.WriteSignatureDelta,
+		sw = newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+		if turn.structured == nil {
+			onText, opts.OnThinking, opts.OnSignature = sw.WriteTextDelta, sw.WriteThinkingDelta, sw.WriteSignatureDelta
+			opts.OnProgress, opts.OnRedacted = sw.WriteProgress, sw.WriteRedacted
+			opts.onThinkingStop = sw.closeBlock
 		}
-		var (
-			res *TurnResult
-			err error
-		)
-		if resumed {
-			res, err = sess.WaitResumedTurnWithOptions(ctx, lease, h.cfg.IdleWindow, sw.WriteTextDelta, opts)
-		} else {
-			res, err = sess.SendTurnWithOptions(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, sw.WriteTextDelta, opts)
-		}
-		if err != nil {
-			if errors.Is(err, errImageNotTaken) && !sw.started && len(turn.Tools) == 0 {
-				return false, true
-			}
-			h.tuiPool.CloseSession(sessionID)
-			if ctx.Err() == nil && !sw.started {
-				status := http.StatusBadGateway
-				if strings.Contains(err.Error(), "invalid base64 image") {
-					status = http.StatusBadRequest
-				}
-				writeWorkerErr(w, status, "api_error", "tui_turn_error", err.Error())
-			}
-			return false, false
-		}
-		if res.APIStatus >= 400 {
-			if !sw.started {
-				writeWorkerErr(w, res.APIStatus, "api_error", "upstream_error", res.APIError)
-				return false, false
-			}
-			sw.WriteTextDelta("\n[Error: " + res.APIError + "]")
-		} else if !sw.started && strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Thinking) == "" && len(res.ToolCalls) == 0 {
-			// Match Magpie claude_subscription.go: never return HTTP 200 on an empty reply;
-			// surface 502 before headers commit so the gateway can fail over cleanly.
-			writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
-			return false, false
-		}
-		sw.Finish(sessionID, res)
-		return len(res.ToolCalls) > 0, false
 	}
-
-	var (
-		res *TurnResult
-		err error
-	)
-	opts := TurnOptions{Effort: turn.Effort}
+	fail := func(status int, code, msg string) {
+		turn.batch.fail(status, "api_error", code, msg)
+		if ctx.Err() != nil {
+			return
+		}
+		if sw != nil && sw.started {
+			sw.Fail(status, code, msg)
+		} else {
+			writeWorkerErr(w, status, "api_error", code, msg)
+		}
+	}
+	var res *TurnResult
+	var err error
 	if resumed {
-		res, err = sess.WaitResumedTurnWithOptions(ctx, lease, h.cfg.IdleWindow, nil, opts)
+		res, err = sess.WaitResumedTurnWithOptions(ctx, lease, h.cfg.IdleWindow, onText, opts)
 	} else {
-		res, err = sess.SendTurnWithOptions(ctx, turn.Prompt, turn.Images, lease, h.cfg.IdleWindow, nil, opts)
+		prompt := turn.Prompt
+		if turn.structured != nil {
+			prompt += "\n\nSubmit the final answer through " + mcpPrefix + turn.structured.tool.Name + "."
+		}
+		res, err = sess.SendTurnWithOptions(ctx, prompt, turn.Images, lease, h.cfg.IdleWindow, onText, opts)
+	}
+	// A turn that ended in prose gets one reminder. Never expose a draft
+	// to the caller, and leave genuine client tool calls on the park path.
+	if o := turn.structured; o != nil && err == nil && res.APIStatus < 400 && !res.incomplete() && len(res.ToolCalls) == 0 && o.result() == "" {
+		prev := res
+		opts.resumeReady = nil
+		res, err = sess.SendTurnWithOptions(ctx, "Now call "+mcpPrefix+o.tool.Name+" with your final answer.", nil, lease, h.cfg.IdleWindow, nil, opts)
+		if err == nil {
+			total := sumMessageUsages(map[string]UsageMetrics{"prior": prev.billableUsage()}, res.billableUsage())
+			res.billed = &total
+			res.Usage.OutputTokens = total.OutputTokens
+			if res.Quota == nil {
+				res.Quota = prev.Quota
+			}
+		}
 	}
 	if err != nil {
-		if errors.Is(err, errImageNotTaken) && len(turn.Tools) == 0 {
+		if errors.Is(err, errImageNotTaken) && (sw == nil || !sw.started) && len(turn.Tools) == 0 {
 			return false, true
 		}
-		h.tuiPool.CloseSession(sessionID)
+		h.tuiPool.closeSessionIfCurrent(sessionID, sess)
 		status := http.StatusBadGateway
 		if strings.Contains(err.Error(), "invalid base64 image") {
 			status = http.StatusBadRequest
 		}
-		writeWorkerErr(w, status, "api_error", "tui_turn_error", err.Error())
+		fail(status, "tui_turn_error", err.Error())
 		return false, false
 	}
 	if res.APIStatus >= 400 {
-		writeWorkerErr(w, res.APIStatus, "api_error", "upstream_error", res.APIError)
+		if !resumed && len(turn.Tools) == 0 && (sw == nil || !sw.started) && res.APIStatus == 400 && interactiveModeRefused(res.APIError) && !policyRejected(res.APIError) {
+			h.rememberPrint(turn)
+			return false, true
+		}
+		code := claudeFailureCode(res)
+		if res.Quota != nil {
+			if raw, err := json.Marshal(res.Quota); err == nil {
+				if sw != nil && sw.started {
+					fmt.Fprintf(w, ": apiary-quota %s\n\n", raw)
+				} else {
+					w.Header().Set("X-Apiary-Quota", string(raw))
+				}
+			}
+		}
+		fail(res.APIStatus, code, res.APIError)
 		return false, false
 	}
-	if strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Thinking) == "" && len(res.ToolCalls) == 0 {
-		writeWorkerErr(w, http.StatusBadGateway, "api_error", "empty_reply", "Claude returned an empty response")
+	if o := turn.structured; o != nil {
+		res.blocks = nil
+		res.Text, res.Thinking, res.ThinkingSig, res.RedactedThinking = "", "", "", nil
+		if len(res.ToolCalls) == 0 && !res.incomplete() {
+			res.Text = o.result()
+			if res.Text == "" {
+				fail(502, "invalid_structured_output", "Claude did not return a valid structured answer")
+				return false, false
+			}
+			if sw != nil {
+				sw.WriteTextDelta(res.Text)
+			}
+		}
+	}
+	if !res.incomplete() && (sw == nil || !sw.started) && strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Thinking) == "" && res.ThinkingSig == "" && len(res.RedactedThinking) == 0 && len(res.ToolCalls) == 0 {
+		fail(502, "empty_reply", "Claude returned an empty response")
 		return false, false
 	}
-	writeJSONTurnResponse(w, turn.Endpoint, turn.Model, sessionID, res)
+	if len(res.ToolCalls) > 0 {
+		match := turn.matchFor(turn.heard, res.ToolCalls)
+		res.match = match.digest
+		sess.mu.Lock()
+		sess.match = match
+		sess.parkScope, sess.heard = turn.parkScope, turn.heard
+		if turn.opening != (turnKey{}) {
+			sess.opening = turn.opening
+		}
+		sess.parkSystem = turnKey{}.append(turn.System)
+		sess.pending = newParallelResults(res.ToolCalls)
+		sess.mu.Unlock()
+	}
+	if ctx.Err() == nil && res.StopReason == "end_turn" && turn.prefixKey != (turnKey{}) {
+		sess.remember(turn, res)
+		h.tuiPool.saveSnapshot(sess)
+	}
+	if turn.batch != nil {
+		turn.batch.result = res
+	}
+	if sw != nil {
+		sw.Finish(sessionID, res)
+	} else {
+		writeJSONTurnResponse(w, turn.Endpoint, turn.Model, sessionID, res)
+	}
 	return len(res.ToolCalls) > 0, false
 }
 
 func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWriter, claudeBin, sessionID string, turn CanonicalTurn, lease *ActiveLease) {
+	// A new -p process has none of the live or --resume session's history.
+	// Restore it before model selection and both argv and stream-json encoding.
+	if turn.ReplayPrompt != "" {
+		turn.Prompt = turn.ReplayPrompt
+	}
 	releaseProc, err := h.tuiPool.AcquireProcessSlot(ctx, 2*time.Second)
 	if err != nil {
 		writeWorkerErr(w, http.StatusServiceUnavailable, "api_error", "hive_room_full", err.Error())
@@ -458,7 +634,10 @@ func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWri
 	}
 
 	cliModel := normalizeClaudeCLIModel(turn.Model, len(turn.Prompt))
-	args := BuildClaudeArgs(ModePrintFallback, cliModel, mcpPath)
+	args := claudeArgs(ModePrintFallback, cliModel, mcpPath, turn.WebSearch)
+	if turn.structured != nil {
+		args = append(args, "--json-schema", string(turn.structured.tool.InputSchema))
+	}
 	if turn.Effort != "" {
 		args = append(args, "--effort", turn.Effort)
 	}
@@ -498,56 +677,99 @@ func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	res := parsePrintStreamOutput(ctx, stdout, turn.Stream, func() *sseWriter {
-		return newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+	var sw *sseWriter
+	res := parsePrintStreamOutput(ctx, stdout, func(delta string) {
+		if !turn.Stream || turn.structured != nil {
+			return
+		}
+		if sw == nil {
+			sw = newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+		}
+		sw.WriteTextDelta(delta)
 	})
+	// The child can exit unsuccessfully after its last assistant row.
+	// Delay all success markers until both stdout and the process have ended.
+	_ = stdout.Close()
 	waitErr := cmd.Wait()
-
+	if ctx.Err() != nil {
+		return
+	}
+	code := "upstream_error"
+	if waitErr != nil && res.APIStatus < 400 {
+		code = "cli_exit_error"
+		res.APIError = strings.TrimSpace(stderr.String())
+		if res.APIError == "" {
+			res.APIError = waitErr.Error()
+		}
+		res.APIStatus = inferUpstreamStatusFromText(res.APIError)
+	}
 	if res.APIStatus >= 400 {
-		if !res.streamStarted {
-			writeWorkerErr(w, res.APIStatus, "api_error", "upstream_error", res.APIError)
+		if turn.structured != nil && rejectedCLISchema(stderr.String()+"\n"+res.APIError) {
+			writeWorkerErr(w, 400, "invalid_request_error", "invalid_json_schema", "Claude rejected the JSON schema")
+			return
+		}
+		if res.APIStatus == 429 {
+			code = claudeFailureCode(&res.TurnResult)
+		}
+		if sw != nil {
+			sw.Fail(res.APIStatus, code, res.APIError)
+		} else {
+			writeWorkerErr(w, res.APIStatus, "api_error", code, res.APIError)
 		}
 		return
 	}
-	if waitErr != nil && res.Text == "" && !res.streamStarted {
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = waitErr.Error()
+	if res.incomplete() {
+		if turn.structured != nil {
+			// Never publish an unvalidated draft.
+			res.Text = ""
 		}
-		status := inferUpstreamStatusFromText(errMsg)
-		writeWorkerErr(w, status, "api_error", "cli_exit_error", errMsg)
+		if turn.Stream && sw == nil {
+			sw = newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+		}
+	} else if o := turn.structured; o != nil {
+		if len(res.structured) > 0 {
+			res.Text = string(res.structured)
+		}
+		if o.validate([]byte(res.Text)) != nil {
+			writeWorkerErr(w, 502, "api_error", "invalid_structured_output", "Claude did not return a valid structured answer")
+			return
+		}
+		if turn.Stream {
+			sw = newSSEWriter(w, turn.Endpoint, turn.Model, sessionID)
+			sw.WriteTextDelta(res.Text)
+		}
+	}
+	if !res.incomplete() && res.Text == "" && sw == nil {
+		writeWorkerErr(w, 502, "api_error", "empty_reply", "Claude returned an empty response")
 		return
 	}
-
-	if !turn.Stream {
+	if sw != nil {
+		sw.Finish(sessionID, &res.TurnResult)
+	} else {
 		writeJSONTurnResponse(w, turn.Endpoint, turn.Model, sessionID, &res.TurnResult)
 	}
 }
 
 type printParseOutcome struct {
 	TurnResult
-	streamStarted bool
+	structured json.RawMessage
 }
 
 // parsePrintStreamOutput parses `claude -p --output-format stream-json` NDJSON rows cleanly
 // (also handling plain-text mock test scripts gracefully).
-func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeSSE func() *sseWriter) printParseOutcome {
+func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string)) printParseOutcome {
 	var out printParseOutcome
 	out.StopReason = "end_turn"
 	var textBuf strings.Builder
-	var sw *sseWriter
+	var awaitingResult bool
 
 	emitDelta := func(delta string) {
 		if delta == "" {
 			return
 		}
 		textBuf.WriteString(delta)
-		if stream {
-			if sw == nil {
-				sw = makeSSE()
-				out.streamStarted = true
-			}
-			sw.WriteTextDelta(delta)
+		if emit != nil {
+			emit(delta)
 		}
 	}
 
@@ -562,12 +784,14 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeS
 			continue
 		}
 		var row struct {
-			Type      string          `json:"type"`
-			IsError   bool            `json:"is_error"`
-			Result    string          `json:"result"`
-			APIStatus int             `json:"api_error_status"`
-			Text      string          `json:"text"`
-			Message   json.RawMessage `json:"message"`
+			Type       string          `json:"type"`
+			IsError    bool            `json:"is_error"`
+			Structured json.RawMessage `json:"structured_output"`
+			StopReason string          `json:"stop_reason"`
+			Result     string          `json:"result"`
+			APIStatus  int             `json:"api_error_status"`
+			Text       string          `json:"text"`
+			Message    json.RawMessage `json:"message"`
 		}
 		if json.Unmarshal([]byte(line), &row) != nil || row.Type == "" {
 			emitDelta(line)
@@ -580,13 +804,18 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeS
 				continue
 			}
 			var m struct {
-				Content []struct {
+				StopReason string `json:"stop_reason"`
+				Content    []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"content"`
 				Usage UsageMetrics `json:"usage"`
 			}
 			if json.Unmarshal(row.Message, &m) == nil {
+				awaitingResult = m.StopReason == "" || m.StopReason == "tool_use"
+				if !awaitingResult {
+					out.StopReason = m.StopReason
+				}
 				for _, c := range m.Content {
 					if c.Type == "text" && c.Text != "" {
 						emitDelta(c.Text)
@@ -600,6 +829,13 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeS
 				out.Usage.CacheReadTokens += m.Usage.CacheReadTokens
 			}
 		case "result":
+			awaitingResult = false
+			if row.StopReason != "" {
+				out.StopReason = row.StopReason
+			}
+			if len(row.Structured) > 0 && string(row.Structured) != "null" {
+				out.structured = row.Structured
+			}
 			if row.IsError {
 				out.APIError = row.Result
 				out.APIStatus = row.APIStatus
@@ -613,15 +849,78 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, stream bool, makeS
 	}
 
 	out.Text = strings.TrimSpace(textBuf.String())
-	if sw != nil {
-		sw.Finish("", &out.TurnResult)
+	if awaitingResult && out.APIStatus == 0 {
+		out.APIStatus, out.APIError = 502, "Claude CLI ended before a terminal result"
 	}
+	if err := sc.Err(); err != nil && out.APIStatus == 0 {
+		out.APIStatus, out.APIError = 502, err.Error()
+	}
+
 	return out
+}
+
+func rejectedCLISchema(msg string) bool {
+	return strings.Contains(msg, "--json-schema is not a valid JSON Schema") || strings.Contains(msg, "--json-schema is not valid JSON") || strings.Contains(msg, "--json-schema must be a JSON object")
+}
+
+// Only fingerprint the stable leading part of the system prompt. A mode
+// mismatch should never change transport for other agents on this worker.
+func printKey(turn CanonicalTurn) turnKey {
+	sys := strings.TrimSpace(turn.System)
+	if sys == "" {
+		return turnKey{}
+	}
+	return turnKey{}.append(sys[:min(2048, len(sys))])
+}
+
+func (h *WorkerHandler) preferPrint(turn CanonicalTurn) bool {
+	until, ok := h.printOnly.Load(printKey(turn))
+	return ok && time.Now().Before(until.(time.Time))
+}
+
+func (h *WorkerHandler) rememberPrint(turn CanonicalTurn) {
+	k := printKey(turn)
+	if k == (turnKey{}) {
+		return
+	}
+	now := time.Now()
+	h.printOnly.Range(func(key, expiry any) bool {
+		if !now.Before(expiry.(time.Time)) {
+			h.printOnly.CompareAndDelete(key, expiry)
+		}
+		return true
+	})
+	h.printOnly.Store(k, now.Add(12*time.Hour))
+}
+
+func interactiveModeRefused(msg string) bool {
+	return strings.Contains(msg, "Third-party apps now draw from your extra usage") || strings.Contains(msg, "Third-party apps now draw from extra usage")
+}
+
+func policyRejected(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "content_policy_violation") || strings.Contains(low, "safety_violations")
+}
+
+func claudeFailureCode(res *TurnResult) string {
+	if res.APIStatus != 429 {
+		return "upstream_error"
+	}
+	if q := res.Quota; q != nil && (q.Quota5hUsedPct >= 100 || q.Quota7dUsedPct >= 100) {
+		return "usage_limit_reached"
+	}
+	msg := strings.ToLower(res.APIError)
+	if strings.Contains(msg, "usage_limit_reached") || strings.Contains(msg, "out of extra usage") || strings.Contains(msg, "hit your limit") && strings.Contains(msg, "resets ") {
+		return "usage_limit_reached"
+	}
+	return "rate_limit_error"
 }
 
 func inferUpstreamStatusFromText(msg string) int {
 	low := strings.ToLower(msg)
 	switch {
+	case interactiveModeRefused(msg), policyRejected(msg):
+		return http.StatusBadRequest
 	case strings.Contains(low, "401") ||
 		strings.Contains(low, "unauthorized") ||
 		strings.Contains(low, "invalid bearer") ||

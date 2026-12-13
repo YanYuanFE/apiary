@@ -1,0 +1,194 @@
+package codexbridge
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/apiary-dev/apiary/internal/provider"
+)
+
+func TestCodexRejectedHistoryMessages(t *testing.T) {
+	const (
+		input   = `{"model":"gpt-5","input":[{"type":"reasoning","encrypted_content":"old_seal"},{"role":"user","content":"question"}]}`
+		verify  = "The encrypted content for item rs_123 could not be verified."
+		decrypt = "Encrypted content could not be decrypted or parsed."
+	)
+	for _, tc := range []struct {
+		name, message, code, kind string
+		sse, retry                bool
+	}{
+		{"http", verify, "invalid_request_error", "", false, true},
+		{"sse", decrypt, "", "invalid_request_error", true, true},
+		{"http policy", verify, "content_policy_violation", "", false, false},
+		{"sse policy", decrypt, "invalid_request_error", "safety_violation", true, false},
+		{"unrelated validation", "The encrypted content field is required.", "invalid_request_error", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusUpgradeRequired)
+					return
+				}
+				n := posts.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(raw), "question") || strings.Contains(string(raw), "old_seal") != (n == 1) {
+					t.Errorf("unexpected request %d: %s", n, raw)
+				}
+				if n > 1 {
+					fmt.Fprint(w, "data: "+`{"type":"response.completed","response":{"id":"ok","output":[{"type":"message","content":"answer"}]}}`+"\n\n")
+					return
+				}
+				failure := fmt.Sprintf(`{"type":%q,"code":%q,"message":%q}`, tc.kind, tc.code, tc.message)
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: "+`{"type":"response.created","response":{"id":"rejected"}}`+"\n\n")
+					fmt.Fprintf(w, "data: "+`{"type":"response.failed","response":{"status":"failed","error":%s}}`+"\n\n", failure)
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":%s}`, failure)
+			}))
+			defer srv.Close()
+			h := socketWorker(t, srv)
+			h.basePrompts["gpt-5"] = "base"
+			w := httptest.NewRecorder()
+			h.handleResponses(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(input)))
+			attempts, status, want := int32(1), http.StatusBadRequest, tc.message
+			if tc.retry {
+				attempts, status, want = 2, http.StatusOK, "answer"
+			}
+			if posts.Load() != attempts || w.Code != status || !strings.Contains(w.Body.String(), want) {
+				t.Fatalf("%d attempts, HTTP %d: %s", posts.Load(), w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestCodexRejectedHistoryVariants(t *testing.T) {
+	for _, msg := range []string{
+		"invalid encrypted summary",
+		"INVALID ENCRYPTED CONTENT",
+		"Could not decrypt the provided encrypted_content.",
+		"Could not decode the compaction blob.",
+	} {
+		if !provider.RejectedHistory(provider.StreamError{Message: msg}) {
+			t.Errorf("missed history rejection %q", msg)
+		}
+	}
+}
+
+func TestRejectedCheckpointPreservesOwnedContext(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		owned, reasoning, sse bool
+		attempts              int32
+	}{
+		{"owned", true, false, false, 1},
+		{"owned prelude", true, false, true, 1},
+		{"owned plus reasoning", true, true, false, 2},
+		{"owned plus reasoning prelude", true, true, true, 2},
+		{"foreign", false, false, false, 2},
+		{"foreign plus reasoning", false, true, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" {
+					w.WriteHeader(426)
+					return
+				}
+				n := attempts.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("X-Apiary-Checkpoint") != "" || !strings.Contains(string(body), "question") || strings.Contains(string(body), "old-rs") != (n == 1 && tc.reasoning) || strings.Contains(string(body), "sealed-history") != (tc.owned || n < tc.attempts) {
+					t.Errorf("bad attempt %d: %s", n, body)
+				}
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_encrypted_content"}}}`+"\n\n")
+				} else {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"error":{"code":"invalid_encrypted_content"}}`)
+				}
+			}))
+			defer server.Close()
+			h := socketWorker(t, server)
+			h.basePrompts["gpt-5"] = "base"
+			reasoning := ""
+			if tc.reasoning {
+				reasoning = `{"type":"reasoning","encrypted_content":"old-rs","summary":[]},`
+			}
+			input := `{"model":"gpt-5","input":[{"type":"compaction","encrypted_content":"sealed-history"},` + reasoning + `{"role":"user","content":"question"}]}`
+			r := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input))
+			if tc.owned {
+				r.Header.Set("X-Apiary-Checkpoint", "1")
+			}
+			w := httptest.NewRecorder()
+			h.handleResponses(w, r)
+			if attempts.Load() != tc.attempts || w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_encrypted_content") {
+				t.Fatalf("%d attempts, %d: %s", attempts.Load(), w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestCodexHistoryRejectionReplayBoundary(t *testing.T) {
+	const input = `{"model":"gpt-5","input":[{"type":"reasoning","encrypted_content":"stale"},{"role":"user","content":"question"}]}`
+	const failure = `"error":{"code":"invalid_encrypted_content"}`
+	for _, tc := range []struct {
+		name    string
+		status  int
+		payload string
+		retry   bool
+	}{
+		{"detail", 400, `{"detail":"The encrypted content for item rs_123 could not be verified."}`, true},
+		{"unprocessable", 422, `{` + failure + `}`, true},
+		{"started", 400, `{` + failure + `,"output_text":"partial"}`, false},
+		{"usage", 503, `{` + failure + `,"usage":{"input_tokens":99,"output_tokens":8}}`, false},
+		{"input only", 200, `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":99},` + failure + `}}`, false},
+		{"no usage", 200, `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":0,"output_tokens":0},` + failure + `}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" {
+					w.WriteHeader(426)
+					return
+				}
+				if n.Add(1) > 1 {
+					fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"ok","output":[{"type":"message","content":"answer"}]}}`+"\n\n")
+					return
+				}
+				if tc.status == 200 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: "+tc.payload+"\n\n")
+				} else {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.payload)
+				}
+			}))
+			defer server.Close()
+			h := socketWorker(t, server)
+			h.basePrompts["gpt-5"] = "base"
+			w := httptest.NewRecorder()
+			h.handleResponses(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input)))
+			if tc.retry {
+				if n.Load() != 2 || w.Code != 200 {
+					t.Fatal(n.Load(), w.Code, w.Body.String())
+				}
+			} else {
+				if n.Load() != 1 || w.Code < 400 || w.Header().Get("X-Apiary-No-Retry") != "1" {
+					t.Fatal(n.Load(), w.Code, w.Header())
+				}
+				if strings.Contains(tc.payload, "99") && !strings.Contains(w.Header().Get("X-Apiary-Usage"), "in=99") {
+					t.Fatal(w.Header())
+				}
+			}
+		})
+	}
+}

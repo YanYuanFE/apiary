@@ -127,28 +127,26 @@ func TestWorkerHandlerTUISessionMCPParkAndWakeupLoop(t *testing.T) {
 
 	// 3. Caller delivers tool_result -> wakes up /_internal/mcp-call with exact result payload.
 	toolResReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages",
-		bytes.NewBufferString(`{"model":"claude-sonnet-4-5","stream":false,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"`+callID+`","content":"Sunny 22C"}]}]}`))
+		bytes.NewBufferString(`{"model":"claude-sonnet-4-5","stream":false,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"`+callID+`","content":"Sunny 22C"},{"type":"text","text":"summarize-weather"}]}]}`))
 	toolResReq.Header.Set("Content-Type", "application/json")
 	toolResReq.Header.Set("X-Apiary-Session-Id", "sess-e2e-1")
-	go func() {
-		// Emit a simulated resumed output line from the PTY after wakeup.
-		time.Sleep(50 * time.Millisecond)
-		if s := h.tuiPool.Get("sess-e2e-1"); s != nil {
-			_, _ = s.ptmx.WriteString("done-after-tool\r")
-		}
-	}()
 	resp3, err := http.DefaultClient.Do(toolResReq)
 	if err != nil {
 		t.Fatalf("turn 3 wakeup failed: %v", err)
 	}
+	var body3 struct{ Content []struct{ Text string } }
+	_ = json.NewDecoder(resp3.Body).Decode(&body3)
 	_ = resp3.Body.Close()
+	if len(body3.Content) == 0 || !strings.Contains(body3.Content[0].Text, "summarize-weather") {
+		t.Fatalf("follow-up was not submitted to the TUI: %+v", body3)
+	}
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on tool_result wakeup, got %d", resp3.StatusCode)
 	}
 
 	select {
 	case mcpPayload := <-mcpDone:
-		if !strings.Contains(mcpPayload, "Sunny 22C") {
+		if !strings.Contains(mcpPayload, "Sunny 22C") || strings.Contains(mcpPayload, "summarize-weather") {
 			t.Fatalf("expected mcp-call to receive Sunny 22C, got %q", mcpPayload)
 		}
 	case <-time.After(3 * time.Second):
@@ -158,6 +156,9 @@ func TestWorkerHandlerTUISessionMCPParkAndWakeupLoop(t *testing.T) {
 	active, parked = h.Pool().Stats()
 	if active != 0 || parked != 0 {
 		t.Fatalf("expected active=0 parked=0 after wakeup completes, got active=%d parked=%d", active, parked)
+	}
+	if h.tuiPool.Get("sess-e2e-1") != nil {
+		t.Fatal("completed tool turn kept a process without a reusable conversation prefix")
 	}
 }
 
@@ -171,7 +172,7 @@ func TestHelperMockTranscriptClaude(t *testing.T) {
 	}
 	var sessionUUID string
 	for i := 0; i < len(os.Args)-1; i++ {
-		if os.Args[i] == "--session-id" {
+		if os.Args[i] == "--session-id" || os.Args[i] == "--resume" {
 			sessionUUID = os.Args[i+1]
 		}
 	}
@@ -183,6 +184,14 @@ func TestHelperMockTranscriptClaude(t *testing.T) {
 	projDir := filepath.Join(cfgDir, "projects", escapeClaudeProjectDir(cwd))
 	_ = os.MkdirAll(projDir, 0o755)
 	txPath := filepath.Join(projDir, sessionUUID+".jsonl")
+	for _, arg := range os.Args {
+		if arg == "--resume" {
+			b, err := os.ReadFile(txPath)
+			if err != nil || !bytes.Contains(b, []byte("transcript-reply")) {
+				os.Exit(1)
+			}
+		}
+	}
 
 	// 1. Query cursor position (Ink DSR) and wait for \x1b[1;1R from Apiary PTY host.
 	_, _ = os.Stdout.WriteString("\x1b[6n")

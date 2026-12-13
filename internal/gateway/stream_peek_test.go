@@ -19,6 +19,9 @@ func TestClassifyStreamFailureStatus(t *testing.T) {
 		{"server_is_overloaded", "Our servers are currently overloaded. Please try again later.", 529},
 		{"rate_limit_exceeded", "Rate limit reached for gpt-6-luna.", http.StatusTooManyRequests},
 		{"insufficient_quota", "Insufficient balance for this request.", http.StatusPaymentRequired},
+		{"agy_quota_reached", "Individual quota reached.", http.StatusTooManyRequests},
+		{"agy_credits_low", "AI credits balance is too low", http.StatusTooManyRequests},
+		{"agy_rate_limited", "Try again later", http.StatusTooManyRequests},
 		{"internal_error", "unexpected upstream EOF", http.StatusBadGateway},
 	}
 	for _, tc := range cases {

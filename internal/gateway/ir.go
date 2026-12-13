@@ -4,10 +4,25 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 
 	"github.com/apiary-dev/apiary/internal/provider"
 )
+
+// Keep integer tool arguments intact even above JavaScript's safe integer range.
+func decodeWire(data []byte, dst any) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	if err := d.Decode(dst); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON value")
+	}
+	return nil
+}
 
 // IRPartKind identifies one content block inside a canonical turn.
 type IRPartKind string
@@ -15,6 +30,7 @@ type IRPartKind string
 const (
 	IRPartText       IRPartKind = "text"
 	IRPartThinking   IRPartKind = "thinking"
+	IRPartFile       IRPartKind = "file"
 	IRPartImage      IRPartKind = "image"
 	IRPartToolCall   IRPartKind = "tool_call"
 	IRPartToolResult IRPartKind = "tool_result"
@@ -22,22 +38,27 @@ const (
 
 // IRPart is a single protocol-neutral content block.
 type IRPart struct {
-	Kind      IRPartKind
-	Text      string
-	MediaType string
-	Data      string // base64 payload (without data: prefix)
-	URL       string // data: or https:// URL
-	ID        string // tool_call id
-	Name      string // tool_call name
-	Args      string // tool_call JSON object string
-	CallID    string // tool_result call_id
-	IsError   bool
+	claudeBlock map[string]any // signed or redacted reasoning from a Responses history
+	Kind        IRPartKind
+	Text        string
+	Filename    string
+	FileID      string
+	MediaType   string
+	Data        string // base64 payload (without data: prefix)
+	URL         string // data: or https:// URL
+	ID          string // tool_call id
+	Name        string // tool_call name
+	Args        string // tool_call JSON object string
+	CallID      string // tool_result call_id
+	IsError     bool
+	Images      []IRPart // images returned by a tool
 }
 
 // IRMessage is a single conversation turn in canonical form.
 type IRMessage struct {
-	Role  string // "user" | "assistant" | "tool"
-	Parts []IRPart
+	sealed []json.RawMessage // Responses reasoning preceding this assistant turn
+	Role   string            // "user" | "assistant" | "tool"
+	Parts  []IRPart
 }
 
 // IRTool is a function tool declaration in canonical form.
@@ -45,6 +66,32 @@ type IRTool struct {
 	Name        string
 	Description string
 	Parameters  json.RawMessage
+	Strict      *bool
+}
+
+func (t IRTool) declaration(proto provider.Protocol) map[string]any {
+	schema := bytes.TrimSpace(t.Parameters)
+	if len(schema) == 0 || bytes.Equal(schema, []byte("null")) {
+		schema = []byte(`{"type":"object","properties":{}}`)
+	}
+	d := map[string]any{"name": t.Name, "description": t.Description}
+	if t.Strict != nil {
+		d["strict"] = *t.Strict
+	} else if proto == provider.ProtocolResponses {
+		// Without an explicit opt-out the Codex backend compiles even
+		// non-strict tools against its restricted JSON Schema dialect.
+		d["strict"] = false
+	}
+	if proto == provider.ProtocolMessages {
+		d["input_schema"] = json.RawMessage(schema)
+		return d
+	}
+	d["parameters"] = json.RawMessage(schema)
+	if proto == provider.ProtocolChat {
+		return map[string]any{"type": "function", "function": d}
+	}
+	d["type"] = "function"
+	return d
 }
 
 // IRToolChoice is the normalized tool selection directive.
@@ -66,18 +113,25 @@ type IRFormat struct {
 // IRRequest is the canonical representation shared across /v1/messages,
 // /v1/chat/completions, and /v1/responses (modeled after Magpie's gateway/ir.go).
 type IRRequest struct {
-	Model           string
-	System          string
-	Messages        []IRMessage
-	Tools           []IRTool
-	ToolChoice      IRToolChoice
-	Format          *IRFormat
-	Stream          bool
-	MaxTokens       int
-	Temperature     *float64
-	TopP            *float64
-	ReasoningEffort string // "low" | "medium" | "high" | "xhigh" | "max"
-	PromptCacheKey  string
+	messagesThinking  bool // enabled or adaptive, even if the client supplied no effort
+	includeSealed     bool
+	responseTools     responseTools
+	liveTools         bool
+	WebSearch         bool
+	WebAccess         *bool
+	Model             string
+	System            string
+	Messages          []IRMessage
+	Tools             []IRTool
+	ToolChoice        IRToolChoice
+	ParallelToolCalls *bool
+	Format            *IRFormat
+	Stream            bool
+	MaxTokens         int
+	Temperature       *float64
+	TopP              *float64
+	ReasoningEffort   string // "low" | "medium" | "high" | "xhigh" | "max"
+	PromptCacheKey    string
 }
 
 // IRUsage holds token counters reported by any upstream protocol.
@@ -105,6 +159,12 @@ func ParseIRRequest(proto provider.Protocol, body []byte) (*IRRequest, error) {
 
 // EncodeIRRequest serializes a canonical IRRequest into the target wire protocol.
 func EncodeIRRequest(proto provider.Protocol, req *IRRequest) ([]byte, error) {
+	if req.ToolChoice.Mode == "required" && len(req.Tools) == 0 && !req.WebSearch {
+		return nil, fmt.Errorf("tool_choice requires a callable tool")
+	}
+	if req.ToolChoice.Mode == "tool" && !(req.WebSearch && req.ToolChoice.Name == "web_search") && !slices.ContainsFunc(req.Tools, func(t IRTool) bool { return t.Name == req.ToolChoice.Name }) {
+		return nil, fmt.Errorf("tool_choice must name a declared callable tool")
+	}
 	switch proto {
 	case provider.ProtocolMessages:
 		return encodeMessagesRequest(req)
@@ -121,16 +181,21 @@ func EncodeIRRequest(proto provider.Protocol, req *IRRequest) ([]byte, error) {
 
 func parseMessagesRequest(body []byte) (*IRRequest, error) {
 	var raw struct {
-		Model       string          `json:"model"`
-		System      any             `json:"system"`
-		Messages    []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
+		Model    string `json:"model"`
+		System   any    `json:"system"`
+		Messages []struct {
+			Role         string `json:"role"`
+			Content      any    `json:"content"`
+			OutputConfig *struct {
+				Effort string `json:"effort"`
+			} `json:"output_config"`
 		} `json:"messages"`
 		Tools []struct {
+			Type        string          `json:"type"`
 			Name        string          `json:"name"`
 			Description string          `json:"description"`
 			InputSchema json.RawMessage `json:"input_schema"`
+			Strict      *bool           `json:"strict"`
 		} `json:"tools"`
 		ToolChoice  any      `json:"tool_choice"`
 		Stream      bool     `json:"stream"`
@@ -149,7 +214,7 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 			UserID string `json:"user_id"`
 		} `json:"metadata"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := decodeWire(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse messages request: %w", err)
 	}
 
@@ -164,26 +229,42 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 	if raw.Metadata != nil {
 		req.PromptCacheKey = strings.TrimSpace(raw.Metadata.UserID)
 	}
-	if raw.OutputConfig != nil {
-		if strings.TrimSpace(raw.OutputConfig.Effort) != "" {
-			req.ReasoningEffort = strings.ToLower(strings.TrimSpace(raw.OutputConfig.Effort))
+	if raw.OutputConfig != nil && len(bytes.TrimSpace(raw.OutputConfig.Format)) > 0 {
+		req.Format = parseOpenAIFormat(raw.OutputConfig.Format)
+	}
+	// Claude Code also sends output_config.effort on title requests.
+	// Only an explicit thinking switch enables reasoning.
+	if th := raw.Thinking; th != nil && (th.Type == "enabled" || th.Type == "adaptive") {
+		req.messagesThinking = true
+		if raw.OutputConfig != nil {
+			req.ReasoningEffort = messagesEffort(raw.OutputConfig.Effort)
 		}
-		if len(bytes.TrimSpace(raw.OutputConfig.Format)) > 0 {
-			req.Format = parseOpenAIFormat(raw.OutputConfig.Format)
+		// A turn can carry its own selected effort alongside an approximate budget.
+		for i := len(raw.Messages) - 1; req.ReasoningEffort == "" && i >= 0; i-- {
+			if config := raw.Messages[i].OutputConfig; config != nil {
+				req.ReasoningEffort = messagesEffort(config.Effort)
+			}
 		}
-	} else if raw.Thinking != nil && raw.Thinking.Type == "enabled" {
-		switch {
-		case raw.Thinking.BudgetTokens >= 16000:
-			req.ReasoningEffort = "high"
-		case raw.Thinking.BudgetTokens >= 4000:
-			req.ReasoningEffort = "medium"
-		default:
-			req.ReasoningEffort = "low"
+		if req.ReasoningEffort == "" && th.BudgetTokens > 0 {
+			switch {
+			case th.BudgetTokens <= 4096:
+				req.ReasoningEffort = "low"
+			case th.BudgetTokens <= 12000:
+				req.ReasoningEffort = "medium"
+			case th.BudgetTokens <= 24000:
+				req.ReasoningEffort = "high"
+			default:
+				req.ReasoningEffort = "xhigh"
+			}
 		}
 	}
 
 	for _, t := range raw.Tools {
-		if strings.TrimSpace(t.Name) == "" {
+		if strings.HasPrefix(t.Type, "web_search") {
+			req.WebSearch = true
+			continue
+		}
+		if strings.TrimSpace(t.Name) == "" || (t.Type != "" && t.Type != "custom") {
 			continue
 		}
 		schema := t.InputSchema
@@ -192,11 +273,18 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 		}
 		req.Tools = append(req.Tools, IRTool{
 			Name:        strings.TrimSpace(t.Name),
+			Strict:      t.Strict,
 			Description: t.Description,
 			Parameters:  schema,
 		})
 	}
 	req.ToolChoice = parseAnthropicToolChoice(raw.ToolChoice)
+	if choice, ok := raw.ToolChoice.(map[string]any); ok {
+		if disabled, ok := choice["disable_parallel_tool_use"].(bool); ok {
+			parallel := !disabled
+			req.ParallelToolCalls = &parallel
+		}
+	}
 
 	for _, m := range raw.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
@@ -209,6 +297,20 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 		}
 	}
 	return req, nil
+}
+
+func messagesEffort(v string) string {
+	switch e := strings.ToLower(strings.TrimSpace(v)); e {
+	case "low", "medium", "high", "xhigh", "max":
+		return e
+	case "minimal", "none", "light":
+		return "low"
+	case "extra_high":
+		return "xhigh"
+	case "ultra":
+		return "max"
+	}
+	return ""
 }
 
 func parseAnthropicToolChoice(v any) IRToolChoice {
@@ -256,6 +358,17 @@ func parseAnthropicContent(v any) []IRPart {
 				if txt, _ := m["thinking"].(string); txt != "" {
 					out = append(out, IRPart{Kind: IRPartThinking, Text: txt})
 				}
+			case "document":
+				src, _ := m["source"].(map[string]any)
+				data, _ := src["data"].(string)
+				if src["type"] == "text" {
+					out = append(out, IRPart{Kind: IRPartText, Text: data})
+					continue
+				}
+				mt, _ := src["media_type"].(string)
+				url, _ := src["url"].(string)
+				name, _ := m["title"].(string)
+				out = append(out, IRPart{Kind: IRPartFile, MediaType: mt, Data: data, URL: url, Filename: name})
 			case "image":
 				if src, ok := m["source"].(map[string]any); ok {
 					mt, _ := src["media_type"].(string)
@@ -272,14 +385,15 @@ func parseAnthropicContent(v any) []IRPart {
 				if len(argsBytes) == 0 || string(argsBytes) == "null" {
 					argsBytes = []byte("{}")
 				}
-				out = append(out, IRPart{Kind: IRPartToolCall, ID: id, Name: name, Args: string(argsBytes)})
+				out = append(out, IRPart{Kind: IRPartToolCall, ID: rawMessagesCallID(id), Name: name, Args: string(argsBytes)})
 			case "tool_result":
 				cid, _ := m["tool_use_id"].(string)
 				isErr, _ := m["is_error"].(bool)
 				out = append(out, IRPart{
 					Kind:    IRPartToolResult,
-					CallID:  cid,
+					CallID:  rawMessagesCallID(cid),
 					Text:    extractTextFromAny(m["content"]),
+					Images:  toolImages(m["content"]),
 					IsError: isErr,
 				})
 			}
@@ -308,30 +422,54 @@ func encodeMessagesRequest(req *IRRequest) ([]byte, error) {
 	if req.TopP != nil {
 		payload["top_p"] = *req.TopP
 	}
-	if req.ReasoningEffort != "" || (req.Format != nil && req.Format.Type == "json_schema") {
+	if req.ReasoningEffort != "" || req.Format != nil {
 		oc := map[string]any{}
 		if req.ReasoningEffort != "" {
 			oc["effort"] = req.ReasoningEffort
 		}
-		if req.Format != nil && req.Format.Type == "json_schema" {
-			oc["format"] = map[string]any{"type": "json_schema", "schema": req.Format.Schema}
+		if req.Format != nil {
+			schema := req.Format.Schema
+			if req.Format.Type == "json_object" {
+				schema = json.RawMessage(`{"type":"object"}`)
+			}
+			oc["format"] = map[string]any{"type": "json_schema", "schema": schema}
 		}
 		payload["output_config"] = oc
 	}
 
+	callID := func(id string) string {
+		if req.liveTools {
+			return id
+		}
+		return messagesCallID(id)
+	}
 	var msgs []map[string]any
-	for _, m := range req.Messages {
+	turns := messagesExchanges(req.Messages, req.liveTools)
+	for i, m := range turns {
 		role := m.Role
 		if role == "tool" {
 			role = "user"
 		}
 		var blocks []map[string]any
 		for _, p := range m.Parts {
+			p, err := p.portableImages(i == len(turns)-1)
+			if err != nil {
+				return nil, err
+			}
 			switch p.Kind {
 			case IRPartText:
 				blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 			case IRPartThinking:
-				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": p.Text})
+				if p.claudeBlock != nil {
+					blocks = append(blocks, p.claudeBlock)
+				} else {
+					blocks = append(blocks, map[string]any{"type": "thinking", "thinking": p.Text, "signature": ""})
+				}
+			case IRPartFile:
+				if p.Data == "" || p.MediaType != "application/pdf" {
+					return nil, fmt.Errorf("Messages requires inline PDF file_data")
+				}
+				blocks = append(blocks, map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": p.MediaType, "data": p.Data}})
 			case IRPartImage:
 				if p.Data != "" {
 					mt := p.MediaType
@@ -354,20 +492,20 @@ func encodeMessagesRequest(req *IRRequest) ([]byte, error) {
 				}
 			case IRPartToolCall:
 				var inp any
-				if json.Unmarshal([]byte(p.Args), &inp) != nil || inp == nil {
+				if decodeWire([]byte(p.Args), &inp) != nil || inp == nil {
 					inp = map[string]any{}
 				}
 				blocks = append(blocks, map[string]any{
 					"type":  "tool_use",
-					"id":    p.ID,
+					"id":    callID(p.ID),
 					"name":  p.Name,
 					"input": inp,
 				})
 			case IRPartToolResult:
 				blocks = append(blocks, map[string]any{
 					"type":        "tool_result",
-					"tool_use_id": p.CallID,
-					"content":     p.Text,
+					"tool_use_id": callID(p.CallID),
+					"content":     p.toolOutput(provider.ProtocolMessages),
 					"is_error":    p.IsError,
 				})
 			}
@@ -375,28 +513,23 @@ func encodeMessagesRequest(req *IRRequest) ([]byte, error) {
 		if len(blocks) == 0 {
 			continue
 		}
-		// Merge consecutive messages with the same role (Anthropic requires alternating user/assistant).
-		if len(msgs) > 0 && msgs[len(msgs)-1]["role"] == role {
-			prev := msgs[len(msgs)-1]["content"].([]map[string]any)
-			msgs[len(msgs)-1]["content"] = append(prev, blocks...)
-			continue
-		}
 		msgs = append(msgs, map[string]any{"role": role, "content": blocks})
 	}
 	payload["messages"] = msgs
 
-	if len(req.Tools) > 0 {
+	if len(req.Tools) > 0 || req.WebSearch {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var schema any
-			if json.Unmarshal(t.Parameters, &schema) != nil || schema == nil {
-				schema = map[string]any{"type": "object", "properties": map[string]any{}}
+			tools = append(tools, t.declaration(provider.ProtocolMessages))
+		}
+		if req.WebSearch && req.ToolChoice.Mode != "none" {
+			if req.WebAccess != nil && !*req.WebAccess {
+				return nil, fmt.Errorf("Claude WebSearch does not support cached-only search")
 			}
-			tools = append(tools, map[string]any{
-				"name":         t.Name,
-				"description":  t.Description,
-				"input_schema": schema,
-			})
+			tools = append(tools, map[string]any{"type": "web_search_20250305", "name": "web_search", "max_uses": 5})
+		}
+		if len(tools) == 0 {
+			return json.Marshal(payload)
 		}
 		payload["tools"] = tools
 		switch req.ToolChoice.Mode {
@@ -408,6 +541,14 @@ func encodeMessagesRequest(req *IRRequest) ([]byte, error) {
 			payload["tool_choice"] = map[string]any{"type": "auto"}
 		case "tool":
 			payload["tool_choice"] = map[string]any{"type": "tool", "name": req.ToolChoice.Name}
+		}
+		if req.ParallelToolCalls != nil && req.ToolChoice.Mode != "none" {
+			choice, ok := payload["tool_choice"].(map[string]any)
+			if !ok {
+				choice = map[string]any{"type": "auto"}
+				payload["tool_choice"] = choice
+			}
+			choice["disable_parallel_tool_use"] = !*req.ParallelToolCalls
 		}
 	}
 	return json.Marshal(payload)
@@ -438,19 +579,22 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 				Name        string          `json:"name"`
 				Description string          `json:"description"`
 				Parameters  json.RawMessage `json:"parameters"`
+				Strict      *bool           `json:"strict"`
 			} `json:"function"`
 		} `json:"tools"`
+		WebSearchOptions    json.RawMessage `json:"web_search_options"`
 		ToolChoice          any             `json:"tool_choice"`
+		Parallel            *bool           `json:"parallel_tool_calls"`
 		ResponseFormat      json.RawMessage `json:"response_format"`
 		Stream              bool            `json:"stream"`
-		MaxTokens           int      `json:"max_tokens"`
-		MaxCompletionTokens int      `json:"max_completion_tokens"`
-		Temperature         *float64 `json:"temperature"`
-		TopP                *float64 `json:"top_p"`
-		ReasoningEffort     string   `json:"reasoning_effort"`
-		PromptCacheKey      string   `json:"prompt_cache_key"`
+		MaxTokens           int             `json:"max_tokens"`
+		MaxCompletionTokens int             `json:"max_completion_tokens"`
+		Temperature         *float64        `json:"temperature"`
+		TopP                *float64        `json:"top_p"`
+		ReasoningEffort     string          `json:"reasoning_effort"`
+		PromptCacheKey      string          `json:"prompt_cache_key"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := decodeWire(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse chat request: %w", err)
 	}
 
@@ -483,6 +627,7 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 					Kind:   IRPartToolResult,
 					CallID: strings.TrimSpace(m.ToolCallID),
 					Text:   extractTextFromAny(m.Content),
+					Images: toolImages(m.Content),
 				}},
 			})
 		default:
@@ -516,7 +661,12 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 	}
 	req.System = strings.Join(sysParts, "\n\n")
 
+	req.WebSearch = len(raw.WebSearchOptions) > 0 && string(raw.WebSearchOptions) != "null"
 	for _, t := range raw.Tools {
+		if strings.HasPrefix(t.Type, "web_search") {
+			req.WebSearch = true
+			continue
+		}
 		if t.Function == nil || strings.TrimSpace(t.Function.Name) == "" {
 			continue
 		}
@@ -526,11 +676,15 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 		}
 		req.Tools = append(req.Tools, IRTool{
 			Name:        strings.TrimSpace(t.Function.Name),
+			Strict:      t.Function.Strict,
 			Description: t.Function.Description,
 			Parameters:  schema,
 		})
 	}
-	req.ToolChoice = parseOpenAIToolChoice(raw.ToolChoice)
+	if err := req.applyOpenAIChoice(raw.ToolChoice); err != nil {
+		return nil, err
+	}
+	req.ParallelToolCalls = raw.Parallel
 	if len(bytes.TrimSpace(raw.ResponseFormat)) > 0 {
 		req.Format = parseOpenAIFormat(raw.ResponseFormat)
 	}
@@ -557,6 +711,9 @@ func parseChatContent(v any) []IRPart {
 				if txt, _ := m["text"].(string); txt != "" {
 					out = append(out, IRPart{Kind: IRPartText, Text: txt})
 				}
+			case "file":
+				f, _ := m["file"].(map[string]any)
+				out = append(out, filePart(f))
 			case "image_url":
 				if iu, ok := m["image_url"].(map[string]any); ok {
 					if u, _ := iu["url"].(string); u != "" {
@@ -567,6 +724,51 @@ func parseChatContent(v any) []IRPart {
 		}
 		return out
 	}
+	return nil
+}
+
+// Reduce an OpenAI allowlist to callable declarations when another wire
+// protocol cannot represent the restriction directly.
+func (req *IRRequest) applyOpenAIChoice(v any) error {
+	obj, _ := v.(map[string]any)
+	if obj["type"] != "allowed_tools" {
+		req.ToolChoice = parseOpenAIToolChoice(v)
+		return nil
+	}
+	if nested, ok := obj["allowed_tools"].(map[string]any); ok {
+		obj = nested
+	}
+	mode, _ := obj["mode"].(string)
+	if mode != "auto" && mode != "required" {
+		return fmt.Errorf("invalid allowed_tools mode %q", mode)
+	}
+	web := false
+	names := map[string]bool{}
+	tools, _ := obj["tools"].([]any)
+	for _, entry := range tools {
+		ref, _ := entry.(map[string]any)
+		if typ, _ := ref["type"].(string); strings.HasPrefix(typ, "web_search") {
+			web = true
+			continue
+		}
+		if ref["type"] != "function" && ref["type"] != "custom" {
+			continue
+		}
+		if fn, ok := ref["function"].(map[string]any); ok {
+			ref = fn
+		}
+		if name, _ := ref["name"].(string); name != "" {
+			names[responseToolName(ref)] = true
+		}
+	}
+	req.Tools = slices.DeleteFunc(req.Tools, func(t IRTool) bool { return !names[t.Name] })
+	req.WebSearch = req.WebSearch && web
+	for name := range req.responseTools {
+		if !names[name] {
+			delete(req.responseTools, name)
+		}
+	}
+	req.ToolChoice = IRToolChoice{Mode: mode}
 	return nil
 }
 
@@ -584,7 +786,7 @@ func parseOpenAIToolChoice(v any) IRToolChoice {
 			}
 		}
 		if name, _ := tc["name"].(string); strings.TrimSpace(name) != "" {
-			return IRToolChoice{Mode: "tool", Name: strings.TrimSpace(name)}
+			return IRToolChoice{Mode: "tool", Name: responseToolName(tc)}
 		}
 	}
 	return IRToolChoice{}
@@ -618,31 +820,36 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 	if req.System != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": req.System})
 	}
-	for _, m := range req.Messages {
+	for i, m := range req.Messages {
 		var textParts []string
 		var multiParts []map[string]any
-		var toolCalls []map[string]any
+		var toolCalls []any
 		var toolResults []IRPart
 		var reasoningParts []string
 		hasMedia := false
 
 		for _, p := range m.Parts {
+			p, err := p.portableImages(i == len(req.Messages)-1)
+			if err != nil {
+				return nil, err
+			}
 			switch p.Kind {
 			case IRPartText:
 				textParts = append(textParts, p.Text)
 				multiParts = append(multiParts, map[string]any{"type": "text", "text": p.Text})
 			case IRPartThinking:
-				reasoningParts = append(reasoningParts, p.Text)
+				if p.Text != "" {
+					reasoningParts = append(reasoningParts, p.Text)
+				}
+			case IRPartFile:
+				if p.URL != "" {
+					return nil, fmt.Errorf("Chat requires inline file_data or file_id")
+				}
+				hasMedia = true
+				multiParts = append(multiParts, map[string]any{"type": "file", "file": p.fileObject()})
 			case IRPartImage:
 				hasMedia = true
-				u := p.URL
-				if u == "" && p.Data != "" {
-					mt := p.MediaType
-					if mt == "" {
-						mt = "image/png"
-					}
-					u = "data:" + mt + ";base64," + p.Data
-				}
+				u := p.imageURL()
 				if u != "" {
 					multiParts = append(multiParts, map[string]any{
 						"type":      "image_url",
@@ -660,6 +867,10 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 				})
 			case IRPartToolResult:
 				toolResults = append(toolResults, p)
+				for _, img := range p.Images {
+					hasMedia = true
+					multiParts = append(multiParts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": img.imageURL()}})
+				}
 			}
 		}
 
@@ -693,25 +904,25 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 			msgs = append(msgs, msg)
 		}
 	}
+	if !req.liveTools {
+		msgs = pairChatMessages(msgs)
+	}
 	payload["messages"] = msgs
-
+	if req.WebSearch && req.ToolChoice.Mode != "none" {
+		if req.WebAccess != nil && !*req.WebAccess {
+			return nil, fmt.Errorf("Chat web search does not support cached-only search")
+		}
+		payload["web_search_options"] = map[string]any{}
+	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var params any
-			if json.Unmarshal(t.Parameters, &params) != nil || params == nil {
-				params = map[string]any{"type": "object", "properties": map[string]any{}}
-			}
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Description,
-					"parameters":  params,
-				},
-			})
+			tools = append(tools, t.declaration(provider.ProtocolChat))
 		}
 		payload["tools"] = tools
+		if req.ParallelToolCalls != nil {
+			payload["parallel_tool_calls"] = *req.ParallelToolCalls
+		}
 		switch req.ToolChoice.Mode {
 		case "none", "auto", "required":
 			payload["tool_choice"] = req.ToolChoice.Mode
@@ -729,15 +940,16 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 
 func parseResponsesRequest(body []byte) (*IRRequest, error) {
 	var raw struct {
-		Model           string   `json:"model"`
-		Instructions    string   `json:"instructions"`
-		Input           any      `json:"input"`
-		Tools           []any    `json:"tools"`
-		ToolChoice      any `json:"tool_choice"`
-		Text            *struct {
+		Model        string `json:"model"`
+		Instructions string `json:"instructions"`
+		Input        any    `json:"input"`
+		Tools        []any  `json:"tools"`
+		ToolChoice   any    `json:"tool_choice"`
+		Parallel     *bool  `json:"parallel_tool_calls"`
+		Text         *struct {
 			Format json.RawMessage `json:"format"`
 		} `json:"text"`
-		Stream          bool `json:"stream"`
+		Stream          bool     `json:"stream"`
 		MaxOutputTokens int      `json:"max_output_tokens"`
 		Temperature     *float64 `json:"temperature"`
 		TopP            *float64 `json:"top_p"`
@@ -746,7 +958,7 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		} `json:"reasoning"`
 		PromptCacheKey string `json:"prompt_cache_key"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := decodeWire(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
 
@@ -766,6 +978,13 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		req.Format = parseOpenAIFormat(raw.Text.Format)
 	}
 
+	req.responseTools = make(responseTools)
+	if _, err := req.offerResponseTools(raw.Tools, ""); err != nil {
+		return nil, err
+	}
+	if obj, ok := raw.Input.(map[string]any); ok {
+		raw.Input = []any{obj}
+	}
 	switch inp := raw.Input.(type) {
 	case string:
 		if inp != "" {
@@ -776,6 +995,14 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		}
 	case []any:
 		var sysExtra []string
+		if err := req.offerAdditionalTools(inp, raw.ToolChoice); err != nil {
+			return nil, err
+		}
+		// Keep notifications outside the call/result run. Chat requires all
+		// parallel replies immediately after the assistant's calls.
+		var notices []IRMessage
+		flushNotices := func() { req.Messages = append(req.Messages, notices...); notices = nil }
+		inCalls, answered := false, false
 		for _, item := range inp {
 			m, ok := item.(map[string]any)
 			if !ok {
@@ -783,27 +1010,97 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 			}
 			typ, _ := m["type"].(string)
 			switch typ {
-			case "function_call":
+			case "additional_tools":
+				continue
+			case "configuration_update":
+				// Codex leaves the original effort at the top of a thread
+				// and changes it in-band after a model or effort switch.
+				reasoning, _ := m["reasoning"].(map[string]any)
+				if effort, _ := reasoning["effort"].(string); raw.Reasoning != nil && strings.TrimSpace(effort) != "" {
+					req.ReasoningEffort = strings.ToLower(strings.TrimSpace(effort))
+				}
+				continue
+			case "function_call", "custom_tool_call", "tool_search_call":
+				if answered {
+					flushNotices()
+				}
+				inCalls, answered = true, false
+			case "function_call_output", "custom_tool_call_output", "tool_search_output":
+				cid, _ := m["call_id"].(string)
+				if typ != "tool_search_output" && strings.TrimSpace(cid) == "" {
+					msg := standaloneOutput(m["output"])
+					if inCalls {
+						notices = append(notices, msg)
+					} else {
+						req.Messages = append(req.Messages, msg)
+					}
+					continue
+				}
+				answered = true
+			default:
+				flushNotices()
+				inCalls = false
+			}
+			switch typ {
+			case "input_file", "input_image", "input_text":
+				parts := parseResponsesContent([]any{m})
+				if len(parts) > 0 {
+					req.Messages = append(req.Messages, IRMessage{Role: "user", Parts: parts})
+				}
+			case "function_call", "custom_tool_call", "tool_search_call":
 				cid, _ := m["call_id"].(string)
 				if cid == "" {
 					cid, _ = m["id"].(string)
 				}
-				name, _ := m["name"].(string)
+				name := responseToolName(m)
+				if typ == "tool_search_call" {
+					name = "tool_search"
+				}
 				args, _ := m["arguments"].(string)
+				if typ == "custom_tool_call" {
+					input, _ := m["input"].(string)
+					b, _ := json.Marshal(map[string]string{"input": input})
+					args = string(b)
+				}
+				if obj, ok := m["arguments"].(map[string]any); ok {
+					b, _ := json.Marshal(obj)
+					args = string(b)
+				}
 				if args == "" {
 					args = "{}"
 				}
-				req.Messages = append(req.Messages, IRMessage{
-					Role:  "assistant",
-					Parts: []IRPart{{Kind: IRPartToolCall, ID: cid, Name: name, Args: args}},
-				})
-			case "function_call_output":
+				part := IRPart{Kind: IRPartToolCall, ID: cid, Name: name, Args: args}
+				if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == "assistant" {
+					req.Messages[n-1].Parts = append(req.Messages[n-1].Parts, part)
+				} else {
+					req.Messages = append(req.Messages, IRMessage{Role: "assistant", Parts: []IRPart{part}})
+				}
+			case "function_call_output", "custom_tool_call_output", "tool_search_output":
+				if typ == "tool_search_output" {
+					found, _ := m["tools"].([]any)
+					names, err := req.offerResponseTools(found, "")
+					if err != nil {
+						return nil, err
+					}
+					m["output"] = "No tools matched the search."
+					if len(names) > 0 {
+						m["output"] = "Available tools include " + strings.Join(names, ", ")
+					}
+				}
 				cid, _ := m["call_id"].(string)
 				req.Messages = append(req.Messages, IRMessage{
 					Role:  "tool",
-					Parts: []IRPart{{Kind: IRPartToolResult, CallID: cid, Text: extractTextFromAny(m["output"])}},
+					Parts: []IRPart{{Kind: IRPartToolResult, CallID: cid, Text: extractTextFromAny(m["output"]), Images: toolImages(m["output"])}},
 				})
 			case "reasoning":
+				if block := readClaudeBlock(m); block != nil {
+					text, _ := block["thinking"].(string)
+					req.Messages = append(req.Messages, IRMessage{
+						Role:  "assistant",
+						Parts: []IRPart{{Kind: IRPartThinking, Text: text, claudeBlock: block}},
+					})
+					continue
+				}
 				if summary, ok := m["summary"].([]any); ok {
 					var parts []string
 					for _, s := range summary {
@@ -838,6 +1135,7 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 				}
 			}
 		}
+		flushNotices()
 		if len(sysExtra) > 0 {
 			if req.System != "" {
 				req.System += "\n\n" + strings.Join(sysExtra, "\n\n")
@@ -847,36 +1145,23 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		}
 	}
 
-	for _, rawTool := range raw.Tools {
-		tm, ok := rawTool.(map[string]any)
-		if !ok {
-			continue
-		}
-		if typ, _ := tm["type"].(string); typ != "function" {
-			continue
-		}
-		name, _ := tm["name"].(string)
-		desc, _ := tm["description"].(string)
-		paramsRaw, _ := json.Marshal(tm["parameters"])
-		if fn, ok := tm["function"].(map[string]any); ok && name == "" {
-			name, _ = fn["name"].(string)
-			desc, _ = fn["description"].(string)
-			paramsRaw, _ = json.Marshal(fn["parameters"])
-		}
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		if len(bytes.TrimSpace(paramsRaw)) == 0 || string(paramsRaw) == "null" {
-			paramsRaw = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		req.Tools = append(req.Tools, IRTool{
-			Name:        strings.TrimSpace(name),
-			Description: desc,
-			Parameters:  paramsRaw,
-		})
+	if err := req.applyOpenAIChoice(raw.ToolChoice); err != nil {
+		return nil, err
 	}
-	req.ToolChoice = parseOpenAIToolChoice(raw.ToolChoice)
+	req.ParallelToolCalls = raw.Parallel
 	return req, nil
+}
+
+func standaloneOutput(output any) IRMessage {
+	msg := IRMessage{Role: "user"}
+	if text := extractTextFromAny(output); text != "" {
+		msg.Parts = append(msg.Parts, IRPart{Kind: IRPartText, Text: text})
+	}
+	msg.Parts = append(msg.Parts, toolImages(output)...)
+	if len(msg.Parts) == 0 {
+		msg.Parts = []IRPart{{Kind: IRPartText, Text: "Tool result received."}}
+	}
+	return msg
 }
 
 func parseResponsesContent(v any) []IRPart {
@@ -899,9 +1184,14 @@ func parseResponsesContent(v any) []IRPart {
 				if txt, _ := m["text"].(string); txt != "" {
 					out = append(out, IRPart{Kind: IRPartText, Text: txt})
 				}
+			case "input_file":
+				out = append(out, filePart(m))
 			case "input_image":
-				if u, _ := m["image_url"].(string); u != "" {
+				if u, _ := m["image_url"].(string); strings.TrimSpace(u) != "" {
 					out = append(out, imagePartFromURL(u))
+				} else {
+					id, _ := m["file_id"].(string)
+					out = append(out, IRPart{Kind: IRPartImage, FileID: id})
 				}
 			}
 		}
@@ -930,6 +1220,11 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 	}
 	if req.ReasoningEffort != "" {
 		payload["reasoning"] = map[string]any{"effort": req.ReasoningEffort, "summary": "auto"}
+	} else if req.messagesThinking {
+		payload["reasoning"] = map[string]any{"summary": "auto"}
+	}
+	if req.includeSealed {
+		payload["include"] = []string{"reasoning.encrypted_content"}
 	}
 	if req.PromptCacheKey != "" {
 		payload["prompt_cache_key"] = req.PromptCacheKey
@@ -940,6 +1235,9 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 
 	input := make([]any, 0, len(req.Messages))
 	for _, m := range req.Messages {
+		for _, raw := range m.sealed {
+			input = append(input, raw)
+		}
 		var content []map[string]any
 		textType := "input_text"
 		if m.Role == "assistant" {
@@ -965,18 +1263,12 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 			switch p.Kind {
 			case IRPartText:
 				content = append(content, map[string]any{"type": textType, "text": p.Text})
+			case IRPartFile:
+				f := p.fileObject()
+				f["type"] = "input_file"
+				content = append(content, f)
 			case IRPartImage:
-				u := p.URL
-				if u == "" && p.Data != "" {
-					mt := p.MediaType
-					if mt == "" {
-						mt = "image/png"
-					}
-					u = "data:" + mt + ";base64," + p.Data
-				}
-				if u != "" {
-					content = append(content, map[string]any{"type": "input_image", "image_url": u})
-				}
+				content = append(content, p.responseImage())
 			case IRPartToolCall:
 				flushContent()
 				input = append(input, map[string]any{
@@ -990,7 +1282,7 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 				input = append(input, map[string]any{
 					"type":    "function_call_output",
 					"call_id": p.CallID,
-					"output":  p.Text,
+					"output":  p.toolOutput(provider.ProtocolResponses),
 				})
 			}
 		}
@@ -998,21 +1290,25 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 	}
 	payload["input"] = input
 
-	if len(req.Tools) > 0 {
+	if len(req.Tools) > 0 || req.WebSearch {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var params any
-			if json.Unmarshal(t.Parameters, &params) != nil || params == nil {
-				params = map[string]any{"type": "object", "properties": map[string]any{}}
+			tools = append(tools, t.declaration(provider.ProtocolResponses))
+		}
+		if req.WebSearch && req.ToolChoice.Mode != "none" {
+			search := map[string]any{"type": "web_search"}
+			if req.WebAccess != nil {
+				search["external_web_access"] = *req.WebAccess
 			}
-			tools = append(tools, map[string]any{
-				"type":        "function",
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  params,
-			})
+			tools = append(tools, search)
+		}
+		if len(tools) == 0 {
+			return json.Marshal(payload)
 		}
 		payload["tools"] = tools
+		if req.ParallelToolCalls != nil {
+			payload["parallel_tool_calls"] = *req.ParallelToolCalls
+		}
 		switch req.ToolChoice.Mode {
 		case "none", "auto", "required":
 			payload["tool_choice"] = req.ToolChoice.Mode
@@ -1042,6 +1338,122 @@ func extractTextFromAny(v any) string {
 	default:
 		return ""
 	}
+}
+
+// A Responses file_id only has meaning at the provider storing the file.
+// A current user image must be readable. Past or tool-supplied images can
+// be omitted explicitly while keeping the conversation and tool pairing.
+func (p IRPart) portableImages(current bool) (IRPart, error) {
+	const omitted = "[Image omitted because the original provider stores it.]"
+	missing := func(img IRPart) bool { return img.Kind == IRPartImage && img.URL == "" && img.Data == "" }
+	if missing(p) {
+		if current {
+			return IRPart{}, fmt.Errorf("input_image requires an image_url or inline data URL for this provider; file_id cannot be transferred")
+		}
+		return IRPart{Kind: IRPartText, Text: omitted}, nil
+	}
+	if slices.ContainsFunc(p.Images, missing) {
+		p.Images = slices.DeleteFunc(slices.Clone(p.Images), missing)
+		p.Text = strings.TrimSpace(p.Text + "\n" + omitted)
+	}
+	return p, nil
+}
+
+func (p IRPart) responseImage() map[string]any {
+	if p.FileID != "" {
+		return map[string]any{"type": "input_image", "file_id": p.FileID}
+	}
+	return map[string]any{"type": "input_image", "image_url": p.imageURL()}
+}
+
+func (p IRPart) imageURL() string {
+	if p.URL != "" || p.Data == "" {
+		return p.URL
+	}
+	mt := p.MediaType
+	if mt == "" {
+		mt = "image/png"
+	}
+	return "data:" + mt + ";base64," + p.Data
+}
+
+func toolImages(content any) []IRPart {
+	var images []IRPart
+	parts, _ := content.([]any)
+	for _, part := range parts {
+		m, _ := part.(map[string]any)
+		switch m["type"] {
+		case "image":
+			images = append(images, parseAnthropicContent([]any{m})...)
+		case "input_image":
+			images = append(images, parseResponsesContent([]any{m})...)
+		case "image_url":
+			images = append(images, parseChatContent([]any{m})...)
+		}
+	}
+	return images
+}
+
+func (p IRPart) toolOutput(proto provider.Protocol) any {
+	if len(p.Images) == 0 {
+		return p.Text
+	}
+	var content []map[string]any
+	if p.Text != "" {
+		typ := "text"
+		if proto == provider.ProtocolResponses {
+			typ = "input_text"
+		}
+		content = append(content, map[string]any{"type": typ, "text": p.Text})
+	}
+	for _, img := range p.Images {
+		if proto == provider.ProtocolResponses {
+			content = append(content, img.responseImage())
+			continue
+		}
+		src := map[string]any{"type": "url", "url": img.URL}
+		if img.Data != "" {
+			src = map[string]any{"type": "base64", "media_type": img.MediaType, "data": img.Data}
+		}
+		content = append(content, map[string]any{"type": "image", "source": src})
+	}
+	return content
+}
+
+func filePart(m map[string]any) IRPart {
+	p := IRPart{Kind: IRPartFile}
+	p.Filename, _ = m["filename"].(string)
+	p.FileID, _ = m["file_id"].(string)
+	p.URL, _ = m["file_url"].(string)
+	data, _ := m["file_data"].(string)
+	if meta, b, ok := strings.Cut(data, ";base64,"); ok {
+		p.MediaType = strings.TrimPrefix(meta, "data:")
+		p.Data = b
+	} else if data != "" {
+		p.Data = data
+		p.MediaType = "application/octet-stream"
+		if strings.HasSuffix(strings.ToLower(p.Filename), ".pdf") {
+			p.MediaType = "application/pdf"
+		}
+	}
+	return p
+}
+
+func (p IRPart) fileObject() map[string]any {
+	if p.FileID != "" {
+		return map[string]any{"file_id": p.FileID}
+	}
+	if p.URL != "" {
+		return map[string]any{"file_url": p.URL}
+	}
+	name := p.Filename
+	if name == "" {
+		name = "document"
+		if p.MediaType == "application/pdf" {
+			name += ".pdf"
+		}
+	}
+	return map[string]any{"filename": name, "file_data": "data:" + p.MediaType + ";base64," + p.Data}
 }
 
 func imagePartFromURL(u string) IRPart {

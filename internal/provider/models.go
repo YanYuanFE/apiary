@@ -77,6 +77,8 @@ var agyBuiltinCatalog = []ModelOption{
 	{ID: "agy/claude-opus-4-6", Name: "Claude Opus 4.6 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
 	{ID: "agy/claude-sonnet-4-6", Name: "Claude Sonnet 4.6 (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
 	{ID: "gpt-oss-120b", Name: "GPT-OSS 120B (agy)", Family: "Claude & GPT", Provider: ProviderAgy},
+	{ID: "gemini-4-neon", Name: "Gemini 4 Neon (agy)", Family: "Gemini", Provider: ProviderAgy},
+	{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon (agy)", Family: "Gemini", Provider: ProviderAgy},
 	{ID: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen (agy)", Family: "Gemini", Provider: ProviderAgy},
 	{ID: "gemini-4-argon", Name: "Gemini 4 Argon (agy)", Family: "Gemini 4 Argon", Provider: ProviderAgy},
 	{ID: "agy/gemini-3.8-flash", Name: "Gemini 3.8 Flash (agy)", Family: "Gemini", Provider: ProviderAgy},

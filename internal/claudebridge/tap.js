@@ -109,18 +109,19 @@
         if (
           headers.get("x-claude-code-request-class") === "main" &&
           /\/v1\/messages(\?|$)/.test(url) &&
-          res.body &&
-          /^text\/event-stream/.test(res.headers.get("content-type") || "")
+          res.body
         ) {
-          const [theirs, mine] = res.body.tee();
-          Object.defineProperty(res, "body", { value: theirs, configurable: true });
           const s = ++streams;
           const h = {};
           res.headers.forEach((v, k) => {
             if (/^anthropic-ratelimit-unified-/i.test(k)) h[k.toLowerCase()] = v;
           });
           put(Object.keys(h).length ? { s, open: true, h } : { s, open: true });
-          read(s, mine);
+          if (/^text\/event-stream/.test(res.headers.get("content-type") || "")) {
+            const [theirs, mine] = res.body.tee();
+            Object.defineProperty(res, "body", { value: theirs, configurable: true });
+            read(s, mine);
+          }
         }
       } catch {}
       return res;

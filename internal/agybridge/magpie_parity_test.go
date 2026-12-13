@@ -590,3 +590,86 @@ func TestDetectAgyEligibilityRefusalAndModelsFastFail(t *testing.T) {
 		t.Fatalf("unexpected handleModels response: %+v", resp)
 	}
 }
+
+func TestDetectAgyTurnLogRateLimitFastFail(t *testing.T) {
+	// Single attempt 1 gives agy one quick 4s retry before failing fast.
+	attempt1 := "I1213 16:29:35.765070 884 machine_generate.go:598] Run: attempt 1 failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).), retrying in 4s\n"
+	if se := detectAgyRetryRateLimit(attempt1); se != nil {
+		t.Fatalf("attempt 1 should not fast-fail yet, got %+v", se)
+	}
+
+	// Attempt 2 triggers immediate 429 agy_rate_limited instead of waiting 140-160s into client 499.
+	attempt2 := "I1213 16:29:40.271532 884 machine_generate.go:598] Run: attempt 2 failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).), retrying in 5.084s\n"
+	se := detectAgyRetryRateLimit(attempt1 + attempt2)
+	if se == nil || se.Status != http.StatusTooManyRequests || se.ErrCode != "agy_rate_limited" {
+		t.Fatalf("expected 429 agy_rate_limited on attempt 2, got %+v", se)
+	}
+
+	// Offset isolation: a reused terminal must ignore prior turns' 429 retries and only trigger on new bytes.
+	home := t.TempDir()
+	logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotAgyLogs(home)
+	logPath := filepath.Join(logDir, "cli-turn.log")
+	prior := "cwd=/tmp/apiary-agy-turn-reuse\n" + attempt1 + attempt2
+	if err := os.WriteFile(logPath, []byte(prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offsets := snapshotAgyLogOffsets(home, "/tmp/apiary-agy-turn-reuse", before)
+	if got := detectAgyTurnLogRateLimit(home, "/tmp/apiary-agy-turn-reuse", before, offsets); got != nil {
+		t.Fatalf("prior turn 429 must be ignored on reused terminal, got %+v", got)
+	}
+	if err := os.WriteFile(logPath, []byte(prior+attempt1+attempt2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := detectAgyTurnLogRateLimit(home, "/tmp/apiary-agy-turn-reuse", before, offsets)
+	if got == nil || got.Status != http.StatusTooManyRequests || got.ErrCode != "agy_rate_limited" {
+		t.Fatalf("expected 429 agy_rate_limited on new turn attempt 2, got %+v", got)
+	}
+}
+
+func TestAgyStalledRenewalDowngrades401To503(t *testing.T) {
+	home := t.TempDir()
+	acDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	logDir := filepath.Join(acDir, "log")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Stored OAuth token has a valid refresh_token.
+	if err := os.WriteFile(filepath.Join(acDir, "antigravity-oauth-token"), []byte(`{"token":{"refresh_token":"1//valid-refresh"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Proxy 502 during token refresh causes agy to report 401 -> downgrade to 503 agy_renewal_stalled.
+	before := snapshotAgyLogs(home)
+	stalledLog := "cwd=/tmp/apiary-agy-turn-renew1\nW1213 16:00:00.000000 1 auth.go:10] token refresh failed: Post \"https://oauth2.googleapis.com/token\": Bad Gateway\nE1213 16:00:00.001000 1 auth.go:11] UNAUTHENTICATED (code 401): Authentication expired. Please log back in.\n"
+	if err := os.WriteFile(filepath.Join(logDir, "cli-renew1.log"), []byte(stalledLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	se := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-renew1", before)
+	if se == nil || se.Status != http.StatusServiceUnavailable || se.ErrCode != "agy_renewal_stalled" {
+		t.Fatalf("expected 503 agy_renewal_stalled on proxy 502 during renewal, got %+v", se)
+	}
+
+	// 2. Real Google invalid_grant must remain 401 agy_auth_failed.
+	before2 := snapshotAgyLogs(home)
+	revokedLog := "cwd=/tmp/apiary-agy-turn-renew2\nW1213 16:00:01.000000 1 auth.go:10] token refresh failed: oauth2: \"invalid_grant\" Token has been expired or revoked\nE1213 16:00:01.001000 1 auth.go:11] UNAUTHENTICATED (code 401): Authentication expired.\n"
+	if err := os.WriteFile(filepath.Join(logDir, "cli-renew2.log"), []byte(revokedLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	se2 := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-renew2", before2)
+	if se2 == nil || se2.Status != http.StatusUnauthorized || se2.ErrCode != "agy_auth_failed" {
+		t.Fatalf("expected 401 agy_auth_failed on invalid_grant, got %+v", se2)
+	}
+
+	// 3. Missing refresh_token in stored OAuth file must NOT downgrade 401 to 503.
+	if err := os.WriteFile(filepath.Join(acDir, "antigravity-oauth-token"), []byte(`{"token":{"refresh_token":""}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	se3 := detectAgyLogRefusal(home, "/tmp/apiary-agy-turn-renew1", before)
+	if se3 == nil || se3.Status != http.StatusUnauthorized || se3.ErrCode != "agy_auth_failed" {
+		t.Fatalf("expected 401 when refresh_token is empty, got %+v", se3)
+	}
+}

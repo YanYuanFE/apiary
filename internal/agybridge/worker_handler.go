@@ -453,15 +453,18 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		err := cmd.Run()
 		return stdout.String(), stderr.String(), err
 	}
+	logsBefore := snapshotAgyLogs(h.cfg.HomeDir)
 	outStr, errStr, err := runModels("--settings", `{"modelProvider":""}`, "models")
 	if err != nil {
 		// Retry plain `agy models` in case an older build doesn't accept --settings before subcommand.
 		if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
+			se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, "", logsBefore), errStr+"\n"+outStr)
 			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
 		}
 		outStr, errStr, err = runModels("models")
 		if err != nil {
 			if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
+				se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, "", logsBefore), errStr+"\n"+outStr)
 				return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
 			}
 			detail := strings.TrimSpace(errStr)
@@ -1103,6 +1106,10 @@ func (h *WorkerHandler) driveTurnLoop(
 		}
 	}()
 
+	var logStartOffsets map[string]int64
+	if turn.term != nil {
+		logStartOffsets = snapshotAgyLogOffsets(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore)
+	}
 	// Poll agy's SQLite conversation DB for live streaming text & thinking deltas, while also
 	// watching the MCP bridge channel for any tool_calls that should park this turn.
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
@@ -1120,6 +1127,12 @@ func (h *WorkerHandler) driveTurnLoop(
 	}
 
 	writeScreenErr := func(se *agyScreenError) {
+		if se != nil && se.Status == http.StatusUnauthorized && turn.term != nil {
+			turn.screenMu.Lock()
+			rawScreen := turn.screenBuf.String()
+			turn.screenMu.Unlock()
+			se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore), rawScreen)
+		}
 		if !streamStarted {
 			if se.RetryAfterSeconds > 0 {
 				w.Header().Set("Retry-After", fmt.Sprintf("%d", se.RetryAfterSeconds))
@@ -1358,6 +1371,10 @@ func (h *WorkerHandler) driveTurnLoop(
 				if time.Since(lastLogRefusalCheck) >= time.Second && turn.term != nil {
 					lastLogRefusalCheck = time.Now()
 					if se := detectAgyLogRefusal(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore); se != nil {
+						writeScreenErr(se)
+						return
+					}
+					if se := detectAgyTurnLogRateLimit(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore, logStartOffsets); se != nil {
 						writeScreenErr(se)
 						return
 					}

@@ -19,23 +19,35 @@ const (
 )
 
 var (
+	errPartialBatch    = errors.New("include all outstanding tool results from the same assistant turn")
+	errTurnNotWaiting  = errors.New("turn no longer waiting for tool call")
 	ErrActiveQuotaFull = errors.New("hive active_concurrency limit reached")
 	ErrParkedQuotaFull = errors.New("hive parked_slots limit reached")
 	ErrParkedNotFound  = errors.New("parked tool call not found or expired")
 )
 
-// BuildClaudeArgs builds hardened CLI flags that disable all native container-side tools
-// so tenants can never read ~/.claude or execute host/container bash commands.
+// BuildClaudeArgs disables all native tools by default.
 func BuildClaudeArgs(mode RunMode, model, mcpConfigPath string) []string {
+	return claudeArgs(mode, model, mcpConfigPath, false)
+}
+
+// A typed search declaration is the sole opt-in to a native Claude tool.
+// Client function names are always resolved through MCP.
+func claudeArgs(mode RunMode, model, mcpConfigPath string, webSearch bool) []string {
+	native, allowed := "", "mcp__apiary_tools"
+	if webSearch {
+		native = "WebSearch"
+		allowed += ",WebSearch"
+	}
 	args := []string{
-		"--tools", "",
+		"--tools", native,
 		"--strict-mcp-config",
 		"--setting-sources", "",
 	}
 	if mode == ModeInteractiveTUI {
 		// Match Magpie claudetui/tui.go: avoid --dangerously-skip-permissions in interactive TUI
 		// (which triggers extra Bypass Permissions confirmation modals) and disable Chrome bridge.
-		args = append(args, "--permission-mode", "default", "--allowedTools", "mcp__apiary_tools", "--no-chrome")
+		args = append(args, "--permission-mode", "default", "--allowedTools", allowed, "--no-chrome")
 	} else {
 		args = append(args, "--dangerously-skip-permissions")
 	}
@@ -78,7 +90,9 @@ type ParkedCall struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	resultCh  chan []byte
+	closed    <-chan struct{}
 	cancelFn  func()
+	deferred  bool // under pool.mu, waiting for arguments before the client can see it
 }
 
 // Wait blocks until the caller delivers tool_result via Wakeup or ctx expires.
@@ -86,6 +100,8 @@ func (pc *ParkedCall) Wait(ctx context.Context) ([]byte, error) {
 	select {
 	case payload := <-pc.resultCh:
 		return payload, nil
+	case <-pc.closed:
+		return nil, ErrParkedNotFound
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -149,18 +165,23 @@ func (p *SlotPool) ReleaseActive() {
 
 // Park transitions an active turn into a parked slot while waiting for tool_result (legacy non-lease helper).
 func (p *SlotPool) Park(callID, sessionID string, cancelFn func()) (*ParkedCall, error) {
-	return p.parkInternal(callID, sessionID, nil, true, cancelFn)
+	return p.parkInternal(callID, sessionID, nil, true, cancelFn, nil)
 }
 
 // ParkLease atomically consumes lease (if non-nil and unconsumed) and registers a ParkedCall
 // without ever double-decrementing or stealing another turn's active slot when sibling parallel tools park.
 func (p *SlotPool) ParkLease(callID, sessionID string, lease *ActiveLease, cancelFn func()) (*ParkedCall, error) {
-	return p.parkInternal(callID, sessionID, lease, false, cancelFn)
+	return p.parkInternal(callID, sessionID, lease, false, cancelFn, nil)
 }
 
-func (p *SlotPool) parkInternal(callID, sessionID string, lease *ActiveLease, decrementWithoutLease bool, cancelFn func()) (*ParkedCall, error) {
+func (p *SlotPool) parkInternal(callID, sessionID string, lease *ActiveLease, decrementWithoutLease bool, cancelFn func(), closed <-chan struct{}) (*ParkedCall, error) {
 	p.mu.Lock()
 	expired := p.sweepLocked(time.Now())
+	if p.parked[callID] != nil {
+		p.mu.Unlock()
+		runCancels(expired)
+		return nil, errTurnNotWaiting
+	}
 	if len(p.parked) >= p.maxParked {
 		p.mu.Unlock()
 		runCancels(expired)
@@ -174,6 +195,7 @@ func (p *SlotPool) parkInternal(callID, sessionID string, lease *ActiveLease, de
 		ExpiresAt: now.Add(p.parkLongest),
 		resultCh:  make(chan []byte, 1),
 		cancelFn:  cancelFn,
+		closed:    closed,
 	}
 	p.parked[callID] = pc
 	if sessionID != "" {
@@ -193,8 +215,17 @@ func (p *SlotPool) parkInternal(callID, sessionID string, lease *ActiveLease, de
 
 // Unpark removes a parked call without re-acquiring active concurrency (used on immediate abort).
 func (p *SlotPool) Unpark(callID string) {
+	p.UnparkIfCurrent(callID, nil)
+}
+
+// An old callback may finish after its slot was taken by a replay.
+func (p *SlotPool) UnparkIfCurrent(callID string, expected *ParkedCall) {
 	p.mu.Lock()
 	pc, ok := p.parked[callID]
+	if expected != nil && pc != expected {
+		p.mu.Unlock()
+		return
+	}
 	if ok {
 		delete(p.parked, callID)
 		p.removeSessionCallLocked(pc.SessionID, callID)
@@ -217,7 +248,7 @@ func (p *SlotPool) WakeupLease(callID string, payload []byte) (*ParkedCall, *Act
 	p.mu.Lock()
 	expired := p.sweepLocked(time.Now())
 	pc, ok := p.parked[callID]
-	if !ok {
+	if !ok || pc.deferred {
 		p.mu.Unlock()
 		runCancels(expired)
 		return nil, nil, ErrParkedNotFound
@@ -244,8 +275,22 @@ func (p *SlotPool) WakeupLease(callID string, payload []byte) (*ParkedCall, *Act
 // WakeupBatch atomically validates and wakes a single or parallel batch of parked tool calls
 // under one ActiveLease so MaxActive=1 never self-deadlocks and partial wakeups never corrupt session state.
 func (p *SlotPool) WakeupBatch(results []ToolResultInput) (sessionID string, lease *ActiveLease, err error) {
+	return p.wakeupBatch(results, "")
+}
+
+func (p *SlotPool) wakeupBatch(results []ToolResultInput, expectedSession string) (sessionID string, lease *ActiveLease, err error) {
+	sessionID, lease, finish, err := p.claimBatch(results, expectedSession)
+	if err == nil {
+		finish(true)
+	}
+	return sessionID, lease, err
+}
+
+// Claim all calls and one active slot together, but let the TUI queue a
+// separate user message and start listening before the callbacks unblock.
+func (p *SlotPool) claimBatch(results []ToolResultInput, expectedSession string) (sessionID string, lease *ActiveLease, finish func(bool), err error) {
 	if len(results) == 0 {
-		return "", nil, ErrParkedNotFound
+		return "", nil, nil, ErrParkedNotFound
 	}
 	p.mu.Lock()
 	expired := p.sweepLocked(time.Now())
@@ -254,28 +299,35 @@ func (p *SlotPool) WakeupBatch(results []ToolResultInput) (sessionID string, lea
 	seen := make(map[string]struct{}, len(results))
 	for _, tr := range results {
 		if _, dup := seen[tr.ToolUseID]; dup {
-			continue
+			p.mu.Unlock()
+			runCancels(expired)
+			return "", nil, nil, errPartialBatch
 		}
 		seen[tr.ToolUseID] = struct{}{}
 		pc, ok := p.parked[tr.ToolUseID]
-		if !ok {
+		if !ok || pc.deferred || expectedSession != "" && expectedSession != pc.SessionID {
 			p.mu.Unlock()
 			runCancels(expired)
-			return "", nil, ErrParkedNotFound
+			return "", nil, nil, ErrParkedNotFound
 		}
 		if sessionID == "" {
 			sessionID = pc.SessionID
 		} else if pc.SessionID != "" && pc.SessionID != sessionID {
 			p.mu.Unlock()
 			runCancels(expired)
-			return "", nil, ErrParkedNotFound
+			return "", nil, nil, ErrParkedNotFound
 		}
 		matched = append(matched, pc)
+	}
+	if len(matched) < p.visibleLocked(sessionID) {
+		p.mu.Unlock()
+		runCancels(expired)
+		return "", nil, nil, errPartialBatch
 	}
 	if p.maxActive > 0 && p.active >= p.maxActive {
 		p.mu.Unlock()
 		runCancels(expired)
-		return "", nil, ErrActiveQuotaFull
+		return "", nil, nil, ErrActiveQuotaFull
 	}
 	for _, pc := range matched {
 		delete(p.parked, pc.CallID)
@@ -290,13 +342,42 @@ func (p *SlotPool) WakeupBatch(results []ToolResultInput) (sessionID string, lea
 	for _, tr := range results {
 		payloadByID[tr.ToolUseID] = tr.Payload
 	}
-	for _, pc := range matched {
-		select {
-		case pc.resultCh <- payloadByID[pc.CallID]:
-		default:
+	finish = func(deliver bool) {
+		for _, pc := range matched {
+			if deliver {
+				pc.resultCh <- payloadByID[pc.CallID]
+			} else if pc.cancelFn != nil {
+				pc.cancelFn()
+			}
 		}
 	}
-	return sessionID, lease, nil
+	return sessionID, lease, finish, nil
+}
+
+func (p *SlotPool) hasParkedCalls(sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.bySession[sessionID]) != 0
+}
+
+func (p *SlotPool) visibleLocked(sessionID string) int {
+	n := 0
+	for _, id := range p.bySession[sessionID] {
+		if pc := p.parked[id]; pc != nil && !pc.deferred {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *SlotPool) deferCalls(sessionID string, calls []ToolCallEvent, deferred bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range calls {
+		if pc := p.parked[c.CallID]; pc != nil && pc.SessionID == sessionID {
+			pc.deferred = deferred
+		}
+	}
 }
 
 // SupersedeSession cancels all stale parked calls belonging to sessionID.
@@ -366,4 +447,21 @@ func (p *SlotPool) Stats() (active, parked int) {
 	p.mu.Unlock()
 	runCancels(expired)
 	return active, parked
+}
+
+func (p *SlotPool) ownsBatch(session string, results []ToolResultInput) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(results) == 0 || p.visibleLocked(session) != len(results) {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, r := range results {
+		pc := p.parked[r.ToolUseID]
+		if pc == nil || pc.deferred || pc.SessionID != session || seen[r.ToolUseID] {
+			return false
+		}
+		seen[r.ToolUseID] = true
+	}
+	return true
 }

@@ -19,6 +19,7 @@ func TestTranslateRequestRoundTrips(t *testing.T) {
 		"system": "Be concise.",
 		"stream": false,
 		"max_tokens": 2048,
+		"thinking": {"type": "adaptive"},
 		"output_config": {"effort": "high"},
 		"tools": [{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
 		"messages": [

@@ -209,3 +209,127 @@ func TestHasShortCooldownSeatAndDiagnoseUnavailable(t *testing.T) {
 		t.Fatalf("DiagnoseUnavailable(exhausted) = %q, want quota_exhausted", reason)
 	}
 }
+
+func TestSmartOrdersWindowsInWholeHours(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	req := RequestContext{Provider: provider.ProviderCodex, Model: "gpt-5", Now: now}
+	weekly := Seat{AccountID: "weekly", Status: hive.StatusReady, Provider: req.Provider, Reset7dAt: now.Add(2 * 24 * time.Hour), Quota7dUsedPct: 94}
+	same, short, low, expired := weekly, weekly, weekly, weekly
+	same.AccountID, same.Reset7dAt, same.Quota7dUsedPct = "same", weekly.Reset7dAt.Add(time.Minute*25), 1
+	short.AccountID, short.Reset7dAt, short.Reset5hAt, short.Quota7dUsedPct = "short", time.Time{}, now.Add(time.Hour), 0
+	low.AccountID, low.Reset7dAt, low.Quota5hUsedPct = "low", now.Add(time.Hour), 92
+	expired.AccountID, expired.Reset7dAt = "expired", now.Add(-time.Hour)
+	got := Pick([]Seat{expired, weekly, same, low, short}, req, StrategySmart)
+	for i, id := range []string{"short", "same", "weekly", "expired", "low"} {
+		if len(got) <= i || got[i].AccountID != id {
+			t.Fatalf("rank %d expected %s: %+v", i, id, got)
+		}
+	}
+}
+
+func TestSmartTiesPreferIdleThenHigherPace(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	req := RequestContext{Provider: provider.ProviderAgy, Model: "gemini-3.8-flash", Now: now}
+	a := Seat{AccountID: "a", Provider: req.Provider, Status: hive.StatusReady}
+	b := a
+	b.AccountID = "b"
+	check := func(want string) {
+		t.Helper()
+		got := Pick([]Seat{a, b}, req, StrategySmart)
+		if len(got) != 2 || got[0].AccountID != want {
+			t.Fatalf("want %s first, got %+v", want, got)
+		}
+	}
+	check("a")
+	a.ActiveConcurrency = 1
+	check("b")
+	b.Quota7dUsedPct = 80
+	check("b")
+	b.ActiveConcurrency = 1
+	check("a")
+	a.Quota7dUsedPct = 95
+	check("b")
+	a.Reset7dAt = now.Add(-time.Minute)
+	check("a") // the expired window's 95% reading no longer applies
+	a.Reset7dAt, b.Reset7dAt = now.Add(144*time.Hour), now.Add(146*time.Hour)
+	check("a") // different renewal hours retain Magpie's order
+	req.StickyPodID = "b"
+	check("b")
+}
+
+func TestCrossProviderUnknownModelNeedsExplicitSupport(t *testing.T) {
+	req := RequestContext{Provider: provider.ProviderCodex, Model: "future-model", RequireCatalog: true}
+	s := Seat{AccountID: "a", Provider: req.Provider, Status: hive.StatusReady}
+	if s.Eligible(req) {
+		t.Fatal("empty allowlist accepted an unknown cross-provider model")
+	}
+	s.AllowedModels = []string{req.Model}
+	if !s.Eligible(req) {
+		t.Fatal("explicitly supported model was excluded")
+	}
+	s.DeniedModels = []string{req.Model}
+	if s.Eligible(req) {
+		t.Fatal("allowlist overrode a denied model")
+	}
+}
+
+func TestDrainRotatesOnlyOnExhaustion(t *testing.T) {
+	req := RequestContext{Provider: provider.ProviderCodex, Model: "gpt-5", Now: time.Now(), Drain: &DrainState{}}
+	a := Seat{AccountID: "a", Provider: req.Provider, Status: hive.StatusReady, MaxActive: 1}
+	b := a
+	b.AccountID = "b"
+	b.Quota5hUsedPct = 88
+	check := func(want string) {
+		t.Helper()
+		got := Pick([]Seat{a, b}, req, StrategyDrain)
+		if len(got) == 0 || got[0].AccountID != want {
+			t.Fatalf("want %s, got %+v", want, got)
+		}
+	}
+	check("a")
+	a.ActiveConcurrency = 1
+	check("b")
+	a.ActiveConcurrency = 0
+	check("a")
+	a.CooldownUntil = req.Now.Add(time.Minute)
+	check("b")
+	req.Now = req.Now.Add(time.Hour)
+	check("a")
+	a.Quota5hUsedPct = 100
+	check("b")
+	a.Quota5hUsedPct = 0
+	check("b")
+	req.Model = "gpt-5-mini"
+	check("a")
+	req.Model = "gpt-5"
+	check("b")
+	req.Drain.Exhausted(req, "b")
+	check("a")
+	if s, err := ParseStrategy(" DrAin "); err != nil || s != StrategyDrain {
+		t.Fatal(s, err)
+	}
+	if _, err := ParseStrategy("typo"); err == nil {
+		t.Fatal("accepted unknown routing strategy")
+	}
+}
+
+func TestAgySmartUsesRequestedPool(t *testing.T) {
+	now := time.Now()
+	a := Seat{AccountID: "a", Provider: provider.ProviderAgy, Status: hive.StatusReady, PoolQuotas: map[string]provider.PoolQuota{
+		"Gemini":       {Used5h: 94, Used7d: 5, Reset5h: now.Add(time.Hour)},
+		"Claude & GPT": {Used5h: 1, Used7d: 11},
+	}}
+	b := Seat{AccountID: "b", Provider: a.Provider, Status: a.Status, PoolQuotas: map[string]provider.PoolQuota{
+		"Gemini":       {Used5h: 10, Used7d: 7, Reset5h: now.Add(time.Hour)},
+		"Claude & GPT": {Used7d: 100, Reset7d: now.Add(time.Hour)},
+	}}
+	req := RequestContext{Provider: a.Provider, Now: now, Model: "gemini-3.8-flash"}
+	seats := []Seat{a, b}
+	if got := Pick(seats, req, StrategySmart); len(got) != 2 || got[0].AccountID != "b" {
+		t.Fatal(got)
+	}
+	req.Model = "claude-sonnet-5-5"
+	if got := Pick(seats, req, StrategySmart); len(got) != 1 || got[0].AccountID != "a" {
+		t.Fatal(got)
+	}
+}

@@ -75,6 +75,7 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	rawOut := strings.TrimSpace(stdout.String())
 	if rawOut == "" {
 		if se := detectAgyStartupRefusal(stderr.String()); se != nil {
+			se = guardAgyAuthFailure(se, homeDir, readAgyTurnLogs(homeDir, tmpDir, logsBefore), stderr.String())
 			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
 		}
 		if se := detectAgyLogRefusal(homeDir, tmpDir, logsBefore); se != nil {

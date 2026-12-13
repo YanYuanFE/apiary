@@ -1,0 +1,234 @@
+package provider
+
+import (
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// StreamError keeps the provider's machine-readable error across wire formats.
+type StreamError struct {
+	Type    string          `json:"type,omitempty"`
+	Code    string          `json:"code,omitempty"`
+	Message string          `json:"message"`
+	Param   json.RawMessage `json:"param,omitempty"`
+	Status  int             `json:"status,omitempty"`
+}
+
+func (e StreamError) WriteHTTP(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.Status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
+}
+
+// DecodeStreamError handles a flat error, an error envelope and response.failed.
+// Call this only for an event already identified as a failure.
+func DecodeStreamError(data []byte) StreamError {
+	var obj map[string]json.RawMessage
+	_ = json.Unmarshal(data, &obj)
+	var e StreamError
+	for depth := 0; depth < 3 && obj != nil; depth++ {
+		for _, k := range []string{"status", "status_code"} {
+			n, _ := strconv.Atoi(strings.Trim(string(obj[k]), `"`))
+			if n >= 400 && n <= 599 {
+				e.Status = n
+			}
+		}
+		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
+			obj = nil
+			_ = json.Unmarshal(v, &obj)
+			continue
+		}
+		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
+			obj = nil
+			_ = json.Unmarshal(v, &obj)
+			continue
+		}
+		_ = json.Unmarshal(obj["code"], &e.Code)
+		_ = json.Unmarshal(obj["type"], &e.Type)
+		_ = json.Unmarshal(obj["message"], &e.Message)
+		if e.Message == "" {
+			_ = json.Unmarshal(obj["detail"], &e.Message)
+		}
+		if e.Message == "" {
+			_ = json.Unmarshal(obj["error"], &e.Message)
+		}
+		e.Param = obj["param"]
+		break
+	}
+	if e.Type == "error" || e.Type == "response.failed" {
+		e.Type = ""
+	}
+	if e.Code == "" {
+		e.Code = e.Type
+	}
+	if e.Code == "" {
+		e.Code = "upstream_stream_failed"
+	}
+	if e.Message == "" {
+		e.Message = e.Code
+	}
+	if IsPolicyError(e.Code) || IsPolicyError(e.Type) {
+		e.Status = http.StatusBadRequest
+	} else if e.Status == 0 {
+		e.Status = StreamFailureStatus(e.Code, e.Message)
+		if e.Status == 502 && e.Type != "" {
+			e.Status = StreamFailureStatus(e.Type, e.Message)
+		}
+	}
+	if e.Type == "" {
+		e.Type = "api_error"
+		switch e.Status {
+		case 400:
+			e.Type = "invalid_request_error"
+		case 429:
+			e.Type = "rate_limit_error"
+		case 529:
+			e.Type = "overloaded_error"
+		}
+	}
+	return e
+}
+
+// A policy rejection is final for this request, regardless of the envelope's status.
+func IsPolicyError(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "content_policy_violation", "safety_violations", "safety_violation":
+		return true
+	}
+	return false
+}
+
+// Only explicit exhaustion codes move a drain cursor on 429. Use the same
+// classification for a worker's HTTP error and a failure embedded in SSE.
+func QuotaFailureStatus(code string) int {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "insufficient_quota", "insufficient_balance":
+		return http.StatusPaymentRequired
+	case "usage_limit_reached", "quota_exceeded", "quota_exhausted", "agy_quota_reached", "agy_credits_low":
+		return http.StatusTooManyRequests
+	default:
+		return 0
+	}
+}
+
+// StreamFailureStatus maps an upstream SSE response.failed / error payload
+// to a canonical HTTP status code, matching Magpie's streamStatus (fallback.go):
+//   - client/request validation errors (e.g. json_object, context_length_exceeded) -> 400
+//   - upstream server overload (server_is_overloaded) -> 529
+//   - billing / credit exhaustion -> 402
+//   - rate limit / quota exhaustion -> 429
+//   - all other upstream stream failures -> 502
+func StreamFailureStatus(errCode, errMsg string) int {
+	if IsPolicyError(errCode) {
+		return http.StatusBadRequest
+	}
+	if status := QuotaFailureStatus(errCode); status != 0 {
+		return status
+	}
+	l := strings.ToLower(strings.TrimSpace(errCode + " " + errMsg))
+	switch {
+	case strings.Contains(l, "context_length"),
+		strings.Contains(l, "too long"),
+		strings.Contains(l, "invalid_request"),
+		strings.Contains(l, "invalid_value"),
+		strings.Contains(l, "missing_required"),
+		strings.Contains(l, "must contain the word"),
+		strings.Contains(l, "json_object"),
+		strings.Contains(l, "unsupported_value"),
+		strings.Contains(l, "bad_request"):
+		return http.StatusBadRequest
+	case strings.Contains(l, "overloaded"),
+		strings.Contains(l, "server_is_overloaded"):
+		return 529
+	case (strings.Contains(l, "insufficient_quota") || strings.Contains(l, "insufficient_balance") || strings.Contains(l, "billing") || strings.Contains(l, "credit")) &&
+		!strings.Contains(l, "rate"):
+		return http.StatusPaymentRequired
+	case strings.Contains(l, "rate_limit"),
+		strings.Contains(l, "rate limit"),
+		strings.Contains(l, "too many requests"),
+		strings.Contains(l, "usage_limit"),
+		strings.Contains(l, "quota_exceeded"):
+		return http.StatusTooManyRequests
+	case strings.Contains(l, "invalid"):
+		return http.StatusBadRequest
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// ResponseErrorHeaders carries retry hints across the worker and WebSocket
+// boundaries without forwarding account or connection state.
+func ResponseErrorHeaders(h http.Header) map[string]string {
+	var out map[string]string
+	for name, values := range h {
+		name = strings.ToLower(name)
+		if len(values) > 0 && (name == "retry-after" || name == "retry-after-ms" || strings.HasPrefix(name, "x-ratelimit-") ||
+			name == "x-request-id" || name == "x-error-json" || strings.HasPrefix(name, "x-codex-") && name != "x-codex-turn-state" && name != "x-codex-turn-metadata") {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[name] = values[0]
+		}
+	}
+	return out
+}
+
+// A provider can return a generic invalid_request_error and identify an
+// unreadable item only in the message. Keep the match local to that item.
+var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](content|summary)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (verify|decrypt).{0,40}encrypted[ _]content|could not (decode|decrypt).{0,20}compaction[ _]blob`)
+
+// RejectedHistory reports an explicit refusal of a sealed input item.
+func RejectedHistory(e StreamError) bool {
+	if IsPolicyError(e.Code) || IsPolicyError(e.Type) {
+		return false
+	}
+	return rejectedHistoryPattern.MatchString(e.Code) || rejectedHistoryPattern.MatchString(e.Type) ||
+		rejectedHistoryPattern.MatchString(e.Message)
+}
+
+// ResponseStarted checks both HTTP error envelopes and streamed Responses
+// events. Even input-only usage can be billable. If the event can't be
+// inspected safely, send the original response back without a replay.
+func ResponseStarted(data []byte) bool {
+	type progress struct {
+		Output []json.RawMessage
+		Text   string `json:"output_text"`
+		Usage  map[string]any
+	}
+	var event struct {
+		progress
+		Response progress
+	}
+	if json.Unmarshal(data, &event) != nil {
+		return true
+	}
+	for _, p := range [...]progress{event.progress, event.Response} {
+		if len(p.Output) > 0 || p.Text != "" || reportedUsage(p.Usage) {
+			return true
+		}
+	}
+	return false
+}
+
+func reportedUsage(usage map[string]any) bool {
+	for _, value := range usage {
+		switch n := value.(type) {
+		case nil:
+		case float64:
+			if n != 0 {
+				return true
+			}
+		case map[string]any:
+			if reportedUsage(n) {
+				return true
+			}
+		default:
+			// Unknown usage formats must not authorize a second charge.
+			return true
+		}
+	}
+	return false
+}

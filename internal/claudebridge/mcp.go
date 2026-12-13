@@ -20,6 +20,9 @@ import (
 const DefaultParkTimeout = 5 * time.Minute
 
 type mcpTool struct {
+	webSearch   bool            // native search is never registered as a client MCP tool
+	internal    bool            // answered locally and never parked for a client
+	clientName  string          // original caller name, never part of the MCP declaration
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"inputSchema"`
@@ -28,6 +31,7 @@ type mcpTool struct {
 // UnmarshalJSON accepts Anthropic (`input_schema`), MCP (`inputSchema`), and OpenAI (`function.parameters`) tool schemas.
 func (t *mcpTool) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		Type        string          `json:"type"`
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		InputSchema json.RawMessage `json:"inputSchema"`
@@ -42,6 +46,7 @@ func (t *mcpTool) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	t.webSearch = strings.HasPrefix(raw.Type, "web_search")
 	t.Name = strings.TrimSpace(raw.Name)
 	t.Description = raw.Description
 	switch {

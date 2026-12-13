@@ -145,6 +145,8 @@ func (s *Store) RecordUsageRollupWithTiming(ctx context.Context, accountID, gate
 	bucket := time.Now().UTC().Format("2006-01-02T15:00:00Z")
 	var e400, e401, e429, e529, eOther int
 	switch statusCode {
+	case 499:
+		// Keep the request and usage, but never charge client cancellation as upstream failure.
 	case 400:
 		e400 = 1
 	case 401:

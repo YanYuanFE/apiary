@@ -179,6 +179,13 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_a
 CREATE INDEX IF NOT EXISTS idx_request_logs_provider_id ON request_logs(provider, id DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_account_id ON request_logs(account_id, id DESC);
 
+CREATE TABLE IF NOT EXISTS response_checkpoints (
+	digest     TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL,
+	provider   TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS system_settings (
 	key        TEXT PRIMARY KEY,
 	value      TEXT NOT NULL,

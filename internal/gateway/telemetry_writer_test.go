@@ -101,3 +101,31 @@ func TestTelemetryResponseWriterSplitChunkSSEAndNonSSESafety(t *testing.T) {
 		t.Fatalf("expected no error for non-SSE JSON response, got code=%q msg=%q", c, m)
 	}
 }
+
+func TestTimingStartsAtFirstStreamContent(t *testing.T) {
+	for _, tc := range []struct{ lead, content string }{
+		{`{"type":"response.created","response":{"id":"first"}}`, `{"type":"response.output_text.delta","delta":"hello"}`},
+		{`{"type":"message_start","message":{}}`, `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hi"}}`},
+		{`{"choices":[{"delta":{"role":"assistant","content":""}}]}`, `{"choices":[{"delta":{"tool_calls":[{"id":"call"}]}}]}`},
+	} {
+		tw := &telemetryResponseWriter{ResponseWriter: httptest.NewRecorder(), startedAt: time.Now().Add(-time.Second)}
+		tw.Header().Set("Content-Type", "text/event-stream")
+		tw.Write([]byte("data: " + tc.lead + "\n\n"))
+		if tw.gotFirst {
+			t.Fatal(tc.lead)
+		}
+		tw.Write([]byte("data: " + tc.content + "\n\n"))
+		if !tw.gotFirst {
+			t.Fatal(tc.content)
+		}
+		tw.Write([]byte("data: " + `{"type":"error","status":429,"code":"agy_quota_reached","message":"spent"}` + "\n\n"))
+		if tw.sseStatus != 429 || tw.sseErrCode != "agy_quota_reached" {
+			t.Fatal(tw.sseStatus, tw.sseErrCode)
+		}
+	}
+	tw := &telemetryResponseWriter{ResponseWriter: httptest.NewRecorder(), startedAt: time.Now()}
+	tw.Write([]byte(`{"content":"buffered"}`))
+	if tw.gotFirst {
+		t.Fatal("buffered reply counted as TTFT")
+	}
+}

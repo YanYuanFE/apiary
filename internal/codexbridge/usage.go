@@ -85,9 +85,9 @@ func ParseWhamUsageJSON(raw []byte, now time.Time) (*provider.UsageReport, error
 			SecondaryWindow *whamWindow `json:"secondary_window"`
 		} `json:"rate_limit"`
 		Credits *struct {
-			HasCredits bool   `json:"has_credits"`
-			Unlimited  bool   `json:"unlimited"`
-			Balance    any    `json:"balance"`
+			HasCredits bool `json:"has_credits"`
+			Unlimited  bool `json:"unlimited"`
+			Balance    any  `json:"balance"`
 		} `json:"credits"`
 	}
 	if err := json.Unmarshal(raw, &data); err != nil {
@@ -309,21 +309,21 @@ func hasPositiveBalance(raw string) bool {
 	return v > 0
 }
 
-// ParseCodexRateLimitEvent extracts passive windows from a `codex.rate_limits` SSE data payload.
-// Matches Magpie's codex_limits.go: reads window_minutes, top-level credits, and ignores
-// per-model metered_limit_name events so they never overwrite the account's primary 5h/7d windows.
-func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport {
-	var ev struct {
-		Type             string               `json:"type"`
-		MeteredLimitName string               `json:"metered_limit_name"`
-		Credits          *codexCreditsPayload `json:"credits"`
-		RateLimits       *struct {
-			MeteredLimitName string                `json:"metered_limit_name"`
-			Primary          *codexRateLimitWindow `json:"primary"`
-			Secondary        *codexRateLimitWindow `json:"secondary"`
-			Credits          *codexCreditsPayload  `json:"credits"`
-		} `json:"rate_limits"`
-	}
+type codexRateLimitEvent struct {
+	LimitName        string               `json:"limit_name"`
+	Type             string               `json:"type"`
+	MeteredLimitName string               `json:"metered_limit_name"`
+	Credits          *codexCreditsPayload `json:"credits"`
+	RateLimits       *struct {
+		MeteredLimitName string                `json:"metered_limit_name"`
+		Primary          *codexRateLimitWindow `json:"primary"`
+		Secondary        *codexRateLimitWindow `json:"secondary"`
+		Credits          *codexCreditsPayload  `json:"credits"`
+	} `json:"rate_limits"`
+}
+
+func decodeRateLimitEvent(data []byte) *codexRateLimitEvent {
+	var ev codexRateLimitEvent
 	if json.Unmarshal(data, &ev) != nil || ev.RateLimits == nil {
 		return nil
 	}
@@ -331,7 +331,63 @@ func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport 
 	if limitName == "" {
 		limitName = strings.TrimSpace(ev.RateLimits.MeteredLimitName)
 	}
+	if limitName == "" {
+		limitName = strings.TrimSpace(ev.LimitName)
+	}
 	if limitName != "" && !strings.EqualFold(limitName, "codex") {
+		return nil
+	}
+	if ev.Credits == nil {
+		ev.Credits = ev.RateLimits.Credits
+	}
+	return &ev
+}
+
+// A prelude followed by an HTTP-style error never reaches the SSE reader.
+// Fill missing handshake headers. Explicit headers on the error win.
+func addSocketLimitHeaders(h http.Header, raw []byte) {
+	ev := decodeRateLimitEvent(raw)
+	if ev == nil {
+		return
+	}
+	set := func(name string, value any) {
+		if h.Get(name) == "" {
+			h.Set(name, fmt.Sprint(value))
+		}
+	}
+	window := func(prefix string, v *codexRateLimitWindow) {
+		w := v.toWhamWindow()
+		if w == nil {
+			return
+		}
+		set(prefix+"-Used-Percent", w.UsedPercent)
+		if w.LimitWindowSecs >= 60 {
+			set(prefix+"-Window-Minutes", w.LimitWindowSecs/60)
+		}
+		if w.ResetAt > 0 {
+			set(prefix+"-Reset-At", w.ResetAt)
+		}
+		if w.ResetAfterSeconds > 0 {
+			set(prefix+"-Reset-After-Seconds", w.ResetAfterSeconds)
+		}
+	}
+	window("X-Codex-Primary", ev.RateLimits.Primary)
+	window("X-Codex-Secondary", ev.RateLimits.Secondary)
+	if cr := ev.Credits; cr != nil {
+		set("X-Codex-Credits-Has-Credits", cr.HasCredits)
+		set("X-Codex-Credits-Unlimited", cr.Unlimited)
+		if cr.Balance != nil {
+			set("X-Codex-Credits-Balance", cr.Balance)
+		}
+	}
+}
+
+// ParseCodexRateLimitEvent extracts passive windows from a `codex.rate_limits` SSE data payload.
+// Matches Magpie's codex_limits.go: reads window_minutes, top-level credits, and ignores
+// per-model metered_limit_name events so they never overwrite the account's primary 5h/7d windows.
+func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport {
+	ev := decodeRateLimitEvent(data)
+	if ev == nil {
 		return nil
 	}
 	rep := &provider.UsageReport{
@@ -344,11 +400,7 @@ func ParseCodexRateLimitEvent(data []byte, now time.Time) *provider.UsageReport 
 	if ev.RateLimits.Secondary != nil {
 		addWhamWindow(rep, "Current week", "7d", ev.RateLimits.Secondary.toWhamWindow(), now)
 	}
-	credits := ev.Credits
-	if credits == nil {
-		credits = ev.RateLimits.Credits
-	}
-	if credits != nil {
+	if credits := ev.Credits; credits != nil {
 		rep.Unlimited = credits.Unlimited
 		if credits.Balance != nil {
 			rep.CreditsBalance = fmt.Sprint(credits.Balance)

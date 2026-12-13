@@ -1,7 +1,8 @@
 package codexbridge
 
 import (
-	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 // handleResponsesCompact implements OpenAI's unary POST /v1/responses/compact against ChatGPT's
@@ -42,14 +45,15 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 	keptUserMsgs := extractCompactKeptUserMessages(prepared.inputItems)
 
 	var m map[string]any
-	if err := json.Unmarshal(prepared.body, &m); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(prepared.body))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
 		return
 	}
-	withTrigger := make([]any, 0, len(prepared.inputItems)+1)
-	withTrigger = append(withTrigger, prepared.inputItems...)
-	withTrigger = append(withTrigger, map[string]any{"type": "compaction_trigger"})
-	m["input"] = withTrigger
+	// Keep developer instructions and Lite tools inserted by request preparation.
+	input, _ := m["input"].([]any)
+	m["input"] = append(input, map[string]any{"type": "compaction_trigger"})
 	m["stream"] = true
 	m["store"] = false
 	triggerBody, err := json.Marshal(m)
@@ -58,57 +62,21 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	cacheKey := prepared.cacheKey
-	if cacheKey == "" {
-		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
-	}
-	turnKey := extractCodexTurnKey(r.Header, cacheKey, prepared.turnID)
-	incomingTurnState := strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
-	resp, err := h.doUpstream(r.Context(), triggerBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), false)
-	if err != nil {
-		if errors.Is(err, ErrAuthExpired) {
-			writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
-			return
-		}
-		writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
+	resp := h.sendPreparedResponses(w, r, prepared, triggerBody)
+	if resp == nil {
 		return
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		retryResp, rerr := h.doUpstream(r.Context(), triggerBody, cacheKey, turnKey, incomingTurnState, r.Header.Get("version"), true)
-		if rerr != nil {
-			if errors.Is(rerr, ErrAuthExpired) {
-				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", rerr.Error())
-				return
-			}
-			writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", rerr.Error())
-			return
-		}
-		resp = retryResp
 	}
 	defer resp.Body.Close()
 
-	if quota := ParseCodexLimitHeaders(resp.Header, time.Now().UTC()); quota != nil {
-		if qb, err := json.Marshal(quota); err == nil {
-			w.Header().Set("X-Apiary-Quota", string(qb))
-		}
-	}
-	if resp.StatusCode >= 400 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+	completed, failure := collectCompaction(r.Context(), resp.Body, w)
+	if failure != nil {
+		failure.WriteHTTP(w)
 		return
 	}
-
-	completed, inTok, outTok, crTok := collectCompletedFromSSE(resp.Body, w)
 	if len(completed) == 0 {
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_incomplete_stream", "upstream compaction stream ended without response.completed")
 		return
 	}
-	if inTok > 0 || outTok > 0 {
-		w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
-	}
-
 	reply, ok := buildCompactionReply(completed, keptUserMsgs)
 	if !ok {
 		writeErr(w, http.StatusBadGateway, "api_error", "codex_compaction_missing", "upstream response did not include a compaction item")
@@ -119,52 +87,16 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 	_, _ = w.Write(reply)
 }
 
-func collectCompletedFromSSE(body io.Reader, w http.ResponseWriter) (completed json.RawMessage, inTok, outTok, crTok int64) {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64<<10), 4<<20)
-	var curEvent string
-	var curData strings.Builder
-	flush := func() {
-		data := strings.TrimSpace(curData.String())
-		ev := curEvent
-		curData.Reset()
-		curEvent = ""
-		if data == "" {
-			return
-		}
-		if ev == "codex.rate_limits" || strings.Contains(data, `"codex.rate_limits"`) {
-			if q := ParseCodexRateLimitEvent([]byte(data), time.Now().UTC()); q != nil {
-				if qb, err := json.Marshal(q); err == nil {
-					w.Header().Set("X-Apiary-Quota", string(qb))
-				}
-			}
-		}
-		var env struct {
-			Type     string          `json:"type"`
-			Response json.RawMessage `json:"response"`
-		}
-		if json.Unmarshal([]byte(data), &env) == nil && env.Type == "response.completed" && len(env.Response) > 0 {
-			completed = env.Response
-			inTok, outTok, crTok = extractCompletedUsage([]byte(data))
-		}
+func collectCompaction(ctx context.Context, body io.Reader, w http.ResponseWriter) (json.RawMessage, *provider.StreamError) {
+	terminal := collectTerminal(ctx, body, w)
+	if terminal.failed {
+		failure := provider.DecodeStreamError([]byte(terminal.data))
+		return nil, &failure
 	}
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "event:"); ok {
-			curEvent = strings.TrimSpace(after)
-		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
-			if curData.Len() > 0 {
-				curData.WriteByte('\n')
-			}
-			curData.WriteString(strings.TrimSpace(after))
-		}
+	if terminal.Type != "response.completed" && terminal.Type != "response.done" {
+		return nil, nil
 	}
-	flush()
-	return completed, inTok, outTok, crTok
+	return terminal.Response, nil
 }
 
 func extractCompactKeptUserMessages(items []any) []json.RawMessage {

@@ -950,6 +950,9 @@ func geminiToOpenAIChat(camelBody []byte, model string, stream bool) ([]byte, bo
 		out["tools"] = openAITools
 	}
 
+	if len(openAITools) == 0 && g.ToolConfig != nil && g.ToolConfig.FunctionCallingConfig != nil && strings.EqualFold(strings.TrimSpace(g.ToolConfig.FunctionCallingConfig.Mode), "ANY") {
+		return nil, hideThoughts, fmt.Errorf("functionCallingConfig ANY requires a callable function")
+	}
 	if len(openAITools) > 0 && g.ToolConfig != nil && g.ToolConfig.FunctionCallingConfig != nil {
 		fc := g.ToolConfig.FunctionCallingConfig
 		switch strings.ToUpper(strings.TrimSpace(fc.Mode)) {
@@ -990,10 +993,10 @@ func stopReasonToGemini(reason string) string {
 }
 
 type openAIUsage struct {
-	PromptTokens            int `json:"prompt_tokens"`
-	CompletionTokens        int `json:"completion_tokens"`
-	TotalTokens             int `json:"total_tokens"`
-	PromptTokensDetails     *struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	PromptTokensDetails *struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails *struct {
@@ -1037,7 +1040,7 @@ func parseArgsObject(raw string) map[string]any {
 		return map[string]any{}
 	}
 	var obj map[string]any
-	if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+	if decodeWire([]byte(trimmed), &obj) == nil && obj != nil {
 		return obj
 	}
 	return map[string]any{"raw": trimmed}
@@ -1110,6 +1113,7 @@ type geminiResponseAdapter struct {
 	arrayCount   int
 	responseID   string
 	finishReason string
+	sawDone      bool
 	usage        *openAIUsage
 	tools        map[int]*pendingStreamTool
 	toolOrder    []int
@@ -1290,7 +1294,11 @@ func (a *geminiResponseAdapter) drainSSELines() {
 			continue
 		}
 		data = strings.TrimSpace(data)
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			a.sawDone = true
+			continue
+		}
+		if data == "" {
 			continue
 		}
 		a.handleStreamJSON(data)
@@ -1299,10 +1307,10 @@ func (a *geminiResponseAdapter) drainSSELines() {
 
 func (a *geminiResponseAdapter) handleStreamJSON(payload string) {
 	var chunk struct {
-		ID      string       `json:"id"`
-		Model   string       `json:"model"`
-		Usage   *openAIUsage `json:"usage,omitempty"`
-		Error   *struct {
+		ID    string       `json:"id"`
+		Model string       `json:"model"`
+		Usage *openAIUsage `json:"usage,omitempty"`
+		Error *struct {
 			Code    any    `json:"code"`
 			Message string `json:"message"`
 		} `json:"error,omitempty"`
@@ -1432,7 +1440,10 @@ func (a *geminiResponseAdapter) Finish() {
 			a.sseBuf.WriteByte('\n')
 			a.drainSSELines()
 		}
-		if !a.streamErrEmitted {
+		if !a.streamErrEmitted && !a.sawDone && a.finishReason == "" && (a.ctx == nil || a.ctx.Err() == nil) {
+			a.handleStreamJSON(`{"error":{"code":"upstream_stream_incomplete","message":"Upstream chat ended before its terminal event"}}`)
+		}
+		if !a.streamErrEmitted && (a.ctx == nil || a.ctx.Err() == nil) {
 			a.beginStream()
 			a.flushPendingTools()
 			a.emitChunk(nil, stopReasonToGemini(a.finishReason), a.usage.toGemini())

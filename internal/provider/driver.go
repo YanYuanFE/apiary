@@ -28,6 +28,12 @@ const (
 	ProtocolResponses Protocol = "responses" // OpenAI /v1/responses
 )
 
+// WorkerProviders lists providers with a runnable worker. Recognized model
+// namespaces can also include providers with no installed worker.
+func WorkerProviders() []ProviderName {
+	return []ProviderName{ProviderClaudeCode, ProviderCodex, ProviderGrok, ProviderAgy}
+}
+
 // ValidProvider reports whether p is a supported subscription provider.
 func ValidProvider(p ProviderName) bool {
 	switch p {
@@ -79,7 +85,7 @@ func (p Protocol) EndpointPath() string {
 // ProtocolForPath maps a gateway HTTP request path to its wire Protocol.
 func ProtocolForPath(path string) Protocol {
 	switch strings.TrimSuffix(strings.TrimSpace(path), "/") {
-	case "/v1/responses", "/responses":
+	case "/v1/responses", "/responses", "/v1/responses/compact", "/responses/compact":
 		return ProtocolResponses
 	case "/v1/chat/completions", "/chat/completions":
 		return ProtocolChat
@@ -100,6 +106,14 @@ type UsageWindow struct {
 	SpanSeconds int64    `json:"span_seconds,omitempty"`
 	ResetsAt    string   `json:"resets_at,omitempty"`
 }
+
+// PoolQuota separates the short and long windows of one model pool.
+type PoolQuota struct {
+	Used5h, Used7d   float64
+	Reset5h, Reset7d time.Time
+}
+
+const PoolQuotaMetadata = "meta:pool_quota"
 
 // UsageReport is the canonical quota snapshot returned by every Hive Worker's /_internal/usage.
 type UsageReport struct {

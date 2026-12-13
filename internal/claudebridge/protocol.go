@@ -1,13 +1,17 @@
 package claudebridge
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 // EndpointKind identifies the wire protocol requested by the caller.
@@ -45,20 +49,33 @@ type ImageInput struct {
 
 // CanonicalTurn holds normalized request fields across Anthropic Messages, OpenAI Chat, and Responses.
 type CanonicalTurn struct {
-	Endpoint            EndpointKind
-	Model               string
-	Stream              bool
-	System              string
-	Prompt              string
-	ReplayPrompt        string // full conversation + tool_use/tool_result history for stateless fallback when a parked TUI session expired or was evicted
-	HasImage            bool
-	Images              []ImageInput
-	UnsupportedImageErr string
-	Effort              string
-	ThinkingDisabled    bool
-	OutputSchema        json.RawMessage
-	Tools               []mcpTool
-	ToolResults         []ToolResultInput
+	declared                               []ToolCallEvent
+	batch                                  *parallelResults
+	resultHistory                          resultHistory
+	history                                []string
+	parkScope, heard, beforeTools, opening turnKey
+	latest                                 string
+	prefixKey                              turnKey
+	ToolError                              string
+	outputError                            error
+	resumeReady                            func() error
+	structured                             *structuredOutput
+	toolInstruction                        string
+	WebSearch                              bool
+	Endpoint                               EndpointKind
+	Model                                  string
+	Stream                                 bool
+	System                                 string
+	Prompt                                 string
+	ReplayPrompt                           string // full conversation + tool_use/tool_result history for stateless fallback when a parked TUI session expired or was evicted
+	HasImage                               bool
+	Images                                 []ImageInput
+	UnsupportedImageErr                    string
+	Effort                                 string
+	ThinkingDisabled                       bool
+	OutputSchema                           json.RawMessage
+	Tools                                  []mcpTool
+	ToolResults                            []ToolResultInput
 }
 
 // UsageMetrics holds normalized token counts.
@@ -73,12 +90,13 @@ type UsageMetrics struct {
 // preserving system prompts, array content blocks, multi-turn context, and tool_result blocks.
 func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	var raw struct {
-		Model           string          `json:"model"`
-		Stream          bool            `json:"stream"`
-		System          any             `json:"system"`
-		Instructions    any             `json:"instructions"`
-		Tools           []mcpTool       `json:"tools"`
-		ReasoningEffort string          `json:"reasoning_effort"`
+		Model           string    `json:"model"`
+		Stream          bool      `json:"stream"`
+		System          any       `json:"system"`
+		Instructions    any       `json:"instructions"`
+		ToolChoice      any       `json:"tool_choice"`
+		Tools           []mcpTool `json:"tools"`
+		ReasoningEffort string    `json:"reasoning_effort"`
 		Thinking        *struct {
 			Type string `json:"type"`
 		} `json:"thinking"`
@@ -86,6 +104,9 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 			Effort string          `json:"effort"`
 			Format json.RawMessage `json:"format"`
 		} `json:"output_config"`
+		Text struct {
+			Format json.RawMessage `json:"format"`
+		} `json:"text"`
 		ResponseFormat json.RawMessage `json:"response_format"`
 		Messages       []struct {
 			Role       string `json:"role"`
@@ -101,14 +122,22 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 		} `json:"messages"`
 		Input any `json:"input"`
 	}
-	_ = json.Unmarshal(rawBody, &raw)
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return CanonicalTurn{ToolError: "invalid request: " + err.Error()}
+	}
 
+	if dec.Decode(new(any)) != io.EOF {
+		return CanonicalTurn{ToolError: "invalid trailing request data"}
+	}
 	turn := CanonicalTurn{
 		Endpoint: detectEndpointKind(endpointPath),
 		Model:    strings.TrimSpace(raw.Model),
 		Stream:   raw.Stream,
 		Tools:    raw.Tools,
 	}
+	turn.configureTools(raw.ToolChoice)
 	if turn.Model == "" {
 		turn.Model = "claude-sonnet-4-5"
 	}
@@ -124,13 +153,21 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 		turn.OutputSchema = raw.OutputConfig.Format
 	} else if strings.TrimSpace(string(raw.ResponseFormat)) != "" {
 		turn.OutputSchema = raw.ResponseFormat
+	} else {
+		turn.OutputSchema = raw.Text.Format
+	}
+	if len(turn.OutputSchema) > 0 && turn.ToolError == "" {
+		turn.outputError = turn.configureOutput()
 	}
 
 	var sysParts []string
-	if s := renderContentWithImages(raw.System, &turn); s != "" {
+	if turn.toolInstruction != "" {
+		sysParts = append(sysParts, turn.toolInstruction)
+	}
+	if s := stableSystem(renderContentWithImages(raw.System, &turn)); s != "" {
 		sysParts = append(sysParts, s)
 	}
-	if s := renderContentWithImages(raw.Instructions, &turn); s != "" {
+	if s := stableSystem(renderContentWithImages(raw.Instructions, &turn)); s != "" {
 		sysParts = append(sysParts, s)
 	}
 	if len(turn.OutputSchema) > 0 && strings.Contains(string(turn.OutputSchema), "json") {
@@ -145,17 +182,63 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	trailingToolStart := len(raw.Messages)
 	for i := len(raw.Messages) - 1; i >= 0; i-- {
 		r := strings.ToLower(strings.TrimSpace(raw.Messages[i].Role))
-		if r == "tool" && strings.TrimSpace(raw.Messages[i].ToolCallID) != "" {
+		if r == "system" || r == "developer" || r == "user" || r == "tool" && strings.TrimSpace(raw.Messages[i].ToolCallID) != "" {
 			trailingToolStart = i
 			continue
 		}
 		break
 	}
 
+	// Hash the actual input up to the last assistant tool turn. Result-only
+	// wakeups omit the prefix and are matched by their verified call IDs.
+	assistant := trailingToolStart
+	for assistant > 0 && raw.Messages[assistant-1].Role == "assistant" {
+		assistant--
+	}
+	ids := historyIDs{}
 	for i, m := range raw.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if (role == "system" || role == "developer") && turn.resultHistory.active() {
+			// Mid-turn messages stay in this exchange on cold replay as well
+			// as when it becomes the prefix of a later request.
+			words, reports := splitToolNotice(role, renderContentText(m.Content, nil))
+			if len(reports) > 0 {
+				words = append(words, toolReminder(reports))
+			}
+			for _, word := range words {
+				turn.resultHistory.add(turn.heard, "user", "", word)
+				historyParts = append(historyParts, "[user]\n"+word)
+			}
+			continue
+		}
+		if role != "user" && role != "tool" && turn.resultHistory.active() {
+			turn.heard = turn.resultHistory.digest()
+			turn.resultHistory = resultHistory{}
+		}
+		if i == assistant && assistant < trailingToolStart {
+			turn.beforeTools = turn.heard
+		}
+		if i >= assistant && i < trailingToolStart {
+			turn.readCalls(m.Content)
+		}
+		canonical := m
+		canonical.Content = ids.content(role, m.Content)
+		canonical.ToolCallID = ids.id(m.ToolCallID, false)
+		if len(m.ToolCalls) > 0 {
+			canonical.ToolCalls = slices.Clone(m.ToolCalls)
+			for j := range canonical.ToolCalls {
+				canonical.ToolCalls[j].ID = ids.id(m.ToolCalls[j].ID, true)
+			}
+		}
+		if role != "system" && role != "developer" && !turn.resultHistory.add(turn.heard, role, canonical.ToolCallID, canonical.Content) {
+			body, _ := json.Marshal(canonical)
+			turn.heard = turn.heard.append(string(body))
+			if turn.opening == (turnKey{}) && role == "user" {
+				turn.opening = turn.heard
+			}
+		}
 		if role == "system" || role == "developer" {
-			if s := renderContentWithImages(m.Content, &turn); s != "" {
+			if s := stableSystem(renderContentWithImages(m.Content, &turn)); s != "" {
 				sysParts = append(sysParts, s)
 			}
 			continue
@@ -175,17 +258,11 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 			}
 			continue
 		}
-		if role == "user" && i == len(raw.Messages)-1 {
-			trs := extractAnthropicToolResults(m.Content)
-			turn.ToolResults = append(turn.ToolResults, trs...)
+		if role == "user" && i >= trailingToolStart {
+			turn.ToolResults = append(turn.ToolResults, extractAnthropicToolResults(m.Content)...)
+		}
+		if role == "user" && i == len(raw.Messages)-1 && len(turn.ToolResults) == 0 {
 			lastUserPrompt = renderContentWithImages(m.Content, &turn)
-			// Only place tool_result blocks from the final user message into <conversation_history>;
-			// lastUserPrompt is emitted once after </conversation_history> so it is never duplicated.
-			if len(trs) > 0 {
-				if trOnly := renderToolBlocksOnly(m.Content); trOnly != "" {
-					historyParts = append(historyParts, "[user]\n"+trOnly)
-				}
-			}
 			continue
 		}
 		// Scan images in non-final messages as well.
@@ -193,6 +270,10 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 		if rText := renderReplayContent(role, m.Content, m.ToolCalls); rText != "" {
 			historyParts = append(historyParts, fmt.Sprintf("[%s]\n%s", role, rText))
 		}
+	}
+
+	if turn.resultHistory.active() {
+		turn.heard = turn.resultHistory.digest()
 	}
 
 	// OpenAI /v1/responses `input` handling
@@ -206,6 +287,9 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 				em, ok := v[i].(map[string]any)
 				if !ok {
 					break
+				}
+				if i == len(v)-1 && em["role"] == "user" {
+					continue
 				}
 				if typ, _ := em["type"].(string); typ == "function_call_output" {
 					trailingOutStart = i
@@ -230,7 +314,7 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 					callID, _ := m["call_id"].(string)
 					name, _ := m["name"].(string)
 					argsStr, _ := m["arguments"].(string)
-					historyParts = append(historyParts, fmt.Sprintf("[assistant]\n[tool_use id=%s name=%s input=%s]", callID, name, argsStr))
+					historyParts = append(historyParts, fmt.Sprintf("[assistant]\n[tool_use id=%s name=%s input=%s]", callID, toolAlias(name), argsStr))
 					continue
 				}
 				if typ == "function_call_output" {
@@ -299,7 +383,98 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 		turn.Prompt = fullText
 	}
 	turn.ReplayPrompt = fullText
+	turn.latest = strings.TrimSpace(lastUserPrompt)
+	if len(turn.ToolResults) > 0 {
+		// Sibling screenshots and their captions go to MCP. User-only
+		// follow-ups are queued separately on the live session.
+		var following []string
+		attachments := make(map[int][]map[string]any)
+		index := -1
+		var reports []string
+		usedSkill := map[int]bool{}
+		addText := func(role, text string) {
+			body := strings.TrimSpace(reminderTag.ReplaceAllString(text, ""))
+			if strings.HasPrefix(body, "Base directory for this skill: ") {
+				target := turn.skillResult(index, usedSkill)
+				usedSkill[target] = true
+				attachments[target] = append(attachments[target], map[string]any{"type": "text", "text": body})
+				return
+			}
+			said, notices := splitToolNotice(role, text)
+			following = append(following, said...)
+			reports = append(reports, notices...)
+		}
+		for _, m := range raw.Messages[trailingToolStart:] {
+			if m.Role == "tool" {
+				index++
+				continue
+			}
+			parts, _ := m.Content.([]any)
+			if len(parts) == 0 && index >= 0 {
+				if text := asString(m.Content); text != "" {
+					addText(m.Role, text)
+				}
+				continue
+			}
+			withImages := false
+			for _, v := range parts {
+				p, _ := v.(map[string]any)
+				if p["type"] == "image" {
+					withImages = true
+				}
+			}
+			for _, v := range parts {
+				p, _ := v.(map[string]any)
+				switch p["type"] {
+				case "tool_result":
+					if strings.TrimSpace(asString(p["tool_use_id"])) != "" {
+						index++
+					}
+				case "image":
+					src, _ := p["source"].(map[string]any)
+					if src["type"] == "base64" {
+						target := max(0, index)
+						attachments[target] = append(attachments[target], map[string]any{"type": "image", "mimeType": src["media_type"], "data": src["data"]})
+					}
+				case "text":
+					if index < 0 {
+						continue
+					}
+					if withImages {
+						attachments[index] = append(attachments[index], map[string]any{"type": "text", "text": asString(p["text"])})
+					} else {
+						addText(m.Role, asString(p["text"]))
+					}
+				}
+			}
+		}
+		if len(reports) > 0 && index >= 0 {
+			attachments[index] = append(attachments[index], map[string]any{"type": "text", "text": toolReminder(reports)})
+		}
+		for i, parts := range attachments {
+			turn.attachResultParts(i, parts)
+		}
+		if index >= 0 {
+			turn.latest = strings.TrimSpace(strings.Join(following, "\n\n"))
+		}
+	}
+	turn.history = historyParts
 	return turn
+}
+
+func (turn *CanonicalTurn) attachResultParts(index int, parts []map[string]any) {
+	if index < 0 || index >= len(turn.ToolResults) {
+		return
+	}
+	result := &turn.ToolResults[index]
+	var payload struct {
+		Content []map[string]any `json:"content"`
+		IsError bool             `json:"isError"`
+	}
+	if json.Unmarshal(result.Payload, &payload) == nil {
+		payload.Content = append(payload.Content, parts...)
+		result.Payload, _ = json.Marshal(payload)
+	}
 }
 
 func asString(v any) string {
@@ -321,31 +496,6 @@ func renderAnyText(raw any, hasImage *bool) string {
 	return string(b)
 }
 
-func renderToolBlocksOnly(raw any) string {
-	arr, ok := raw.([]any)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, item := range arr {
-		elem, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if typ, _ := elem["type"].(string); strings.EqualFold(typ, "tool_result") {
-			id, _ := elem["tool_use_id"].(string)
-			isErr, _ := elem["is_error"].(bool)
-			cText := renderAnyText(elem["content"], nil)
-			if isErr {
-				parts = append(parts, fmt.Sprintf("[tool_result id=%s error=true]\n%s", id, cText))
-			} else {
-				parts = append(parts, fmt.Sprintf("[tool_result id=%s]\n%s", id, cText))
-			}
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
 func renderReplayContent(role string, raw any, openAIToolCalls []struct {
 	ID       string `json:"id"`
 	Function struct {
@@ -354,6 +504,13 @@ func renderReplayContent(role string, raw any, openAIToolCalls []struct {
 	} `json:"function"`
 }) string {
 	var parts []string
+	var assistantText strings.Builder
+	flushText := func() {
+		if t := strings.TrimSpace(assistantText.String()); t != "" {
+			parts = append(parts, t)
+		}
+		assistantText.Reset()
+	}
 	switch v := raw.(type) {
 	case string:
 		if strings.TrimSpace(v) != "" {
@@ -370,14 +527,17 @@ func renderReplayContent(role string, raw any, openAIToolCalls []struct {
 				typ, _ := elem["type"].(string)
 				switch strings.ToLower(typ) {
 				case "", "text", "input_text", "output_text":
-					if t, ok := elem["text"].(string); ok && strings.TrimSpace(t) != "" {
+					if t, _ := elem["text"].(string); role == "assistant" {
+						assistantText.WriteString(t)
+					} else if strings.TrimSpace(t) != "" {
 						parts = append(parts, strings.TrimSpace(t))
 					}
 				case "tool_use":
+					flushText()
 					id, _ := elem["id"].(string)
 					name, _ := elem["name"].(string)
 					inBytes, _ := json.Marshal(elem["input"])
-					parts = append(parts, fmt.Sprintf("[tool_use id=%s name=%s input=%s]", id, name, string(inBytes)))
+					parts = append(parts, fmt.Sprintf("[tool_use id=%s name=%s input=%s]", id, toolAlias(name), string(inBytes)))
 				case "tool_result":
 					id, _ := elem["tool_use_id"].(string)
 					isErr, _ := elem["is_error"].(bool)
@@ -400,9 +560,10 @@ func renderReplayContent(role string, raw any, openAIToolCalls []struct {
 			}
 		}
 	}
+	flushText()
 	if role == "assistant" {
 		for _, tc := range openAIToolCalls {
-			parts = append(parts, fmt.Sprintf("[tool_use id=%s name=%s input=%s]", tc.ID, tc.Function.Name, tc.Function.Arguments))
+			parts = append(parts, fmt.Sprintf("[tool_use id=%s name=%s input=%s]", tc.ID, toolAlias(tc.Function.Name), tc.Function.Arguments))
 		}
 	}
 	return strings.Join(parts, "\n\n")
@@ -453,6 +614,18 @@ func renderContentWithImages(raw any, turn *CanonicalTurn) string {
 				case "image", "image_url", "input_image":
 					if turn != nil {
 						extractImageElement(elem, turn)
+					}
+				case "tool_result":
+					// Preserve images for a cold replay. A live MCP call gets them
+					// through its result payload instead of a second user paste.
+					if turn != nil {
+						parts, _ := elem["content"].([]any)
+						for _, p := range parts {
+							img, _ := p.(map[string]any)
+							if img["type"] == "image" {
+								extractImageElement(img, turn)
+							}
+						}
 					}
 				case "document":
 					if src, ok := elem["source"].(map[string]any); ok {
@@ -653,10 +826,22 @@ func extractAnthropicToolResults(raw any) []ToolResultInput {
 			b, _ := json.Marshal(c)
 			text = string(b)
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"isError": isErr,
-			"content": []map[string]any{{"type": "text", "text": text}},
-		})
+		var content []map[string]any
+		if text != "" {
+			content = append(content, map[string]any{"type": "text", "text": text})
+		}
+		parts, _ := m["content"].([]any)
+		for _, part := range parts {
+			img, _ := part.(map[string]any)
+			src, _ := img["source"].(map[string]any)
+			if img["type"] == "image" && src["type"] == "base64" {
+				content = append(content, map[string]any{"type": "image", "mimeType": src["media_type"], "data": src["data"]})
+			}
+		}
+		if len(content) == 0 {
+			content = []map[string]any{{"type": "text", "text": ""}}
+		}
+		payload, _ := json.Marshal(map[string]any{"isError": isErr, "content": content})
 		out = append(out, ToolResultInput{
 			ToolUseID: strings.TrimSpace(callID),
 			Payload:   payload,
@@ -664,6 +849,13 @@ func extractAnthropicToolResults(raw any) []ToolResultInput {
 		})
 	}
 	return out
+}
+
+// An explicit refusal or length limit can be the entire reply. Do not
+// retry it as an empty response or ask for another structured answer.
+func (r *TurnResult) incomplete() bool {
+	status, _ := provider.ResponseStatus(r.StopReason)
+	return status == "incomplete"
 }
 
 // writeJSONTurnResponse formats a non-streaming TurnResult into Anthropic Messages,
@@ -679,9 +871,13 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 			ids = append(ids, tc.CallID)
 		}
 		w.Header().Set("X-Apiary-Tool-Call-Id", strings.Join(ids, ","))
+		if res.match != "" {
+			w.Header().Set("X-Apiary-Tool-Match", res.match)
+		}
 	}
+	billed := res.billableUsage()
 	w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d",
-		res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheCreationTokens, res.Usage.CacheReadTokens))
+		billed.InputTokens, billed.OutputTokens, billed.CacheCreationTokens, billed.CacheReadTokens))
 	if res.Quota != nil {
 		if qb, err := json.Marshal(res.Quota); err == nil {
 			w.Header().Set("X-Apiary-Quota", string(qb))
@@ -691,13 +887,12 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 
 	switch kind {
 	case EndpointChatCompletions:
-		finish := "stop"
+		finish := provider.ChatFinishReason(res.StopReason, len(res.ToolCalls) > 0)
 		msg := map[string]any{"role": "assistant", "content": res.Text}
 		if res.Thinking != "" {
 			msg["reasoning_content"] = res.Thinking
 		}
 		if len(res.ToolCalls) > 0 {
-			finish = "tool_calls"
 			tcs := make([]map[string]any, 0, len(res.ToolCalls))
 			for _, tc := range res.ToolCalls {
 				tcs = append(tcs, map[string]any{
@@ -729,14 +924,15 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 		})
 
 	case EndpointResponses:
+		status, details := provider.ResponseStatus(res.StopReason)
 		var output []map[string]any
 		if res.Text != "" || len(res.ToolCalls) == 0 {
 			output = append(output, map[string]any{
 				"type":   "message",
 				"role":   "assistant",
-				"status": "completed",
+				"status": status,
 				"content": []map[string]any{{
-					"type": "output_text",
+					"type": "output_text", "annotations": []any{},
 					"text": res.Text,
 				}},
 			})
@@ -750,10 +946,10 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 			})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":          "resp_" + msgID,
-			"object":      "response",
-			"created_at":  time.Now().Unix(),
-			"status":      "completed",
+			"id":         "resp_" + msgID,
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"status":     status, "incomplete_details": details,
 			"model":       model,
 			"output_text": res.Text,
 			"output":      output,
@@ -765,19 +961,10 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 		})
 
 	default: // EndpointMessages (Anthropic /v1/messages)
-		content := make([]map[string]any, 0, 2+len(res.RedactedThinking)+len(res.ToolCalls))
-		if res.Thinking != "" {
-			tb := map[string]any{"type": "thinking", "thinking": res.Thinking}
-			if res.ThinkingSig != "" {
-				tb["signature"] = res.ThinkingSig
-			}
-			content = append(content, tb)
-		}
-		for _, rd := range res.RedactedThinking {
-			content = append(content, map[string]any{"type": "redacted_thinking", "data": rd})
-		}
-		if res.Text != "" || (len(res.ToolCalls) == 0 && res.Thinking == "" && len(res.RedactedThinking) == 0) {
-			content = append(content, map[string]any{"type": "text", "text": res.Text})
+		blocks := res.replyBlocks()
+		content := make([]map[string]any, 0, len(blocks)+len(res.ToolCalls))
+		for _, block := range blocks {
+			content = append(content, block.content())
 		}
 		for _, tc := range res.ToolCalls {
 			args := tc.Arguments
@@ -809,16 +996,18 @@ func writeJSONTurnResponse(w http.ResponseWriter, kind EndpointKind, model, sess
 
 // sseWriter emits spec-compliant SSE streams for Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses.
 type sseWriter struct {
-	w           http.ResponseWriter
-	flusher     http.Flusher
-	kind        EndpointKind
-	model       string
-	msgID       string
-	started     bool
-	thinkOpened bool
-	sigEmitted  bool
-	textOpened  bool
-	blockIdx    int
+	created, seq int64
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	kind         EndpointKind
+	model        string
+	msgID        string
+	started      bool
+	thinkOpened  bool
+	sigEmitted   bool
+	textOpened   bool
+	blockIdx     int
+	redacted     int
 }
 
 func newSSEWriter(w http.ResponseWriter, kind EndpointKind, model, sessionID string) *sseWriter {
@@ -830,6 +1019,7 @@ func newSSEWriter(w http.ResponseWriter, kind EndpointKind, model, sessionID str
 	w.Header().Set("Connection", "keep-alive")
 	flusher, _ := w.(http.Flusher)
 	return &sseWriter{
+		created: time.Now().Unix(),
 		w:       w,
 		flusher: flusher,
 		kind:    kind,
@@ -860,7 +1050,7 @@ func (s *sseWriter) ensureStarted() {
 		s.writeEvent("response.created", map[string]any{
 			"type": "response.created",
 			"response": map[string]any{
-				"id":     "resp_" + s.msgID,
+				"id": "resp_" + s.msgID, "created_at": s.created, "output": []any{},
 				"object": "response",
 				"status": "in_progress",
 				"model":  s.model,
@@ -892,14 +1082,7 @@ func (s *sseWriter) WriteThinkingDelta(delta string) {
 			"delta": delta,
 		})
 	default:
-		if !s.thinkOpened {
-			s.thinkOpened = true
-			s.writeEvent("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         s.blockIdx,
-				"content_block": map[string]any{"type": "thinking", "thinking": ""},
-			})
-		}
+		s.startThinking()
 		s.writeEvent("content_block_delta", map[string]any{
 			"type":  "content_block_delta",
 			"index": s.blockIdx,
@@ -909,8 +1092,13 @@ func (s *sseWriter) WriteThinkingDelta(delta string) {
 }
 
 func (s *sseWriter) WriteSignatureDelta(sig string) {
-	if sig == "" || s.kind != EndpointMessages || !s.thinkOpened {
+	if sig == "" || s.kind != EndpointMessages {
 		return
+	}
+	// An omitted thinking summary can still carry a signed block.
+	if !s.thinkOpened {
+		s.ensureStarted()
+		s.startThinking()
 	}
 	s.sigEmitted = true
 	s.writeEvent("content_block_delta", map[string]any{
@@ -925,13 +1113,8 @@ func (s *sseWriter) WriteTextDelta(delta string) {
 		return
 	}
 	s.ensureStarted()
-	if s.thinkOpened && s.kind == EndpointMessages {
-		s.writeEvent("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": s.blockIdx,
-		})
-		s.blockIdx++
-		s.thinkOpened = false
+	if s.thinkOpened {
+		s.closeBlock()
 	}
 	switch s.kind {
 	case EndpointChatCompletions:
@@ -967,54 +1150,50 @@ func (s *sseWriter) WriteTextDelta(delta string) {
 	}
 }
 
+// Fail terminates a committed stream without emitting a successful stop.
+func (s *sseWriter) Fail(status int, code, message string) {
+	kind := "api_error"
+	switch status {
+	case 400:
+		kind = "invalid_request_error"
+	case 429:
+		kind = "rate_limit_error"
+	case 529:
+		kind = "overloaded_error"
+	}
+	e := map[string]any{"type": kind, "message": message, "code": code, "status": status}
+	switch s.kind {
+	case EndpointMessages:
+		s.writeEvent("error", map[string]any{"type": "error", "error": e})
+	case EndpointResponses:
+		meta := provider.ResponseIdentity{ID: "resp_" + s.msgID, Model: s.model, Created: float64(s.created)}
+		failure := meta.Failure(provider.StreamError{Type: kind, Code: code, Message: message, Status: status})
+		s.writeEvent("response.failed", map[string]any{"type": "response.failed", "response": failure})
+	default:
+		s.writeDataOnly(map[string]any{"error": e})
+	}
+}
+
 func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 	s.ensureStarted()
-	if s.thinkOpened && s.kind == EndpointMessages {
-		if !s.sigEmitted && res.ThinkingSig != "" {
-			s.writeEvent("content_block_delta", map[string]any{
-				"type":  "content_block_delta",
-				"index": s.blockIdx,
-				"delta": map[string]any{"type": "signature_delta", "signature": res.ThinkingSig},
-			})
-			s.sigEmitted = true
-		}
-		s.writeEvent("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": s.blockIdx,
-		})
-		s.blockIdx++
-		s.thinkOpened = false
-	}
-	if s.textOpened && s.kind == EndpointMessages {
-		s.writeEvent("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": s.blockIdx,
-		})
-		s.blockIdx++
-		s.textOpened = false
-	}
 	if s.kind == EndpointMessages {
-		for _, rd := range res.RedactedThinking {
-			s.writeEvent("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         s.blockIdx,
-				"content_block": map[string]any{"type": "redacted_thinking", "data": rd},
-			})
-			s.writeEvent("content_block_stop", map[string]any{
-				"type":  "content_block_stop",
-				"index": s.blockIdx,
-			})
-			s.blockIdx++
+		if s.thinkOpened && !s.sigEmitted && len(res.blocks) == 0 {
+			s.WriteSignatureDelta(res.ThinkingSig)
+		}
+		s.closeBlock()
+		for s.redacted < len(res.RedactedThinking) {
+			s.WriteRedacted(res.RedactedThinking[s.redacted])
 		}
 	}
 
 	// Emit server-side SSE metadata comment BEFORE tool_use blocks so gateway worker_forward
 	// registers parkedCallRoute (callID + sessionID) deterministically during streaming!
 	for _, tc := range res.ToolCalls {
-		_, _ = fmt.Fprintf(s.w, ": apiary-parked call_id=%s session_id=%s\n\n", tc.CallID, sessionID)
+		_, _ = fmt.Fprintf(s.w, ": apiary-parked call_id=%s session_id=%s match=%s\n\n", tc.CallID, sessionID, res.match)
 	}
+	billed := res.billableUsage()
 	_, _ = fmt.Fprintf(s.w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n",
-		res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheCreationTokens, res.Usage.CacheReadTokens)
+		billed.InputTokens, billed.OutputTokens, billed.CacheCreationTokens, billed.CacheReadTokens)
 	if res.Quota != nil {
 		if qb, err := json.Marshal(res.Quota); err == nil {
 			_, _ = fmt.Fprintf(s.w, ": apiary-quota %s\n\n", string(qb))
@@ -1023,9 +1202,8 @@ func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 
 	switch s.kind {
 	case EndpointChatCompletions:
-		finish := "stop"
+		finish := provider.ChatFinishReason(res.StopReason, len(res.ToolCalls) > 0)
 		if len(res.ToolCalls) > 0 {
-			finish = "tool_calls"
 			tcs := make([]map[string]any, 0, len(res.ToolCalls))
 			for idx, tc := range res.ToolCalls {
 				tcs = append(tcs, map[string]any{
@@ -1077,12 +1255,13 @@ func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 				},
 			})
 		}
-		s.writeEvent("response.completed", map[string]any{
-			"type": "response.completed",
+		status, details := provider.ResponseStatus(res.StopReason)
+		s.writeEvent("response."+status, map[string]any{
+			"type": "response." + status,
 			"response": map[string]any{
-				"id":          "resp_" + s.msgID,
-				"object":      "response",
-				"status":      "completed",
+				"id": "resp_" + s.msgID, "created_at": s.created, "output": []any{},
+				"object": "response",
+				"status": status, "incomplete_details": details,
 				"model":       s.model,
 				"output_text": res.Text,
 			},
@@ -1125,13 +1304,17 @@ func (s *sseWriter) Finish(sessionID string, res *TurnResult) {
 		s.writeEvent("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": map[string]any{"output_tokens": res.Usage.OutputTokens},
+			"usage": res.Usage,
 		})
 		s.writeEvent("message_stop", map[string]any{"type": "message_stop"})
 	}
 }
 
-func (s *sseWriter) writeEvent(event string, payload any) {
+func (s *sseWriter) writeEvent(event string, payload map[string]any) {
+	if s.kind == EndpointResponses {
+		payload["sequence_number"] = s.seq
+		s.seq++
+	}
 	b, _ := json.Marshal(payload)
 	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, b)
 	if s.flusher != nil {

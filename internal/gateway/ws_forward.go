@@ -10,8 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/apiary-dev/apiary/internal/codexbridge"
+	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/store"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -76,12 +77,19 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	queryModel := strings.TrimSpace(r.URL.Query().Get("model"))
 
+	// The reader must be able to interrupt a turn even while handleTurn
+	// is blocked waiting for the worker. No other request runs concurrently.
+	var active wsActiveResponse
+	interruptReply := func(kind, id string) error {
+		b, _ := json.Marshal(map[string]string{"type": "response.interrupt." + kind, "response_id": id})
+		return writeText(b)
+	}
 	type wsReadItem struct {
 		mt  int
 		msg []byte
 		err error
 	}
-	readCh := make(chan wsReadItem, 1)
+	readCh := make(chan wsReadItem, 4)
 	go func() {
 		for {
 			mt, msg, rerr := clientConn.ReadMessage()
@@ -94,19 +102,34 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			var ctl struct {
+				Type string
+				ID   string `json:"response_id"`
+			}
+			if mt == websocket.TextMessage && json.Unmarshal(msg, &ctl) == nil && ctl.Type == "response.interrupt" {
+				if !active.interrupt(ctl.ID) && interruptReply("failed", ctl.ID) != nil {
+					connCancel()
+					return
+				}
+				continue
+			}
 			select {
 			case readCh <- wsReadItem{mt: mt, msg: msg}:
 			case <-connCtx.Done():
 				return
+			default:
+				// Keep reading control frames even when a client pipelines
+				// more requests than fit in the bounded create queue.
+				if writeWSErr(http.StatusTooManyRequests, "rate_limit_error", "queue_full", "Too many queued turns on this socket.") != nil {
+					connCancel()
+					return
+				}
 			}
 		}
 	}()
 
-	type wsWarmupEntry struct {
-		instructions string
-		input        []any
-	}
-	warmupHeld := make(map[string]wsWarmupEntry)
+	socketID := uuid.NewString()
+	defer gw.history.dropSocket(socketID)
 
 	for {
 		select {
@@ -120,10 +143,7 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			postBody, warmupModel, warmupInst, warmupInput, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel, func(prevID string) (string, []any, bool) {
-				e, ok := warmupHeld[prevID]
-				return e.instructions, e.input, ok
-			})
+			postBody, warmupModel, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel)
 			if err != nil {
 				if writeWSErr(http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error()) != nil {
 					return
@@ -138,6 +158,14 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				if kerr != nil {
 					_ = writeWSErr(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Gateway key is revoked or invalid.")
 					return
+				}
+				postBody, warmTurn, herr := gw.history.prepare(historyScope{liveKey.ID, liveKey.BoundGroupID, socketID}, postBody, true)
+				if herr != nil {
+					status, code := historyError(herr)
+					if writeWSErr(status, "invalid_request_error", code, herr.Error()) != nil {
+						return
+					}
+					continue
 				}
 				if gw.Guard != nil && len(postBody) > 0 {
 					dec := gw.Guard.Inspect(r.Context(), postBody)
@@ -168,16 +196,13 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 				}
-				respID := fmt.Sprintf("resp_ws_%d", time.Now().UnixNano())
-				if len(warmupHeld) >= 64 {
-					clear(warmupHeld)
-				}
-				warmupHeld[respID] = wsWarmupEntry{instructions: warmupInst, input: warmupInput}
-				codexbridge.SaveWarmupResponse(liveKey.ID, respID, warmupInst, warmupInput)
+				respID := "resp_ws_" + uuid.NewString()
+				gw.history.put(warmTurn, respID, nil)
+				created := time.Now().Unix()
 				createdFrame, _ := json.Marshal(map[string]any{
-					"type": "response.created",
+					"type": "response.created", "sequence_number": 0,
 					"response": map[string]any{
-						"id":     respID,
+						"id": respID, "created_at": created,
 						"object": "response",
 						"model":  warmupModel,
 						"status": "in_progress",
@@ -188,9 +213,9 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				completedFrame, _ := json.Marshal(map[string]any{
-					"type": "response.completed",
+					"type": "response.completed", "sequence_number": 1,
 					"response": map[string]any{
-						"id":     respID,
+						"id": respID, "created_at": created,
 						"object": "response",
 						"model":  warmupModel,
 						"status": "completed",
@@ -219,9 +244,15 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			turnReq.Body = newBytesReadCloser(postBody)
 			turnReq.ContentLength = int64(len(postBody))
 
+			active.begin(turnCancel)
 			bridge := &wsSSEBridgeWriter{
-				hdr: make(http.Header),
+				active:   &active,
+				socketID: socketID,
+				hdr:      make(http.Header),
 				writeText: func(b []byte) error {
+					if turnCtx.Err() != nil {
+						return nil
+					}
 					werr := writeText(b)
 					if werr != nil {
 						turnCancel()
@@ -231,7 +262,19 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			}
 			gw.handleTurn(bridge, turnReq)
 			bridge.finish()
+			id := active.end()
 			turnCancel()
+			if id != "" && connCtx.Err() == nil {
+				if interruptReply("accepted", id) != nil {
+					return
+				}
+				end, _ := json.Marshal(map[string]any{"type": "response.incomplete", "response": map[string]any{
+					"id": id, "object": "response", "status": "incomplete", "incomplete_details": map[string]string{"reason": "interrupted"}, "output": []any{},
+				}})
+				if writeText(end) != nil {
+					return
+				}
+			}
 
 			// If key was revoked (401) or write to client failed, terminate the WebSocket immediately.
 			if bridge.writeErr != nil || bridge.statusCode == http.StatusUnauthorized || connCtx.Err() != nil {
@@ -243,20 +286,14 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 // buildHTTPBodyFromWSFrame converts a WebSocket `response.create` frame (top-level or nested
 // under `response`) into a canonical HTTP POST /v1/responses JSON payload with `stream: true`.
-// When lookupWarmup resolves a previous_response_id held on this WebSocket connection (Magpie-style),
-// prior warmup input/instructions are merged into payload at the gateway BEFORE Guard and routing.
-func buildHTTPBodyFromWSFrame(
-	raw []byte,
-	fallbackModel string,
-	lookupWarmup func(prevID string) (instructions string, input []any, ok bool),
-) (postBody []byte, model, instructions string, warmupInput []any, isWarmup bool, err error) {
+func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) ([]byte, string, bool, error) {
 	var env map[string]any
-	if err := json.Unmarshal(raw, &env); err != nil || env == nil {
-		return nil, "", "", nil, false, fmt.Errorf("response.create must be a JSON object")
+	if err := decodeWire(raw, &env); err != nil || env == nil {
+		return nil, "", false, fmt.Errorf("response.create must be a JSON object")
 	}
 	typ, _ := env["type"].(string)
 	if typ != "response.create" {
-		return nil, "", "", nil, false, fmt.Errorf("unsupported WebSocket event type %q (expected response.create)", typ)
+		return nil, "", false, fmt.Errorf("unsupported WebSocket event type %q (expected response.create)", typ)
 	}
 
 	payload := env
@@ -273,55 +310,18 @@ func buildHTTPBodyFromWSFrame(
 		payload["model"] = m
 	}
 
-	normalizeInput := func(v any) []any {
-		switch in := v.(type) {
-		case string:
-			return []any{map[string]any{
-				"type":    "message",
-				"role":    "user",
-				"content": []any{map[string]any{"type": "input_text", "text": in}},
-			}}
-		case []any:
-			return in
-		case map[string]any:
-			return []any{in}
-		default:
-			return nil
-		}
-	}
-
-	freshItems := normalizeInput(payload["input"])
-	inst, _ := payload["instructions"].(string)
-
-	// Merge prior connection-local warmup history at the gateway layer so Guard inspects the
-	// full combined context and cross-protocol routes (Agy/Claude) also work seamlessly.
-	if prevID, ok := payload["previous_response_id"].(string); ok && strings.TrimSpace(prevID) != "" && lookupWarmup != nil {
-		if priorInst, priorItems, found := lookupWarmup(strings.TrimSpace(prevID)); found {
-			merged := make([]any, 0, len(priorItems)+len(freshItems))
-			merged = append(merged, priorItems...)
-			merged = append(merged, freshItems...)
-			freshItems = merged
-			payload["input"] = merged
-			if inst == "" && priorInst != "" {
-				inst = priorInst
-				payload["instructions"] = inst
-			}
-			delete(payload, "previous_response_id")
-		}
-	}
-
 	if gen, ok := payload["generate"].(bool); ok && !gen {
 		rawWarmup, _ := json.Marshal(payload)
-		return rawWarmup, m, inst, freshItems, true, nil
+		return rawWarmup, m, true, nil
 	}
 	delete(payload, "generate")
 	payload["stream"] = true
 
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return nil, "", "", nil, false, err
+		return nil, "", false, err
 	}
-	return b, m, "", nil, false, nil
+	return b, m, false, nil
 }
 
 type bytesReadCloser struct {
@@ -334,16 +334,70 @@ func newBytesReadCloser(b []byte) *bytesReadCloser {
 
 func (b *bytesReadCloser) Close() error { return nil }
 
+type wsActiveResponse struct {
+	mu              sync.Mutex
+	cancel          context.CancelFunc
+	id, interrupted string
+}
+
+func (a *wsActiveResponse) begin(cancel context.CancelFunc) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cancel = cancel
+	a.id, a.interrupted = "", ""
+}
+
+func (a *wsActiveResponse) observe(kind, id string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch kind {
+	case "response.created", "response.in_progress", "response.queued":
+		if id != "" {
+			a.id = id
+		}
+	default:
+		if provider.ResponseTerminal(kind) {
+			a.cancel = nil
+		}
+	}
+}
+
+func (a *wsActiveResponse) interrupt(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if id == "" || id != a.id || a.cancel == nil {
+		return false
+	}
+	a.interrupted = id
+	a.cancel()
+	a.cancel = nil
+	return true
+}
+
+func (a *wsActiveResponse) end() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cancel = nil
+	return a.interrupted
+}
+
 // wsSSEBridgeWriter adapts Gateway's HTTP/SSE response output into WebSocket text frames.
 type wsSSEBridgeWriter struct {
-	hdr          http.Header
-	statusCode   int
-	writeText    func([]byte) error
-	writeErr     error
-	sawTerminal  bool
-	errBuf       bytes.Buffer
-	lineBuf      bytes.Buffer
-	dataBuf      bytes.Buffer
+	tail        provider.ResponseTail
+	active      *wsActiveResponse
+	socketID    string
+	hdr         http.Header
+	statusCode  int
+	writeText   func([]byte) error
+	writeErr    error
+	terminal    string
+	eventName   string
+	whole       bytes.Buffer
+	wholeFailed *provider.StreamError
+	overLimit   bool
+	errBuf      bytes.Buffer
+	lineBuf     bytes.Buffer
+	dataBuf     bytes.Buffer
 }
 
 func (w *wsSSEBridgeWriter) Header() http.Header {
@@ -369,6 +423,18 @@ func (w *wsSSEBridgeWriter) Write(p []byte) (int, error) {
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
+	// A worker may return a buffered JSON response even for a streaming
+	// request. Wait for the whole object, including pretty-printed JSON.
+	ct := w.hdr.Get("Content-Type")
+	if w.whole.Len() > 0 || w.overLimit || strings.Contains(strings.ToLower(ct), "application/json") ||
+		(ct == "" && w.lineBuf.Len() == 0 && w.dataBuf.Len() == 0 && bytes.HasPrefix(bytes.TrimSpace(p), []byte("{"))) {
+		if !w.overLimit && w.whole.Len()+len(p) <= 32<<20 {
+			w.whole.Write(p)
+		} else {
+			w.overLimit = true
+		}
+		return len(p), nil
+	}
 	for _, b := range p {
 		if b == '\n' {
 			w.processLine(strings.TrimRight(w.lineBuf.String(), "\r"))
@@ -387,7 +453,11 @@ func (w *wsSSEBridgeWriter) processLine(line string) {
 		w.flushEvent()
 		return
 	}
-	if strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+	if name, ok := strings.CutPrefix(line, "event:"); ok {
+		w.eventName = strings.TrimSpace(name)
+		return
+	}
+	if strings.HasPrefix(line, ":") {
 		return
 	}
 	if after, ok := strings.CutPrefix(line, "data:"); ok {
@@ -401,19 +471,62 @@ func (w *wsSSEBridgeWriter) processLine(line string) {
 func (w *wsSSEBridgeWriter) flushEvent() {
 	data := strings.TrimSpace(w.dataBuf.String())
 	w.dataBuf.Reset()
-	if data == "" || data == "[DONE]" || w.writeErr != nil {
+	name := w.eventName
+	w.eventName = ""
+	if w.terminal != "" || data == "" || data == "[DONE]" || w.writeErr != nil {
 		return
 	}
 	var ev struct {
-		Type string `json:"type"`
+		Type     string `json:"type"`
+		Sequence *int64 `json:"sequence_number"`
+		Response provider.ResponseIdentity
 	}
-	if json.Unmarshal([]byte(data), &ev) == nil {
-		switch ev.Type {
-		case "response.completed", "response.failed", "response.incomplete", "error":
-			w.sawTerminal = true
+	ok, fromEvent := decodeSSEPayload([]byte(data), name, &ev, &ev.Type)
+	if !ok {
+		return
+	}
+	if fromEvent {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(data), &obj) != nil || obj == nil {
+			return
 		}
+		obj["type"], _ = json.Marshal(name)
+		b, _ := json.Marshal(obj)
+		data = string(b)
 	}
-	w.writeErr = w.writeText([]byte(data))
+	if strings.HasPrefix(ev.Type, "response.") {
+		w.tail.Observe(ev.Sequence, ev.Response)
+	}
+	w.sendEvent(ev.Type, ev.Response.ID, []byte(data))
+}
+
+func (w *wsSSEBridgeWriter) sendEvent(kind, id string, data []byte) bool {
+	if w.active != nil {
+		w.active.observe(kind, id)
+	}
+	if provider.ResponseTerminal(kind) {
+		w.terminal = kind
+	}
+	w.writeErr = w.writeText(data)
+	return w.writeErr == nil
+}
+
+func (w *wsSSEBridgeWriter) flushTail() {
+	if w.whole.Len() > 0 && !w.overLimit && w.writeErr == nil {
+		provider.ReplayResponse(w.whole.Bytes(), func(kind string, data []byte) bool {
+			if kind == "response.failed" || kind == "error" {
+				e := provider.DecodeStreamError(data)
+				w.wholeFailed = &e
+			}
+			return w.sendEvent(kind, "", data)
+		})
+		w.whole.Reset()
+	}
+	if w.lineBuf.Len() > 0 {
+		w.processLine(strings.TrimRight(w.lineBuf.String(), "\r"))
+		w.lineBuf.Reset()
+	}
+	w.flushEvent()
 }
 
 func (w *wsSSEBridgeWriter) finish() {
@@ -421,47 +534,22 @@ func (w *wsSSEBridgeWriter) finish() {
 		var parsed struct {
 			Error json.RawMessage `json:"error"`
 		}
-		var frame []byte
-		if json.Unmarshal(w.errBuf.Bytes(), &parsed) == nil && len(parsed.Error) > 0 {
-			frame, _ = json.Marshal(map[string]any{
-				"type":   "error",
-				"status": w.statusCode,
-				"error":  parsed.Error,
-			})
-		} else {
-			frame, _ = json.Marshal(map[string]any{
-				"type":   "error",
-				"status": w.statusCode,
-				"error": map[string]any{
-					"type":    "api_error",
-					"message": strings.TrimSpace(w.errBuf.String()),
-				},
-			})
+		if json.Unmarshal(w.errBuf.Bytes(), &parsed) != nil || len(parsed.Error) == 0 || string(parsed.Error) == "null" {
+			parsed.Error, _ = json.Marshal(map[string]string{"type": "api_error", "message": strings.TrimSpace(w.errBuf.String())})
 		}
-		w.sawTerminal = true
+		obj := map[string]any{"type": "error", "status": w.statusCode, "error": parsed.Error}
+		if headers := provider.ResponseErrorHeaders(w.hdr); len(headers) > 0 {
+			obj["headers"] = headers
+		}
+		frame, _ := json.Marshal(obj)
+		w.terminal = "error"
 		w.writeErr = w.writeText(frame)
 		return
 	}
-	if w.lineBuf.Len() > 0 {
-		w.processLine(strings.TrimRight(w.lineBuf.String(), "\r"))
-		w.lineBuf.Reset()
-	}
-	w.flushEvent()
+	w.flushTail()
 	// If upstream ended prematurely after HTTP 200 without a terminal event, emit response.failed
 	// so the WebSocket client does not hang indefinitely waiting for turn completion.
-	if !w.sawTerminal && w.writeErr == nil {
-		failFrame, _ := json.Marshal(map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"status": "failed",
-				"error": map[string]any{
-					"type":    "api_error",
-					"code":    "upstream_stream_incomplete",
-					"message": "upstream stream ended before sending a terminal event",
-				},
-			},
-		})
-		w.sawTerminal = true
-		w.writeErr = w.writeText(failFrame)
+	if w.terminal == "" && w.writeErr == nil {
+		w.sendEvent("response.failed", "", w.tail.Cut())
 	}
 }

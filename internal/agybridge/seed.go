@@ -409,16 +409,14 @@ func agyExperimentsReady(homeDir, workDir string, logsBefore map[string]bool) bo
 	return false
 }
 
-// detectAgyLogRefusal scans newly created agy log files for this turn's workDir to catch
-// fatal startup refusals (e.g. PERMISSION_DENIED #3501 / verification required / auth expired)
-// that agy writes to cli.log even when the TUI screen stays on a blank/loading frame.
-func detectAgyLogRefusal(homeDir, workDir string, logsBefore map[string]bool) *agyScreenError {
+func readAgyTurnLogs(homeDir, workDir string, logsBefore map[string]bool) string {
 	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
-		return nil
+		return ""
 	}
 	base := filepath.Base(workDir)
+	var b strings.Builder
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
@@ -432,9 +430,24 @@ func detectAgyLogRefusal(homeDir, workDir string, logsBefore map[string]bool) *a
 		if base != "" && !strings.Contains(text, base) {
 			continue
 		}
-		if se := detectAgyStartupRefusal(text); se != nil {
-			return se
+		if b.Len() > 0 {
+			b.WriteByte('\n')
 		}
+		b.WriteString(text)
+	}
+	return b.String()
+}
+
+// detectAgyLogRefusal scans newly created agy log files for this turn's workDir to catch
+// fatal startup refusals (e.g. PERMISSION_DENIED #3501 / verification required / auth expired)
+// that agy writes to cli.log even when the TUI screen stays on a blank/loading frame.
+func detectAgyLogRefusal(homeDir, workDir string, logsBefore map[string]bool) *agyScreenError {
+	text := readAgyTurnLogs(homeDir, workDir, logsBefore)
+	if text == "" {
+		return nil
+	}
+	if se := detectAgyStartupRefusal(text); se != nil {
+		return guardAgyAuthFailure(se, homeDir, text, "")
 	}
 	return nil
 }
@@ -451,6 +464,68 @@ func snapshotAgyLogs(homeDir string) map[string]bool {
 		}
 	}
 	return out
+}
+
+// snapshotAgyLogOffsets records the current file sizes of newly created agy log files
+// belonging to workDir right before a turn executes, so repeated-429 detection on reused
+// terminals only inspects bytes written by the current turn.
+func snapshotAgyLogOffsets(homeDir, workDir string, logsBefore map[string]bool) map[string]int64 {
+	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return nil
+	}
+	base := filepath.Base(workDir)
+	offsets := make(map[string]int64)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
+			continue
+		}
+		fullPath := filepath.Join(logDir, name)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		if base != "" && !strings.Contains(string(data), base) {
+			continue
+		}
+		offsets[name] = int64(len(data))
+	}
+	return offsets
+}
+
+// detectAgyTurnLogRateLimit inspects bytes appended to this turn's agy cli.log since
+// startOffsets and returns a 429 error once agy enters multi-attempt 429 backoff.
+func detectAgyTurnLogRateLimit(homeDir, workDir string, logsBefore map[string]bool, startOffsets map[string]int64) *agyScreenError {
+	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return nil
+	}
+	base := filepath.Base(workDir)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
+			continue
+		}
+		fullPath := filepath.Join(logDir, name)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		if base != "" && !strings.Contains(string(data), base) {
+			continue
+		}
+		offset := startOffsets[name]
+		if offset < 0 || int(offset) >= len(data) {
+			continue
+		}
+		if se := detectAgyRetryRateLimit(string(data[offset:])); se != nil {
+			return se
+		}
+	}
+	return nil
 }
 
 // forgetAgyConversation removes a temporary/failed conversation's SQLite files and brain

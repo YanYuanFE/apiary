@@ -21,9 +21,9 @@ import (
 )
 
 var (
-	turnedAwayRe   = regexp.MustCompile(`(?i)invalid or expired credentials`)
-	grokCutErrRe   = regexp.MustCompile(`(?i)(?:unexpected eof|eof|connection reset|connection refused|broken pipe|i/o timeout|use of closed network connection|internal_error|http2:.*stream|tls:.*closed|read:.*reset)`)
-	grokWindowRe   = regexp.MustCompile(`^([0-9]+)(k|m)?$`)
+	turnedAwayRe = regexp.MustCompile(`(?i)invalid or expired credentials`)
+	grokCutErrRe = regexp.MustCompile(`(?i)(?:unexpected eof|eof|connection reset|connection refused|broken pipe|i/o timeout|use of closed network connection|internal_error|http2:.*stream|tls:.*closed|read:.*reset)`)
+	grokWindowRe = regexp.MustCompile(`^([0-9]+)(k|m)?$`)
 )
 
 // WorkerHandler serves /v1/responses, /_internal/usage, /_internal/models, and /healthz
@@ -562,8 +562,9 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_read_error", rerr.Error())
 			return
 		}
-		if inTok, outTok, crTok := extractJSONUsage(rawResp); inTok > 0 || outTok > 0 {
-			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=0,cr=%d", inTok, outTok, crTok))
+		rawResp = provider.AnnotateResponse(rawResp)
+		if inTok, outTok, ccTok, crTok := provider.ResponseUsage(rawResp); inTok > 0 || outTok > 0 || ccTok > 0 || crTok > 0 {
+			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", inTok, outTok, ccTok, crTok))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
@@ -656,20 +657,24 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 			return
 		}
 		begin()
-		if ev == "response.completed" || strings.Contains(data, `"response.completed"`) {
-			var env struct {
-				Response json.RawMessage `json:"response"`
-			}
-			if json.Unmarshal([]byte(data), &env) == nil && len(env.Response) > 0 {
-				if inTok, outTok, crTok := extractJSONUsage(env.Response); inTok > 0 || outTok > 0 {
-					_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=0 cr=%d\n\n", inTok, outTok, crTok)
+		if strings.Contains(data, `"output_text"`) {
+			data = string(provider.AnnotateResponse([]byte(data)))
+		}
+		if strings.Contains(data, `"usage"`) {
+			var env struct{ Response json.RawMessage }
+			if json.Unmarshal([]byte(data), &env) == nil {
+				if len(env.Response) == 0 {
+					env.Response = json.RawMessage(data)
+				}
+				if inTok, outTok, ccTok, crTok := provider.ResponseUsage(env.Response); inTok > 0 || outTok > 0 || ccTok > 0 || crTok > 0 {
+					_, _ = fmt.Fprintf(w, ": apiary-usage in=%d out=%d cc=%d cr=%d\n\n", inTok, outTok, ccTok, crTok)
 				}
 			}
 		}
 		if ev != "" {
 			_, _ = fmt.Fprintf(w, "event: %s\n", ev)
 		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.ReplaceAll(data, "\n", "\ndata: "))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -701,22 +706,6 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 		begin()
 	}
 	return wroteAny, nil
-}
-
-func extractJSONUsage(raw []byte) (inTok, outTok, crTok int64) {
-	var v struct {
-		Usage struct {
-			InputTokens        int64 `json:"input_tokens"`
-			OutputTokens       int64 `json:"output_tokens"`
-			InputTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"input_tokens_details"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal(raw, &v) != nil {
-		return 0, 0, 0
-	}
-	return v.Usage.InputTokens, v.Usage.OutputTokens, v.Usage.InputTokensDetails.CachedTokens
 }
 
 func writeErr(w http.ResponseWriter, status int, typ, code, msg string) {

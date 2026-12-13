@@ -24,6 +24,10 @@ import (
 type Forwarder func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (statusCode int, retryable bool)
 
 type parkedCallRoute struct {
+	batch        *toolBatch
+	match        string
+	position     int
+	round        string // first call ID of this assistant turn
 	gatewayKeyID string
 	accountID    string
 	sessionID    string
@@ -37,10 +41,18 @@ type parkedTrackerEntry struct {
 	expiresAt time.Time
 }
 
+type wakeupReservation struct {
+	parts   []*wakeupPart
+	calls   map[string]bool
+	refs    int
+	release func()
+}
+
 type podCounter struct {
-	gen    uint64
-	active int
-	fenced bool
+	wakeups map[string]*wakeupReservation
+	gen     uint64
+	active  int
+	fenced  bool
 }
 
 type keyRateState struct {
@@ -59,13 +71,15 @@ const (
 // PodLoadTracker atomically enforces per-account MaxActive concurrency, tracks queued waiters
 // and time-bounded parked tool calls, and broadcasts immediately on Freed() when a slot opens.
 type PodLoadTracker struct {
+	drain    scheduler.DrainState
+	speed    speedTracker
 	mu       sync.Mutex
 	counters map[string]*podCounter
 	parked   map[string]parkedTrackerEntry // callID -> (accountID, gen, expiresAt)
 	// queued counts waiters per queue group (gateway key BoundGroupID, "" = unbound) so one group's
 	// backlog never blocks or 429s another group whose hives are idle.
 	queued map[string]int
-	freed    chan struct{}
+	freed  chan struct{}
 }
 
 func NewPodLoadTracker() *PodLoadTracker {
@@ -89,6 +103,65 @@ func (t *PodLoadTracker) ensureCounterLocked(accountID string) *podCounter {
 	return c
 }
 
+// Disjoint results for one live Claude turn share the worker's one active
+// slot. The worker must reject an additional participant that cannot join.
+func (t *PodLoadTracker) tryWakeup(seat scheduler.Seat, session string, ids []string, part *wakeupPart) (release func(), joined bool) {
+	if session == "" || seat.Provider != provider.ProviderClaudeCode {
+		rel, _ := t.TryAcquireInGroup(seat.GroupID, seat.AccountID, seat.MaxActive, true)
+		return rel, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c := t.ensureCounterLocked(seat.AccountID)
+	if c.fenced {
+		return nil, false
+	}
+	b := c.wakeups[session]
+	if b == nil {
+		rel, ok := t.tryAcquireInGroupLocked(seat.GroupID, seat.AccountID, seat.MaxActive, true)
+		if !ok {
+			return nil, false
+		}
+		if c.wakeups == nil {
+			c.wakeups = make(map[string]*wakeupReservation)
+		}
+		b = &wakeupReservation{calls: make(map[string]bool), release: rel}
+		c.wakeups[session] = b
+	} else {
+		// A new tool round can be published while the previous HTTP
+		// responses are still flushing. It needs a new reservation.
+		if part != nil && len(b.parts) > 0 && (part.origin != b.parts[0].origin || part.key != b.parts[0].key) {
+			return nil, false
+		}
+		for _, id := range ids {
+			if b.calls[id] || t.parked[id].accountID != seat.AccountID {
+				return nil, false
+			}
+		}
+		joined = true
+	}
+	if part != nil {
+		part.batch = b
+		b.parts = append(b.parts, part)
+	}
+	b.refs++
+	for _, id := range ids {
+		b.calls[id] = true
+	}
+	return sync.OnceFunc(func() {
+		t.mu.Lock()
+		b.refs--
+		last := b.refs == 0
+		if last && c.wakeups[session] == b {
+			delete(c.wakeups, session)
+		}
+		t.mu.Unlock()
+		if last {
+			b.release()
+		}
+	}), joined
+}
+
 // TryAcquire is TryAcquireInGroup for the unbound ("") queue group.
 func (t *PodLoadTracker) TryAcquire(accountID string, maxActive int, fromQueue bool) (func(), bool) {
 	return t.TryAcquireInGroup("", accountID, maxActive, fromQueue)
@@ -98,26 +171,27 @@ func (t *PodLoadTracker) TryAcquire(accountID string, maxActive int, fromQueue b
 // queue group when !fromQueue), increments active concurrency under the account's current generation,
 // and returns an idempotent release closure.
 func (t *PodLoadTracker) TryAcquireInGroup(group, accountID string, maxActive int, fromQueue bool) (func(), bool) {
-	if t == nil || accountID == "" {
+	if t == nil {
 		return func() {}, true
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.tryAcquireInGroupLocked(group, accountID, maxActive, fromQueue)
+}
+
+func (t *PodLoadTracker) tryAcquireInGroupLocked(group, accountID string, maxActive int, fromQueue bool) (func(), bool) {
+	if accountID == "" {
+		return func() {}, true
+	}
 	if !fromQueue && t.queued[group] > 0 {
-		t.mu.Unlock()
 		return nil, false
 	}
 	c := t.ensureCounterLocked(accountID)
-	if c.fenced {
-		t.mu.Unlock()
-		return nil, false
-	}
-	if maxActive > 0 && c.active >= maxActive {
-		t.mu.Unlock()
+	if c.fenced || maxActive > 0 && c.active >= maxActive {
 		return nil, false
 	}
 	c.active++
 	claimedGen := c.gen
-	t.mu.Unlock()
 
 	var once sync.Once
 	return func() {
@@ -374,7 +448,9 @@ func (t *PodLoadTracker) PurgeAccount(accountID string) {
 	t.mu.Lock()
 	c := t.ensureCounterLocked(accountID)
 	c.gen++
+	t.speed.forget(accountID)
 	c.active = 0
+	c.wakeups = nil
 	c.fenced = false
 	for id, e := range t.parked {
 		if e.accountID == accountID {
@@ -390,16 +466,18 @@ func (t *PodLoadTracker) PurgeAccount(accountID string) {
 
 // Gateway serves /v1/messages, /v1/chat/completions, /v1/responses, and /v1/models.
 type Gateway struct {
-	Store              *store.Store
-	Guard              *guard.Guard
-	Strategy           scheduler.Strategy
-	SeatsFunc          func(ctx context.Context) ([]scheduler.Seat, error)
-	ModelsFunc         func(ctx context.Context) ([]provider.ModelOption, error)
-	ModelsForGroupFunc func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
-	Forward            Forwarder
-	OnPurgeAccount     func(accountID string)
-	LoadTracker        *PodLoadTracker
-	Traffic            *TrafficMeter
+	history               responseHistory
+	reasoningCarry        reasoningCarry
+	Store                 *store.Store
+	Guard                 *guard.Guard
+	Strategy              scheduler.Strategy
+	SeatsFunc             func(ctx context.Context) ([]scheduler.Seat, error)
+	ModelsFunc            func(ctx context.Context) ([]provider.ModelOption, error)
+	ModelsForGroupFunc    func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
+	Forward               Forwarder
+	OnPurgeAccount        func(accountID string)
+	LoadTracker           *PodLoadTracker
+	Traffic               *TrafficMeter
 	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait             time.Duration // default 30s
 	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
@@ -461,6 +539,10 @@ func (gw *Gateway) RegisterParkedCall(gatewayKeyID, callID, accountID, sessionID
 // RegisterParkedCallWithModel records server-owned (gatewayKeyID, accountID, sessionID, model) ownership
 // for tool_result wakeups (matching Worker's 5m park TTL) plus bounded 30-minute soft account affinity.
 func (gw *Gateway) RegisterParkedCallWithModel(gatewayKeyID, callID, accountID, sessionID, model string, ttl time.Duration) {
+	gw.registerParkedCall(gatewayKeyID, callID, accountID, sessionID, model, "", ttl)
+}
+
+func (gw *Gateway) registerParkedCall(gatewayKeyID, callID, accountID, sessionID, model, round string, ttl time.Duration, proof ...toolProof) {
 	if callID == "" || accountID == "" {
 		return
 	}
@@ -508,23 +590,31 @@ func (gw *Gateway) RegisterParkedCallWithModel(gatewayKeyID, callID, accountID, 
 	if _, exists := gw.callAffinity[callID]; !exists && len(gw.callAffinity) >= maxAffinityRoutes {
 		evictOldestRoute(gw.callAffinity)
 	}
-	gw.parkedCalls[callID] = parkedCallRoute{
+	var signature toolProof
+	if len(proof) > 0 {
+		signature = proof[0]
+	}
+	route := parkedCallRoute{
+		match: signature.digest, position: signature.position,
+		round:        round,
 		gatewayKeyID: gatewayKeyID,
 		accountID:    accountID,
 		sessionID:    sessionID,
 		model:        model,
 		expiresAt:    exp,
 	}
+	route.batch = gw.registerBatchLocked(callID, route)
+	gw.parkedCalls[callID] = route
 	gw.callAffinity[callID] = parkedCallRoute{
+		batch:        route.batch,
 		gatewayKeyID: gatewayKeyID,
 		accountID:    accountID,
 		sessionID:    sessionID,
 		model:        model,
 		expiresAt:    now.Add(30 * time.Minute),
 	}
-	gw.parkedMu.Unlock()
-
 	tr.putParked(callID, accountID, exp)
+	gw.parkedMu.Unlock()
 }
 
 func (gw *Gateway) peekToolCallRoutes(gatewayKeyID, reqModel string, callIDs []string) (stickyPod, stickySession string, isLiveWakeup bool) {
@@ -576,6 +666,10 @@ func (gw *Gateway) peekToolCallRoutes(gatewayKeyID, reqModel string, callIDs []s
 }
 
 func (gw *Gateway) consumeToolCallRoutes(gatewayKeyID string, callIDs []string) {
+	gw.consumeToolBatch(gatewayKeyID, callIDs, nil)
+}
+
+func (gw *Gateway) consumeToolBatch(gatewayKeyID string, callIDs []string, expected *toolBatch) {
 	if len(callIDs) == 0 {
 		return
 	}
@@ -585,7 +679,7 @@ func (gw *Gateway) consumeToolCallRoutes(gatewayKeyID string, callIDs []string) 
 		if gw.parkedCalls == nil {
 			break
 		}
-		if r, exists := gw.parkedCalls[callID]; exists {
+		if r, exists := gw.parkedCalls[callID]; exists && (expected == nil || expected == r.batch) {
 			if r.gatewayKeyID == "" || gatewayKeyID == "" || r.gatewayKeyID == gatewayKeyID {
 				delete(gw.parkedCalls, callID)
 				tr.deleteParked(callID)
@@ -608,7 +702,9 @@ func (gw *Gateway) PurgeAccount(accountID string) {
 	}
 	for id, r := range gw.callAffinity {
 		if r.accountID == accountID {
-			delete(gw.callAffinity, id)
+			// Drop all routing information. Keep only the bounded record of
+			// which calls must be supplied together for a cold replay.
+			gw.callAffinity[id] = parkedCallRoute{gatewayKeyID: r.gatewayKeyID, batch: r.batch, expiresAt: r.expiresAt}
 		}
 	}
 	for id, r := range gw.sessionAffinity {
@@ -911,10 +1007,31 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var history *historyTurn
+	originalBody := inspectable
+	// Compaction can name a previous turn just like a generation. Expand it
+	// before inspection and routing, while the gateway still owns the history.
+	switch r.URL.Path {
+	case "/v1/responses", "/v1/responses/compact", "/responses/compact":
+		scope := historyScope{key: keyRec.ID, group: keyRec.BoundGroupID}
+		if ws, ok := w.(*wsSSEBridgeWriter); ok {
+			scope.socket = ws.socketID
+		}
+		inspectable, history, err = gw.history.prepare(scope, inspectable, false)
+		if err != nil {
+			status, code := historyError(err)
+			writeErr(w, status, "invalid_request_error", code, err.Error())
+			return
+		}
+	}
 	var meta struct {
-		Model string `json:"model"`
+		Stream bool
+		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(inspectable, &meta)
+	if strings.HasSuffix(r.URL.Path, "/responses/compact") {
+		meta.Stream = false
+	}
 	reqID := r.Header.Get("X-Request-Id")
 	if reqID == "" {
 		reqID = r.Header.Get("X-Oneapi-Request-Id")
@@ -961,14 +1078,26 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Strip all untrusted internal routing headers from external clients before server-authoritative assignment.
 	r.Header.Del("X-Apiary-Sticky-Pod")
+	r.Header.Del("X-Apiary-Checkpoint")
 	r.Header.Del("X-Apiary-Session-Id")
 	r.Header.Del("X-Apiary-Run-Mode")
 	r.Header.Del("X-Apiary-Gateway-Key-Id")
 	r.Header.Set("X-Apiary-Gateway-Key-Id", keyRec.ID)
 
-	incomingCallIDs := extractIncomingToolUseIDs(inspectable)
+	if provider.ProtocolForPath(r.URL.Path) == provider.ProtocolChat {
+		inspectable = repairChatBody(inspectable, false)
+	}
+	clientCallIDs := extractIncomingToolUseIDs(inspectable)
+	incomingCallIDs := clientCallIDs
 	stickyPod, stickySession, isToolWakeup := gw.peekToolCallRoutes(keyRec.ID, meta.Model, incomingCallIDs)
 	affKey := hashSessionAffinityKey(keyRec.ID, extractClientSessionHint(r, inspectable))
+	if !isToolWakeup && len(clientCallIDs) > 0 && (!explicitProv || prov == provider.ProviderClaudeCode) {
+		if ids := gw.remapToolIDs(keyRec.ID, affKey, meta.Model, r.URL.Path, inspectable, clientCallIDs); len(ids) > 0 {
+			if pod, sid, live := gw.peekToolCallRoutes(keyRec.ID, meta.Model, ids); live {
+				incomingCallIDs, stickyPod, stickySession, isToolWakeup = ids, pod, sid, true
+			}
+		}
+	}
 	if !isToolWakeup && stickyPod == "" && affKey != "" {
 		stickyPod = gw.peekSessionAffinity(keyRec.ID, affKey)
 	}
@@ -980,8 +1109,48 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
+	preferred := prov
+	reqCtx := scheduler.RequestContext{
+		Provider: prov, RequiredGroupID: keyRec.BoundGroupID, Model: meta.Model,
+		StickyPodID: stickyPod, IsToolWakeup: isToolWakeup, Now: now,
+	}
+	var checkpoint store.CheckpointWriter
+	watchCheckpoint := strings.HasSuffix(r.URL.Path, "/responses/compact")
+	if watchCheckpoint || r.URL.Path == "/v1/responses" {
+		digests, trigger := checkpointInput(inspectable)
+		watchCheckpoint = watchCheckpoint || trigger
+		checkpoint, err = gw.Store.LatestCheckpoint(r.Context(), digests)
+		if err != nil {
+			writeErr(w, 503, "api_error", "checkpoint_lookup_failed", "Could not verify the compaction's original account.")
+			return
+		}
+	}
+	if checkpoint.AccountID != "" && !canReadCheckpoint(checkpoint, seats, reqCtx, keyRec, explicitProv) {
+		var trimmed []byte
+		if !watchCheckpoint && compactionAside(r.Header, inspectable, meta.Model) {
+			trimmed, _ = withoutCompaction(inspectable)
+		}
+		if len(trimmed) == 0 {
+			writeErr(w, 400, "invalid_request_error", "compaction_account_unavailable", "This conversation was compacted natively. The original account is unavailable for the requested model. Resend the full conversation.")
+			return
+		}
+		inspectable, checkpoint = trimmed, store.CheckpointWriter{}
+		if history != nil {
+			// The auxiliary response branches from exactly what it saw.
+			_, history, err = gw.history.prepare(history.scope, inspectable, false)
+			if err != nil {
+				status, code := historyError(err)
+				writeErr(w, status, "invalid_request_error", code, err.Error())
+				return
+			}
+		}
+	}
 	if !explicitProv {
-		prov = resolveBareProvider(prov, meta.Model, keyRec.BoundGroupID, keyRec.AllowedProviders, stickyPod, isToolWakeup, seats, now)
+		if checkpoint.AccountID != "" {
+			prov = checkpoint.Provider
+		} else {
+			prov = resolveBareProvider(prov, meta.Model, keyRec.BoundGroupID, keyRec.AllowedProviders, stickyPod, isToolWakeup, seats, now)
+		}
 		if len(keyRec.AllowedProviders) > 0 && !slices.Contains(keyRec.AllowedProviders, string(prov)) {
 			writeErr(w, http.StatusForbidden, "permission_error", "provider_not_allowed",
 				"Gateway key is not authorized for provider "+string(prov)+".")
@@ -989,6 +1158,17 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A rotated, expired or model-incompatible route cannot authorize
+	// a result-only cold turn. Check the declarations before any new seat
+	// can be claimed, even when the live route has disappeared.
+	var wake *wakeupPart
+	if len(incomingCallIDs) > 0 && (isToolWakeup || prov == provider.ProviderClaudeCode || gw.knownToolBatch(keyRec.ID, incomingCallIDs)) {
+		wake = gw.matchWakeupPart(keyRec.ID, stickyPod, stickySession, incomingCallIDs, clientCallIDs, inspectable)
+		if wake.invalid || !isToolWakeup && !wake.replayable {
+			writeErr(w, 400, "invalid_request_error", "incomplete_tool_results", "Resend the tool call history and all results together.")
+			return
+		}
+	}
 	if ok, retryAfter := gw.acquireKeyConcurrency(keyRec); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "gateway_key_rate_limited",
@@ -997,16 +1177,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	defer gw.releaseKeyConcurrency(keyRec.ID)
 
-	reqCtx := scheduler.RequestContext{
-		Provider:        prov,
-		RequiredGroupID: keyRec.BoundGroupID,
-		Model:           meta.Model,
-		StickyPodID:     stickyPod,
-		IsToolWakeup:    isToolWakeup,
-		Now:             now,
-	}
-
+	reqCtx.RequiredAccountID = checkpoint.AccountID
+	reqCtx.Provider, reqCtx.RequireCatalog = prov, prov != preferred
 	tr := gw.tracker()
+	reqCtx.Drain = &tr.drain
 	qLimit := gw.QueueLimit
 	if qLimit == 0 {
 		qLimit = DefaultQueueLimit
@@ -1020,16 +1194,29 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		claimedSeat    scheduler.Seat
 		claimedRelease func()
 		haveClaim      bool
+		joinedWakeup   bool
 	)
 
 	// 2a. Live Tool-Wakeup Pinning: if stickyPod is online and either free or temporarily at MaxActive,
 	// claim or wait specifically for stickyPod BEFORE ever failing over to another pod (prevents cross-pod session leak & orphan parks).
 	if isToolWakeup && stickyPod != "" {
+		if r.URL.Path == "/v1/responses" {
+			wake.readInput(originalBody)
+		}
 		if stickySeat, found := scheduler.FindSeat(seats, stickyPod); found {
-			if stickySeat.Eligible(reqCtx) {
-				if rel, ok := tr.TryAcquireInGroup(reqCtx.RequiredGroupID, stickySeat.AccountID, stickySeat.MaxActive, true); ok {
-					claimedSeat, claimedRelease, haveClaim = stickySeat, rel, true
+			// Use the same live reservation after waiting. A sibling can join
+			// even when the collector already occupies the last slot.
+			claimWakeup := func(seat scheduler.Seat, req scheduler.RequestContext) func() {
+				seat.ActiveConcurrency = 0 // tryWakeup checks the live counter under lock.
+				if !seat.Eligible(req) {
+					return nil
 				}
+				rel, joined := tr.tryWakeup(seat, stickySession, incomingCallIDs, wake)
+				joinedWakeup = joined
+				return rel
+			}
+			if rel := claimWakeup(stickySeat, reqCtx); rel != nil {
+				claimedSeat, claimedRelease, haveClaim = stickySeat, rel, true
 			}
 			if !haveClaim && gw.QueueLimit >= 0 && (stickySeat.Waitable(reqCtx) || stickySeat.Eligible(reqCtx)) {
 				if !tr.TryEnterQueue(reqCtx.RequiredGroupID, qLimit) {
@@ -1039,9 +1226,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				stickyWait := min(qWait, 10*time.Second)
-				sSeat, sRel, sOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, stickyPod, stickyWait)
+				sSeat, sRel, sOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, claimWakeup, stickyWait)
 				tr.LeaveQueue(reqCtx.RequiredGroupID)
 				if r.Context().Err() != nil {
+					if sRel != nil {
+						sRel()
+					}
 					return
 				}
 				if werr != nil {
@@ -1050,11 +1240,30 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				}
 				if sOK {
 					claimedSeat, claimedRelease, haveClaim = sSeat, sRel, true
+				} else {
+					// The original seat may have gone offline during the wait.
+					seats, err = gw.SeatsFunc(r.Context())
+					if err != nil {
+						writeErr(w, 500, "api_error", "scheduler_error", err.Error())
+						return
+					}
+					reqCtx.Now = time.Now()
 				}
 			}
 		}
-		// If stickyPod went offline or timed out waiting, fall back to cold replay on any healthy seat without leaking stickySession!
 		if !haveClaim {
+			// Capacity, a fence, or a wait timeout does not invalidate a
+			// parked process. Never send a partial batch to a fresh one.
+			original, online := scheduler.FindSeat(seats, stickyPod)
+			if tr.IsFenced(stickyPod) || online && (original.Waitable(reqCtx) || original.Eligible(reqCtx)) {
+				w.Header().Set("Retry-After", "2")
+				writeErr(w, 429, "rate_limit_error", "hive_busy", "The original worker is busy. Retry the tool results shortly.")
+				return
+			}
+			if !wake.replayable {
+				writeErr(w, 400, "invalid_request_error", "incomplete_tool_results", "The original worker is unavailable. Resend full history and all tool results together.")
+				return
+			}
 			isToolWakeup = false
 			stickySession = ""
 			reqCtx.IsToolWakeup = false
@@ -1076,9 +1285,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 					"Gateway wait queue is full; please retry shortly.")
 				return
 			}
-			wSeat, wRel, wOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, "", qWait)
+			wSeat, wRel, wOK, werr := gw.waitForSeatAndAcquire(r.Context(), reqCtx, nil, qWait)
 			tr.LeaveQueue(reqCtx.RequiredGroupID)
 			if r.Context().Err() != nil {
+				if wRel != nil {
+					wRel()
+				}
 				return
 			}
 			if werr != nil {
@@ -1124,11 +1336,20 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	if gw.Traffic != nil {
 		gw.Traffic.RecordRequest(time.Now())
 	}
+	var held *heldStream
+	_, ws := w.(*wsSSEBridgeWriter)
+	_, gemini := w.(*geminiResponseAdapter)
+	if meta.Stream && !ws && !gemini {
+		held = &heldStream{ResponseWriter: w, protocol: provider.ProtocolForPath(r.URL.Path), model: meta.Model}
+		w = held
+		defer held.finish()
+	}
 	tried := make(map[string]bool, 4)
 	busy529Seats := make(map[string]bool, 4)
 	var plainForbiddenSeats []string
 	var patienceDeadline time.Time
 	lastCode := http.StatusServiceUnavailable
+	var retryHeaders map[string]string
 	overloadRounds := 0
 
 	for {
@@ -1138,11 +1359,26 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 
 		var turnIn, turnOut, turnCC, turnCR int64
 		var turnErrCode, turnErrMsg, turnErrRaw string
-		var parkedViaCallback bool
-		turnCtx := withParkedCallback(r.Context(), func(callID, sessionID string) {
+		var parkedViaCallback, keepParked bool
+		var nextRound string
+		position := 0
+		retryHeaders = nil
+		turnCtx := withParkedCallback(r.Context(), func(callID, sessionID string, match ...string) {
 			parkedViaCallback = true
-			gw.RegisterParkedCallWithModel(keyRec.ID, callID, seat.AccountID, sessionID, meta.Model, 5*time.Minute)
+			if nextRound == "" {
+				nextRound = callID
+			}
+			gw.registerParkedCall(keyRec.ID, callID, seat.AccountID, sessionID, meta.Model, nextRound, 5*time.Minute, toolProof{firstNonEmpty(match...), position})
+			position++
 		})
+		if held != nil {
+			turnCtx = context.WithValue(turnCtx, heldStreamKey{}, held)
+		}
+		if checkpoint.AccountID != "" {
+			turnCtx = context.WithValue(turnCtx, checkpointKey{}, true)
+		}
+		turnCtx = gw.withReasoningCarry(turnCtx, seat, keyRec.ID, keyRec.BoundGroupID, affKey)
+		turnCtx = context.WithValue(turnCtx, retryHeadersKey{}, &retryHeaders)
 		turnCtx = withUsageCallback(turnCtx, func(inTok, outTok, ccTok, crTok int64) {
 			turnIn, turnOut, turnCC, turnCR = inTok, outTok, ccTok, crTok
 		})
@@ -1159,6 +1395,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		if isToolWakeup && seat.AccountID == stickyPod && stickySession != "" {
 			turnCtx = withInternalSessionID(turnCtx, stickySession)
+			turnCtx = context.WithValue(turnCtx, wakeupPartKey{}, wake)
+			if joinedWakeup {
+				turnCtx = context.WithValue(turnCtx, joinWakeupKey{}, true)
+			}
+			turnCtx = context.WithValue(turnCtx, keepParkedKey{}, &keepParked)
 			// Also set on r.Header temporarily ONLY when Forward is a custom test mock reading r.Header, cleared immediately after!
 			r.Header.Set("X-Apiary-Session-Id", stickySession)
 		} else {
@@ -1166,15 +1407,75 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 
 		turnStart := time.Now()
-		tw := &telemetryResponseWriter{ResponseWriter: w, startedAt: turnStart}
-		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, tw)
+		dst := w
+		var capture *historyWriter
+		if history != nil || watchCheckpoint {
+			capture = &historyWriter{ResponseWriter: w, turn: history, watchCheckpoint: watchCheckpoint}
+			if history == nil {
+				// store:false still needs the digest. An empty scope prevents
+				// retaining any conversation in the continuation cache.
+				capture.turn = &historyTurn{}
+			}
+			dst = capture
+		}
+		tw := &telemetryResponseWriter{ResponseWriter: dst, startedAt: turnStart, protocol: provider.ProtocolForPath(r.URL.Path)}
+		tw.tail.Model = meta.Model
+		if ws, ok := w.(*wsSSEBridgeWriter); ok {
+			ws.tail.Model = meta.Model
+		}
+		var out http.ResponseWriter = tw
+		if r.URL.Path == "/v1/responses" {
+			out = &publicResponsesWriter{
+				telemetryResponseWriter: tw,
+				allowExtra:              codexClient(r.Header),
+				native:                  seat.Provider.NativeProtocol() == provider.ProtocolResponses,
+			}
+		}
+		code, retryable := gw.Forward(turnCtx, seat, r, inspectable, out)
+		if filter, ok := out.(*publicResponsesWriter); ok && !retryable {
+			filter.finish()
+		}
 		// Honor the actual HTTP status written to the client (e.g. 502 from response translation),
 		// but preserve 499 (client disconnect / cancel) even if SSE headers (200) were already flushed.
 		if code != 499 && tw.statusCode > 0 {
 			code = tw.statusCode
 		}
-		latencyMs := time.Since(turnStart).Milliseconds()
 		errCode, errMsg := tw.extractError(code)
+		terminal := tw.terminal
+		if !retryable && code >= 200 && code < 300 {
+			ws, isWS := w.(*wsSSEBridgeWriter)
+			if isWS {
+				ws.flushTail()
+				terminal = ws.terminal
+				if e := ws.wholeFailed; e != nil {
+					tw.sseStatus, errCode, errMsg = e.Status, e.Code, e.Message
+				}
+			}
+			switch {
+			case r.Context().Err() != nil || isWS && ws.writeErr != nil:
+				code = 499
+			case tw.sseStatus >= 400:
+				// Headers were already sent. Keep the true stream failure
+				// status for the request log and account policy.
+				code = tw.sseStatus
+			case terminal == "" && (isWS || tw.isSSE):
+				code = http.StatusBadGateway
+				errCode, errMsg = "upstream_stream_incomplete", "upstream stream ended before sending a terminal event"
+				// A worker itself may disappear mid-reply. WS finish writes
+				// the failure once, after the turn has been accounted for.
+				if !isWS {
+					_, _ = io.WriteString(w, "\n\n")
+					if tw.protocol == provider.ProtocolResponses {
+						_, _ = io.WriteString(w, "event: response.failed\ndata: "+string(tw.tail.Cut())+"\n\n")
+					} else {
+						c := newIRCollector(tw.protocol, meta.Model, true, w)
+						c.failure = &provider.StreamError{Type: "api_error", Code: errCode, Message: errMsg, Status: code}
+						c.writeFailure(errMsg)
+					}
+				}
+			}
+		}
+		latencyMs := time.Since(turnStart).Milliseconds()
 		if turnErrCode != "" && (errCode == "" || errCode == http.StatusText(code)) {
 			errCode = turnErrCode
 		}
@@ -1184,24 +1485,38 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		// Match Magpie's Canceled semantics: client-initiated disconnects (499) keep status_code=499
 		// in request_logs but do not count as upstream failures in error-rate rollups.
 		isErr := (code >= 400 && code != 499) || errCode != ""
-		ttftMs := tw.ttftMs
-		if isErr || code == 499 {
-			ttftMs = 0
+		if capture != nil && terminal != "response.cancelled" && code != 499 && !isErr && !retryable && r.Context().Err() == nil {
+			if wake == nil || !wake.shared || capture.turn != nil && wake.mergeHistory(tr, capture.turn) {
+				digest := capture.save(&gw.history)
+				gw.recordCheckpoint(r.Context(), digest, seat)
+			}
 		}
-		// Normalize Codex and Grok input_tokens (which include cached_tokens) to non-cached
-		// input tokens so TotalTokens = input + output + cc + cr and CacheHitRate match Claude Code.
-		// Agy's SQLite usage already reports non-cached input tokens separately, so do not subtract turnCR.
-		if (prov == provider.ProviderCodex || prov == provider.ProviderGrok) && turnCR > 0 && turnIn >= turnCR {
-			turnIn -= turnCR
+		ttftMs := tw.ttftMs
+		if isErr || code == 499 || terminal == "response.cancelled" {
+			ttftMs = 0
+		} else if ttftMs > 0 {
+			tokens, window := tw.decodeSample(turnOut, latencyMs)
+			tr.speed.record(seat.AccountID, reqCtx.Model, ttftMs, tokens, window, time.Now())
+		}
+		// OpenAI input includes both cache reads and writes. Claude and
+		// Agy already report newly processed input separately.
+		if seat.Provider == provider.ProviderCodex || seat.Provider == provider.ProviderGrok {
+			turnIn = max(0, turnIn-turnCC-turnCR)
 		}
 		r.Header.Del("X-Apiary-Session-Id")
 		release()
 		// Only consume parked call records once the Worker actually accepted the turn (!retryable && code != 499)
 		// so queue_full, key rate limits, dial errors, or pre-accept cancels preserve the parked route for immediate retry!
-		if !retryable && code != 499 && len(incomingCallIDs) > 0 {
-			gw.consumeToolCallRoutes(keyRec.ID, incomingCallIDs)
+		if !retryable && code != 499 && code != 400 && !keepParked && wake != nil && wake.origin != nil {
+			// A shared response confirms that the worker accepted every
+			// sibling, even if one client disconnected before reading it.
+			consumed := incomingCallIDs
+			if wake.shared {
+				consumed = wake.order
+			}
+			gw.consumeToolBatch(keyRec.ID, consumed, wake.origin)
 		}
-		if !retryable && code >= 200 && code < 400 && affKey != "" {
+		if !retryable && !isErr && code >= 200 && code < 400 && affKey != "" {
 			gw.recordSessionAffinity(keyRec.ID, affKey, seat.AccountID, meta.Model)
 		}
 
@@ -1215,7 +1530,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				sid := strings.TrimSpace(w.Header().Get("X-Apiary-Session-Id"))
 				for _, cid := range strings.Split(rawIDs, ",") {
 					if cid = strings.TrimSpace(cid); cid != "" {
-						gw.RegisterParkedCallWithModel(keyRec.ID, cid, seat.AccountID, sid, meta.Model, 5*time.Minute)
+						if nextRound == "" {
+							nextRound = cid
+						}
+						gw.registerParkedCall(keyRec.ID, cid, seat.AccountID, sid, meta.Model, nextRound, 5*time.Minute)
 					}
 				}
 			}
@@ -1226,7 +1544,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 
 		statusForPolicy := code
 		if isErr && code < 400 {
-			statusForPolicy = classifyStreamFailureStatus(errCode, errMsg)
+			statusForPolicy = tw.sseStatus
+			if statusForPolicy == 0 {
+				statusForPolicy = classifyStreamFailureStatus(errCode, errMsg)
+			}
+		}
+		if gw.Strategy == scheduler.StrategyDrain && (statusForPolicy == http.StatusPaymentRequired ||
+			statusForPolicy == http.StatusTooManyRequests && provider.QuotaFailureStatus(errCode) != 0) {
+			tr.drain.Exhausted(reqCtx, seat.AccountID)
 		}
 		var fClass ForbiddenClass
 		plainForbiddenAlike := false
@@ -1256,7 +1581,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		)
 		canFailover := code != http.StatusBadRequest && retryable && !plainForbiddenAlike && r.Context().Err() == nil
 		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
-		if canFailover && !patienceExpired {
+		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
 			if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
 				reqCtx.Now = time.Now()
 				reqCtx.IsToolWakeup = false
@@ -1389,6 +1714,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	if lastCode < 400 || lastCode == http.StatusUnauthorized || lastCode == http.StatusForbidden {
 		lastCode = http.StatusServiceUnavailable
 	}
+	for k, v := range retryHeaders {
+		w.Header().Set(k, v)
+	}
 	writeErr(w, lastCode, "api_error", "all_hives_unavailable",
 		"All eligible Hive Pods failed or were busy; please retry.")
 }
@@ -1401,6 +1729,59 @@ func pickAndAcquire(
 	fromQueue bool,
 	exclude map[string]bool,
 ) (scheduler.Seat, func(), bool) {
+	if reqCtx.Now.IsZero() {
+		reqCtx.Now = time.Now()
+	}
+	if tr != nil && (strategy == scheduler.StrategySmart || strategy == "") {
+		// Do entitlement, model-family and quota checks outside the lock.
+		// Only the live slot comparison and reservation have to be atomic.
+		pool := provider.ModelPool(reqCtx.Provider, reqCtx.Model)
+		eligible := make([]int, 0, len(seats))
+		for i, s := range seats {
+			if exclude[s.AccountID] {
+				continue
+			}
+			s.ActiveConcurrency = 0
+			if s.Eligible(reqCtx) {
+				eligible = append(eligible, i)
+			}
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		var best scheduler.Seat
+		found := false
+		for _, i := range eligible {
+			s := seats[i].ForPool(pool)
+			if c := tr.counters[s.AccountID]; c != nil {
+				if c.fenced {
+					continue
+				}
+				s.ActiveConcurrency = c.active
+			}
+			if s.MaxActive > 0 && s.ActiveConcurrency >= s.MaxActive {
+				continue
+			}
+			if reqCtx.StickyPodID != "" && reqCtx.StickyPodID == s.AccountID {
+				best, found = s, true
+				break
+			}
+			if !found || scheduler.CompareSmart(s, best, reqCtx.Now) < 0 {
+				best, found = s, true
+			}
+		}
+		if found {
+			if rel, ok := tr.tryAcquireInGroupLocked(reqCtx.RequiredGroupID, best.AccountID, best.MaxActive, fromQueue); ok {
+				return best, rel, true
+			}
+		}
+		return scheduler.Seat{}, nil, false
+	}
+	if tr != nil && strategy == scheduler.StrategyFastest {
+		seats = slices.Clone(seats)
+		seats = slices.DeleteFunc(seats, func(s scheduler.Seat) bool { return exclude[s.AccountID] })
+		tr.speed.apply(seats, reqCtx.Model, reqCtx.Now)
+		reqCtx.Probes = &tr.speed.probes
+	}
 	candidates := scheduler.Pick(seats, reqCtx, strategy)
 	for _, s := range candidates {
 		if exclude != nil && exclude[s.AccountID] {
@@ -1457,7 +1838,7 @@ func pickOverloadRetrySeatAndAcquire(
 func (gw *Gateway) waitForSeatAndAcquire(
 	ctx context.Context,
 	reqCtx scheduler.RequestContext,
-	onlyAccountID string,
+	claimWakeup func(scheduler.Seat, scheduler.RequestContext) func(),
 	maxWait time.Duration,
 ) (scheduler.Seat, func(), bool, error) {
 	tr := gw.tracker()
@@ -1473,15 +1854,17 @@ func (gw *Gateway) waitForSeatAndAcquire(
 		if err != nil {
 			return scheduler.Seat{}, nil, false, err
 		}
-		if onlyAccountID != "" {
-			if target, found := scheduler.FindSeat(seats, onlyAccountID); found {
-				seats = []scheduler.Seat{target}
-			} else {
+		reqCtx.Now = time.Now()
+		if claimWakeup != nil {
+			target, found := scheduler.FindSeat(seats, reqCtx.StickyPodID)
+			if !found {
 				return scheduler.Seat{}, nil, false, nil
 			}
-		}
-		reqCtx.Now = time.Now()
-		if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, true, nil); ok {
+			if rel := claimWakeup(target, reqCtx); rel != nil {
+				return target, rel, true, nil
+			}
+			seats = []scheduler.Seat{target}
+		} else if seat, rel, ok := pickAndAcquire(seats, reqCtx, gw.Strategy, tr, true, nil); ok {
 			return seat, rel, true, nil
 		}
 		_, hasShortCD := scheduler.HasShortCooldownSeat(seats, reqCtx, 10*time.Second)
@@ -1515,38 +1898,40 @@ func extractIncomingToolUseIDs(body []byte) []string {
 	var ids []string
 
 	// Extract ALL trailing `role: "tool"` messages after the last assistant message (no -4 truncation)
-	// or Anthropic `tool_result` blocks from the final `role: "user"` message.
+	// or Anthropic tool_result blocks from the trailing user messages.
 	for i := len(parsed.Messages) - 1; i >= 0; i-- {
 		m := parsed.Messages[i]
 		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
+			continue
+		}
 		if role == "tool" && strings.TrimSpace(m.ToolCallID) != "" {
 			ids = append(ids, strings.TrimSpace(m.ToolCallID))
 			continue
 		}
-		if role == "user" && i == len(parsed.Messages)-1 {
+		if role == "user" {
 			if arr, ok := m.Content.([]any); ok {
-				for _, item := range arr {
+				for _, item := range slices.Backward(arr) {
 					if em, ok := item.(map[string]any); ok {
 						if typ, _ := em["type"].(string); strings.EqualFold(typ, "tool_result") {
 							if id, _ := em["tool_use_id"].(string); strings.TrimSpace(id) != "" {
-								ids = append(ids, strings.TrimSpace(id))
+								ids = append(ids, rawMessagesCallID(strings.TrimSpace(id)))
 							}
 						}
 					}
 				}
 			}
-			// If a trailing user message carries multimodal tool-result attachments (e.g. Gemini
-			// functionResponse.parts) right after role="tool" messages, keep scanning those tool IDs.
-			if len(ids) == 0 && i > 0 && strings.EqualFold(strings.TrimSpace(parsed.Messages[i-1].Role), "tool") {
-				continue
-			}
+			continue
 		}
 		break
 	}
 	slices.Reverse(ids)
 
-	// OpenAI /v1/responses: ONLY extract trailing `function_call_output` items from the current turn.
+	// Responses permits follow-up user content after the current tool outputs.
 	if len(parsed.Messages) == 0 {
+		if single, ok := parsed.Input.(map[string]any); ok {
+			parsed.Input = []any{single}
+		}
 		if arr, ok := parsed.Input.([]any); ok {
 			var respIDs []string
 			for i := len(arr) - 1; i >= 0; i-- {
@@ -1554,7 +1939,10 @@ func extractIncomingToolUseIDs(body []byte) []string {
 				if !ok {
 					break
 				}
-				if typ, _ := em["type"].(string); typ == "function_call_output" {
+				if em["role"] == "system" || em["role"] == "developer" || em["role"] == "user" || em["type"] == "input_text" || em["type"] == "input_image" || em["type"] == "input_file" {
+					continue
+				}
+				if typ, _ := em["type"].(string); typ == "function_call_output" || typ == "custom_tool_call_output" || typ == "tool_search_output" {
 					if id, _ := em["call_id"].(string); strings.TrimSpace(id) != "" {
 						respIDs = append(respIDs, strings.TrimSpace(id))
 					}
@@ -1594,6 +1982,7 @@ func resolveBareProvider(
 	}
 	probeFor := func(p provider.ProviderName) scheduler.RequestContext {
 		return scheduler.RequestContext{
+			RequireCatalog:  p != preferred,
 			Provider:        p,
 			RequiredGroupID: groupID,
 			Model:           model,

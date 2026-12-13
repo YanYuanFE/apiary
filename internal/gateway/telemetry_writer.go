@@ -6,22 +6,33 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
-const maxSSELineBuf = 8192
+// Terminal Responses frames can contain the entire output. A split frame
+// must not be classified as a cut merely because the first chunk was small.
+const maxSSELineBuf = 32 << 20
 
 type telemetryResponseWriter struct {
+	protocol provider.Protocol
+	tail     provider.ResponseTail
 	http.ResponseWriter
-	startedAt  time.Time
-	statusCode int
-	gotFirst   bool
-	ttftMs     int64
-	isSSE      bool
-	checkedSSE bool
-	errBuf     bytes.Buffer
-	sseLineBuf []byte
-	sseErrCode string
-	sseErrMsg  string
+	startedAt                                               time.Time
+	statusCode                                              int
+	gotFirst                                                bool
+	firstText, firstReasoning, lastContent, reasoningTokens int64
+	ttftMs                                                  int64
+	isSSE                                                   bool
+	checkedSSE                                              bool
+	errBuf                                                  bytes.Buffer
+	sseLineBuf                                              []byte
+	sseEvent                                                string
+	sseData                                                 []byte
+	terminal                                                string
+	sseStatus                                               int
+	sseErrCode                                              string
+	sseErrMsg                                               string
 }
 
 func (w *telemetryResponseWriter) WriteHeader(code int) {
@@ -73,20 +84,25 @@ func (w *telemetryResponseWriter) Write(p []byte) (int, error) {
 		if len(p) > 0 {
 			w.feedSSE(p)
 		}
-	} else if !w.gotFirst && len(bytes.TrimSpace(p)) > 0 {
-		w.recordTTFT()
 	}
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *telemetryResponseWriter) recordTTFT() {
-	if w.gotFirst || w.statusCode >= 400 {
-		return
+func (w *telemetryResponseWriter) recordContent(reasoning bool) {
+	at := max(int64(1), time.Since(w.startedAt).Milliseconds())
+	if !w.gotFirst {
+		w.gotFirst = true
+		w.ttftMs = at
 	}
-	w.gotFirst = true
-	w.ttftMs = time.Since(w.startedAt).Milliseconds()
-	if w.ttftMs < 1 {
-		w.ttftMs = 1
+	if reasoning {
+		if w.firstReasoning == 0 {
+			w.firstReasoning = at
+		}
+	} else {
+		if w.firstText == 0 {
+			w.firstText = at
+		}
+		w.lastContent = at
 	}
 }
 
@@ -134,55 +150,141 @@ func (w *telemetryResponseWriter) feedSSE(chunk []byte) {
 
 func (w *telemetryResponseWriter) inspectSSELine(line []byte) {
 	line = bytes.TrimSpace(line)
-	if len(line) == 0 || line[0] == ':' {
-		// Ignore blank separators and SSE comments/keepalive heartbeats.
-		return
-	}
-	if !bytes.HasPrefix(line, []byte("data:")) {
-		return
-	}
-	payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-		return
-	}
-	if w.sseErrCode == "" && payload[0] == '{' && (bytes.Contains(payload, []byte(`"response.failed"`)) || bytes.Contains(payload, []byte(`"error"`))) {
-		var env struct {
-			Type  string `json:"type"`
-			Error *struct {
-				Code    string `json:"code"`
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
-			Response *struct {
-				Error *struct {
-					Code    string `json:"code"`
-					Type    string `json:"type"`
-					Message string `json:"message"`
-				} `json:"error"`
-			} `json:"response"`
+	if len(line) == 0 {
+		if len(w.sseData) > 0 {
+			w.inspectEvent(w.sseData)
 		}
-		if json.Unmarshal(payload, &env) == nil {
-			if env.Type == "response.failed" && env.Response != nil && env.Response.Error != nil {
-				w.sseErrCode = firstErrField(env.Response.Error.Code, env.Response.Error.Type, "response_failed")
-				w.sseErrMsg = strings.TrimSpace(env.Response.Error.Message)
-				return
-			}
-			if (env.Type == "" || env.Type == "error") && env.Error != nil {
-				w.sseErrCode = firstErrField(env.Error.Code, env.Error.Type, "stream_error")
-				w.sseErrMsg = strings.TrimSpace(env.Error.Message)
-				return
+		w.sseEvent = ""
+		w.sseData = nil
+		return
+	}
+	if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		w.sseEvent = string(bytes.TrimSpace(name))
+		return
+	}
+	data, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok || w.sseErrCode != "" || w.terminal != "" && w.protocol != provider.ProtocolChat {
+		return
+	}
+	payload := bytes.TrimSpace(data)
+	if w.protocol == provider.ProtocolChat && bytes.Equal(payload, []byte("[DONE]")) {
+		w.terminal = "[DONE]"
+		return
+	}
+	if len(w.sseData) > 0 {
+		if len(w.sseData)+len(payload) < maxSSELineBuf {
+			w.sseData = append(w.sseData, '\n')
+			w.sseData = append(w.sseData, payload...)
+		}
+		return
+	}
+	if len(payload) == 0 || payload[0] != '{' {
+		return
+	}
+	// Single-line events can be timed immediately. Multi-line JSON is
+	// assembled until its blank separator or EOF.
+	if !w.inspectEvent(payload) && len(payload) <= maxSSELineBuf {
+		w.sseData = append([]byte(nil), payload...)
+	}
+}
+
+func (w *telemetryResponseWriter) inspectEvent(payload []byte) bool {
+	type usage struct {
+		Output struct {
+			Reasoning int64 `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
+		Completion struct {
+			Reasoning int64 `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	}
+	var ev struct {
+		Sequence *int64 `json:"sequence_number"`
+		Usage    usage
+		Type     string
+		Error    json.RawMessage
+		Delta    json.RawMessage
+		Response struct {
+			provider.ResponseIdentity
+			Status string
+			Error  json.RawMessage
+			Usage  usage
+		}
+		Item    struct{ Type string }
+		Block   struct{ Type, Text, Thinking string } `json:"content_block"`
+		Choices []struct {
+			Finish string `json:"finish_reason"`
+			Delta  struct {
+				Content, Reasoning string
+				ReasoningContent   string            `json:"reasoning_content"`
+				Tools              []json.RawMessage `json:"tool_calls"`
 			}
 		}
 	}
-	if !w.gotFirst && w.sseErrCode == "" {
-		w.recordTTFT()
+	if ok, _ := decodeSSEPayload(payload, w.sseEvent, &ev, &ev.Type); !ok {
+		return false
 	}
+	if strings.HasPrefix(ev.Type, "response.") {
+		w.tail.Observe(ev.Sequence, ev.Response.ResponseIdentity)
+	}
+	if provider.ResponseTerminal(ev.Type) || ev.Type == "message_stop" && w.protocol == provider.ProtocolMessages {
+		w.terminal = ev.Type
+	}
+	if provider.StreamFailed(ev.Type, ev.Error, ev.Response.Status, ev.Response.Error) {
+		e := provider.DecodeStreamError(payload)
+		w.sseStatus, w.sseErrCode, w.sseErrMsg = e.Status, e.Code, e.Message
+		return true
+	}
+	w.reasoningTokens = max(w.reasoningTokens, ev.Response.Usage.Output.Reasoning, ev.Usage.Completion.Reasoning)
+	for _, ch := range ev.Choices {
+		if ch.Finish != "" && w.protocol == provider.ProtocolChat {
+			w.terminal = "finish_reason"
+		}
+		if ch.Finish == "error" {
+			w.sseStatus, w.sseErrCode, w.sseErrMsg = 502, "upstream_stream_failed", "Upstream chat ended with an error"
+			return true
+		}
+	}
+	// Do not time headers, role-only chunks, metadata, or buffered JSON.
+	switch ev.Type {
+	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.refusal.delta":
+		if len(ev.Delta) > 2 && ev.Delta[0] == '"' {
+			w.recordContent(strings.HasPrefix(ev.Type, "response.reasoning"))
+		}
+	case "response.output_item.added":
+		if ev.Item.Type == "function_call" || ev.Item.Type == "custom_tool_call" || ev.Item.Type == "tool_search_call" {
+			w.recordContent(false)
+		}
+	case "content_block_start":
+		if ev.Block.Type == "tool_use" || ev.Block.Text != "" || ev.Block.Thinking != "" {
+			w.recordContent(ev.Block.Thinking != "")
+		}
+	case "content_block_delta":
+		var delta struct {
+			Text, Thinking string
+			Input          string `json:"partial_json"`
+		}
+		if json.Unmarshal(ev.Delta, &delta) == nil && (delta.Text != "" || delta.Thinking != "" || delta.Input != "") {
+			w.recordContent(delta.Thinking != "")
+		}
+	default:
+		for _, choice := range ev.Choices {
+			d := choice.Delta
+			if d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" || len(d.Tools) > 0 {
+				w.recordContent(d.Content == "" && len(d.Tools) == 0)
+				break
+			}
+		}
+	}
+	return true
 }
 
 func (w *telemetryResponseWriter) extractError(finalCode int) (string, string) {
 	if w.isSSE && w.sseErrCode == "" && len(w.sseLineBuf) > 0 {
 		w.inspectSSELine(w.sseLineBuf)
 		w.sseLineBuf = nil
+	}
+	if len(w.sseData) > 0 {
+		w.inspectSSELine(nil)
 	}
 	if w.sseErrCode != "" || w.sseErrMsg != "" {
 		return w.sseErrCode, w.sseErrMsg
@@ -231,4 +333,27 @@ func firstErrField(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+const streamQuietLimit = 30 * time.Minute
+
+func quietStreamError() *provider.StreamError {
+	return &provider.StreamError{Type: "api_error", Code: "upstream_timeout", Status: http.StatusGatewayTimeout, Message: "The upstream sent no events for 30 minutes"}
+}
+
+// The stream is already committed. Finish it in its own protocol, retaining
+// the response identity and the last sequence number observed on the wire.
+func (w *telemetryResponseWriter) endQuietStream() {
+	if w.terminal != "" || w.sseStatus >= 400 {
+		return
+	}
+	e := quietStreamError()
+	if w.protocol == provider.ProtocolResponses {
+		_, _ = w.Write(append(append([]byte("event: response.failed\ndata: "), w.tail.FailureEvent(*e)...), '\n', '\n'))
+		w.Flush()
+		return
+	}
+	c := newIRCollector(w.protocol, "", true, w)
+	c.failure = e
+	c.writeFailure(e.Message)
 }

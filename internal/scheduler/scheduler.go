@@ -38,6 +38,7 @@ type Seat struct {
 	Reset5hAt         time.Time
 	Reset7dAt         time.Time
 	FamilyCooldowns   map[string]time.Time // model family -> speculative cooldown until
+	PoolQuotas        map[string]provider.PoolQuota
 	ExhaustedPools    map[string]time.Time // model pool -> hard quota exhaustion reset until (never speculatively probed)
 	AllowedModels     []string             // empty = serves all entitled models; non-empty = explicit allowlist
 	ExtraModels       []string             // gated/extra models offered by this account's .claude.json / catalog
@@ -46,6 +47,7 @@ type Seat struct {
 	RestingUntil      time.Time
 	CooldownUntil     time.Time
 	TTFTMs            float64
+	TokensPerSecond   float64
 	Weight            int
 	ExtraUsageEnabled bool
 	LastUsedAt        time.Time
@@ -53,12 +55,16 @@ type Seat struct {
 
 // RequestContext describes a single incoming API turn for routing.
 type RequestContext struct {
-	Provider        provider.ProviderName
-	RequiredGroupID string // when non-empty, strictly restricts eligibility (including wakeups) to matching Seat.GroupID
-	Model           string
-	StickyPodID     string
-	IsToolWakeup    bool // true when carrying tool_result for a parked MCP call
-	Now             time.Time
+	Drain             *DrainState
+	Probes            *SpeedProbes
+	Provider          provider.ProviderName
+	RequireCatalog    bool   // bare model resolved to a different provider
+	RequiredAccountID string // strict writer affinity for native compaction, including on retries
+	RequiredGroupID   string // when non-empty, strictly restricts eligibility (including wakeups) to matching Seat.GroupID
+	Model             string
+	StickyPodID       string
+	IsToolWakeup      bool // true when carrying tool_result for a parked MCP call
+	Now               time.Time
 }
 
 // IsFamilyBlocked reports whether the seat is currently cooled down for the target model family.
@@ -80,7 +86,7 @@ func (s Seat) Eligible(req RequestContext) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if s.Provider != req.Provider || s.NoEgress {
+	if s.Provider != req.Provider || s.NoEgress || req.RequiredAccountID != "" && s.AccountID != req.RequiredAccountID {
 		return false
 	}
 	// Strict group isolation in both directions: bound keys only use their group's hives and
@@ -122,8 +128,16 @@ func (s Seat) Eligible(req RequestContext) bool {
 		if !provider.AccountServesClaudeModel(s.AllowedModels, s.ExtraModels, s.DeniedModels, s.KnownGatedModels, effectiveModel) {
 			return false
 		}
-	} else if !provider.AccountServesModel(s.AllowedModels, s.DeniedModels, effectiveModel) {
-		return false
+	} else {
+		if !provider.AccountServesModel(s.AllowedModels, s.DeniedModels, effectiveModel) {
+			return false
+		}
+		// No allowlist means all models of this provider, never every other provider's models.
+		if req.RequireCatalog && len(s.AllowedModels) == 0 && !slices.ContainsFunc(provider.BuiltinModels(s.Provider), func(m provider.ModelOption) bool {
+			return provider.MatchModelRule(m.ID, effectiveModel)
+		}) {
+			return false
+		}
 	}
 	if s.RestingUntil.After(now) {
 		return false
@@ -132,15 +146,28 @@ func (s Seat) Eligible(req RequestContext) bool {
 	if s.IsFamilyBlocked(pool, now) {
 		return false
 	}
-	if pool != "" && s.ExhaustedPools != nil {
-		if until, ok := s.ExhaustedPools[pool]; ok && until.After(now) {
-			return false
-		}
-	}
-	if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {
+	if s.quotaExhausted(pool, now) {
 		return false
 	}
 	return true
+}
+
+// ForPool returns a copy with model-specific utilization for ranking.
+func (s Seat) ForPool(pool string) Seat {
+	if len(s.PoolQuotas) > 0 && pool != "" {
+		q := s.PoolQuotas[pool]
+		s.Quota5hUsedPct, s.Quota7dUsedPct = q.Used5h, q.Used7d
+		s.Reset5hAt, s.Reset7dAt = q.Reset5h, q.Reset7d
+	}
+	return s
+}
+
+func (s Seat) quotaExhausted(pool string, now time.Time) bool {
+	if pool != "" && s.ExhaustedPools[pool].After(now) {
+		return true
+	}
+	s = s.ForPool(pool)
+	return !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now))
 }
 
 // quotaWindowExhausted treats a >=100% window as blocking only while its reset time is unknown (zero)
@@ -252,6 +279,23 @@ func HasShortCooldownSeat(seats []Seat, req RequestContext, maxCooldown time.Dur
 	return soonest, found
 }
 
+// CanServe checks hard routing constraints without short-lived capacity,
+// cooldown or quota limits. A busy writer still owns its compaction.
+func (s Seat) CanServe(req RequestContext) bool {
+	if s.Status == hive.StatusCooldown || s.Status == hive.StatusResting {
+		s.Status = hive.StatusReady
+	}
+	s.ActiveConcurrency = 0
+	s.CooldownUntil = time.Time{}
+	s.RestingUntil = time.Time{}
+	s.FamilyCooldowns = nil
+	s.ExhaustedPools = nil
+	s.PoolQuotas = nil
+	s.Quota5hUsedPct = 0
+	s.Quota7dUsedPct = 0
+	return s.Eligible(req)
+}
+
 // DiagnoseUnavailable explains why no seat was eligible for req, helping operators distinguish
 // concurrency saturation, cooldowns, quota exhaustion, model mismatch, and missing READY seats.
 func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
@@ -271,7 +315,7 @@ func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
 	)
 	pool := provider.ModelPool(req.Provider, strings.TrimSpace(req.Model))
 	for _, s := range seats {
-		if s.GroupID != req.RequiredGroupID {
+		if s.GroupID != req.RequiredGroupID || req.RequiredAccountID != "" && s.AccountID != req.RequiredAccountID {
 			continue
 		}
 		if req.Provider != "" && s.Provider != req.Provider {
@@ -282,26 +326,11 @@ func DiagnoseUnavailable(seats []Seat, req RequestContext) string {
 			continue
 		}
 		readyMatched++
-		modelCheck := s
-		modelCheck.Status = hive.StatusReady
-		modelCheck.ActiveConcurrency = 0
-		modelCheck.CooldownUntil = time.Time{}
-		modelCheck.RestingUntil = time.Time{}
-		modelCheck.FamilyCooldowns = nil
-		modelCheck.ExhaustedPools = nil
-		modelCheck.Quota5hUsedPct = 0
-		modelCheck.Quota7dUsedPct = 0
-		if !modelCheck.Eligible(req) {
+		if !s.CanServe(req) {
 			continue
 		}
 		modelMatched++
-		if pool != "" && s.ExhaustedPools != nil {
-			if until, ok := s.ExhaustedPools[pool]; ok && until.After(now) {
-				quotaCount++
-				continue
-			}
-		}
-		if !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now)) {
+		if s.quotaExhausted(pool, now) {
 			quotaCount++
 			continue
 		}
@@ -352,8 +381,12 @@ func FindSeat(seats []Seat, accountID string) (Seat, bool) {
 
 // Pace returns remaining weekly quota per hour until weekly reset.
 func (s Seat) Pace(now time.Time) float64 {
+	if !s.Reset7dAt.IsZero() && !s.Reset7dAt.After(now) {
+		// A reading from the previous window no longer describes this week.
+		return 100.0 / 168
+	}
 	left := max(0.0, 100.0-s.Quota7dUsedPct)
-	if s.Reset7dAt.IsZero() || !s.Reset7dAt.After(now) {
+	if s.Reset7dAt.IsZero() {
 		return left / 168.0
 	}
 	hours := s.Reset7dAt.Sub(now).Hours()
@@ -372,9 +405,14 @@ func Pick(seats []Seat, req RequestContext, strategy Strategy) []Seat {
 	}
 	req.Now = now
 
+	if strategy == StrategyDrain {
+		seats = req.Drain.order(seats, req)
+	}
 	var eligible []Seat
 	var sticky *Seat
+	pool := provider.ModelPool(req.Provider, req.Model)
 	for _, s := range seats {
+		s = s.ForPool(pool)
 		if !s.Eligible(req) {
 			continue
 		}
@@ -386,51 +424,31 @@ func Pick(seats []Seat, req RequestContext, strategy Strategy) []Seat {
 		eligible = append(eligible, s)
 	}
 
-	slices.SortStableFunc(eligible, func(a, b Seat) int {
-		switch strategy {
-		case StrategyDrain:
-			// Prefer higher used quota (burn one down before moving on for cache locality).
-			if c := cmp.Compare(b.Quota5hUsedPct, a.Quota5hUsedPct); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
-		case StrategyPace:
-			if c := cmp.Compare(b.Pace(now), a.Pace(now)); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
-		case StrategyLeastUsed:
-			if c := cmp.Compare(a.Quota7dUsedPct, b.Quota7dUsedPct); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Quota5hUsedPct, b.Quota5hUsedPct)
-		case StrategyFastest:
-			ta, tb := a.TTFTMs, b.TTFTMs
-			if ta <= 0 {
-				ta = 1e9
-			}
-			if tb <= 0 {
-				tb = 1e9
-			}
-			if c := cmp.Compare(ta, tb); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
-		default: // StrategySmart: expiring-soon quota first, then pace, then lower concurrency.
-			aSoon := !a.Reset7dAt.IsZero() && a.Reset7dAt.Sub(now) <= 24*time.Hour && a.Quota7dUsedPct < 100
-			bSoon := !b.Reset7dAt.IsZero() && b.Reset7dAt.Sub(now) <= 24*time.Hour && b.Quota7dUsedPct < 100
-			if aSoon != bSoon {
-				if aSoon {
-					return -1
-				}
-				return 1
-			}
-			if c := cmp.Compare(b.Pace(now), a.Pace(now)); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+	if strategy == StrategyFastest {
+		if sticky == nil {
+			req.StickyPodID = ""
 		}
-	})
+		eligible = rankBySpeed(eligible, req)
+	} else {
+		slices.SortStableFunc(eligible, func(a, b Seat) int {
+			switch strategy {
+			case StrategyDrain:
+				return 0
+			case StrategyPace:
+				if c := cmp.Compare(b.Pace(now), a.Pace(now)); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.ActiveConcurrency, b.ActiveConcurrency)
+			case StrategyLeastUsed:
+				if c := cmp.Compare(a.Quota7dUsedPct, b.Quota7dUsedPct); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.Quota5hUsedPct, b.Quota5hUsedPct)
+			default:
+				return CompareSmart(a, b, now)
+			}
+		})
+	}
 
 	if sticky != nil {
 		return append([]Seat{*sticky}, eligible...)

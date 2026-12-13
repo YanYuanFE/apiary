@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestAgyQuotaVsTransientLimit(t *testing.T) {
+	for _, tc := range []struct{ notice, code string }{
+		{"Individual quota reached. Resets in 2h.", "agy_quota_reached"},
+		{"RESOURCE_EXHAUSTED (code 429): AI credits balance is too low", "agy_credits_low"},
+		{"RESOURCE_EXHAUSTED (code 429): Too many requests", "agy_rate_limited"},
+		{"HTTP 429: rate limit, retry after 10s", "agy_rate_limited"},
+		{"Quota exceeded for requests per minute", "agy_rate_limited"},
+		{"MODEL_CAPACITY_EXHAUSTED", "agy_rate_limited"},
+	} {
+		got := detectAgyScreenNotice("⚠ " + tc.notice)
+		if got == nil || got.Status != 429 || got.ErrCode != tc.code {
+			t.Errorf("%q: got %+v, want 429 %s", tc.notice, got, tc.code)
+		}
+	}
+}
+
 func TestDetectAgyScreenNotice(t *testing.T) {
 	// 1. Third-party quota reached with wrapped lines & Resets in duration.
 	screen := "\x1b[33m⚠ agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429):\n" +

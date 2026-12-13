@@ -2,6 +2,8 @@ package codexbridge
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -17,18 +19,18 @@ func sanitizeCodexTools(tools []any) []any {
 			continue
 		}
 		typ, _ := tm["type"].(string)
-		if typ == "function" {
-			if params, ok := tm["parameters"].(map[string]any); ok {
-				tm["parameters"] = sanitizeTopLevelSchema(params)
-			} else if fn, ok := tm["function"].(map[string]any); ok {
-				if params, ok := fn["parameters"].(map[string]any); ok {
-					fn["parameters"] = sanitizeTopLevelSchema(params)
-				} else {
-					fn["parameters"] = map[string]any{"type": "object", "properties": map[string]any{}}
-				}
-			} else {
-				tm["parameters"] = map[string]any{"type": "object", "properties": map[string]any{}}
+		switch typ {
+		case "namespace":
+			if nested, ok := tm["tools"].([]any); ok {
+				tm["tools"] = sanitizeCodexTools(nested)
 			}
+		case "function":
+			if fn, ok := tm["function"].(map[string]any); ok && tm["parameters"] == nil {
+				tm = fn
+			}
+			params, _ := tm["parameters"].(map[string]any)
+			codexStrict(tm, params)
+			tm["parameters"] = sanitizeTopLevelSchema(params)
 		}
 	}
 	return filtered
@@ -119,118 +121,77 @@ func stripMetaSchemaKeys(v any) {
 	}
 }
 
-// sanitizeCodexInputCalls repairs broken function_call / function_call_output chains in Responses
-// input lists (dropping orphaned outputs with no preceding call and synthesizing an interrupted
-// output for dangling calls) to prevent ChatGPT backend 400 "No tool call found" rejections.
+// A store=false request has no upstream item references. Only standalone
+// notices retain item IDs. call_id is a distinct, paired identifier.
 func sanitizeCodexInputCalls(items []any) []any {
-	if len(items) == 0 {
-		return items
-	}
-	seenCalls := make(map[string]bool)
-	answeredCalls := make(map[string]bool)
-	for _, raw := range items {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
+	calls := make(map[string]string)
+	for _, v := range items {
+		it, _ := v.(map[string]any)
+		id, _ := it["call_id"].(string)
+		if len(id) > 64 {
+			sum := sha256.Sum256([]byte(strings.TrimSpace(id)))
+			id = hex.EncodeToString(sum[:])
+			it["call_id"] = id
 		}
-		typ, _ := m["type"].(string)
-		// Drop item_reference entries and strip server-side rs_/msg_ IDs that ChatGPT's
-		// store=false backend rejects with 404 "Item with id '...' not found".
-		if typ == "item_reference" {
-			continue
-		}
-		if id, ok := m["id"].(string); ok {
-			if strings.HasPrefix(id, "rs_") || strings.HasPrefix(id, "msg_") || strings.HasPrefix(id, "fc_") {
-				delete(m, "id")
-			}
-		}
-		cid, _ := m["call_id"].(string)
-		cid = strings.TrimSpace(cid)
-		switch typ {
-		case "function_call":
-			if cid != "" {
-				seenCalls[cid] = true
-			}
-			if _, ok := m["arguments"].(string); !ok {
-				m["arguments"] = "{}"
-			}
-		case "function_call_output":
-			if cid != "" && seenCalls[cid] {
-				answeredCalls[cid] = true
-			}
-			if _, ok := m["output"]; !ok || m["output"] == nil {
-				m["output"] = ""
+		switch kind, _ := it["type"].(string); kind {
+		case "function_call", "local_shell_call", "custom_tool_call":
+			if id != "" {
+				calls[strings.TrimSpace(id)] = kind + "_output"
 			}
 		}
 	}
-
 	out := make([]any, 0, len(items))
-	emittedCalls := make(map[string]bool)
-	var danglingOrder []string
-	for _, raw := range items {
-		m, ok := raw.(map[string]any)
+	for _, v := range items {
+		it, ok := v.(map[string]any)
 		if !ok {
-			out = append(out, raw)
+			out = append(out, v)
 			continue
 		}
-		typ, _ := m["type"].(string)
-		// Drop item_reference entries and strip server-side rs_/msg_ IDs that ChatGPT's
-		// store=false backend rejects with 404 "Item with id '...' not found".
-		if typ == "item_reference" {
+		kind, _ := it["type"].(string)
+		if kind == "item_reference" {
 			continue
 		}
-		if id, ok := m["id"].(string); ok {
-			if strings.HasPrefix(id, "rs_") || strings.HasPrefix(id, "msg_") || strings.HasPrefix(id, "fc_") {
-				delete(m, "id")
+		id, _ := it["call_id"].(string)
+		id = strings.TrimSpace(id)
+		if id == "" && (kind == "function_call_output" || kind == "custom_tool_call_output") {
+			out = append(out, it)
+			continue
+		}
+		delete(it, "id")
+		switch kind {
+		case "", "message", "reasoning":
+			delete(it, "status")
+			if it["role"] == "system" {
+				it["role"] = "developer"
+			}
+		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+			expected := calls[id]
+			if expected != kind && !(kind == "function_call_output" && expected == "local_shell_call_output") {
+				name, _ := it["name"].(string)
+				if name == "" {
+					name = "tool"
+				}
+				if id == "" {
+					id = "unknown"
+				}
+				text, ok := it["output"].(string)
+				if !ok {
+					b, _ := json.Marshal(it["output"])
+					text = string(b)
+				}
+				if len(text) > 16000 {
+					text = strings.ToValidUTF8(text[:16000], "") + "\\n...[truncated]"
+				}
+				it = map[string]any{"type": "message", "role": "assistant", "content": "[Previous " + name + " result; call_id=" + id + "]: " + text}
 			}
 		}
-		cid, _ := m["call_id"].(string)
-		cid = strings.TrimSpace(cid)
-		switch typ {
-		case "function_call":
-			if cid != "" {
-				emittedCalls[cid] = true
-				if !answeredCalls[cid] && !slices.Contains(danglingOrder, cid) {
-					danglingOrder = append(danglingOrder, cid)
-				}
-			}
-			out = append(out, m)
-		case "function_call_output":
-			if cid == "" || !emittedCalls[cid] {
-				// Drop orphaned function_call_output with no preceding function_call.
-				continue
-			}
-			out = append(out, m)
-		default:
-			// Flush any unanswered function_calls before the next user message.
-			if len(danglingOrder) > 0 && m["role"] == "user" {
-				for _, dcid := range danglingOrder {
-					out = append(out, map[string]any{
-						"type":    "function_call_output",
-						"call_id": dcid,
-						"output":  "[interrupted]",
-					})
-				}
-				danglingOrder = nil
-			}
-			out = append(out, m)
-		}
-	}
-	for _, dcid := range danglingOrder {
-		out = append(out, map[string]any{
-			"type":    "function_call_output",
-			"call_id": dcid,
-			"output":  "[interrupted]",
-		})
+		out = append(out, it)
 	}
 	return out
 }
 
-// sanitizeCodexEncryptedContent matches Magpie's codex_backend.go encrypted_content hygiene:
-//   - Drops unsupported "output.encrypted_content" from top-level include.
-//   - Strips encrypted_content from non-reasoning items (messages, tool calls, content parts).
-//   - When stripAll is true (e.g. after 400 invalid_encrypted_content on cross-account failover),
-//     also strips encrypted_content from reasoning items and drops empty reasoning stubs.
+// An agent_message can contain a plain NEW_TASK header followed by the
+// task itself in an encrypted part. Keep it intact even on a retry.
 func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 	if m == nil {
 		return false
@@ -263,7 +224,11 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 			continue
 		}
 		typ, _ := it["type"].(string)
-		isSealCarrier := typ == "reasoning" || typ == "compaction" || typ == "compaction_summary"
+		if typ == "agent_message" {
+			cleaned = append(cleaned, it)
+			continue
+		}
+		isSealCarrier := typ == "reasoning" || typ == "compaction" || typ == "compaction_summary" || typ == "context_compaction"
 		if _, hasEnc := it["encrypted_content"]; hasEnc {
 			if stripAll || !isSealCarrier {
 				delete(it, "encrypted_content")
@@ -304,8 +269,38 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 	return changed
 }
 
-// stripAllEncryptedContentFromBody removes all encrypted_content fields from a prepared
-// Codex /responses JSON payload for one-shot recovery after 400 invalid_encrypted_content.
+// Remove foreign reasoning as whole items first. A compaction may be the
+// only copy of earlier turns, and may still be readable by this account.
+func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte, bool) {
+	// Only unrecognized foreign compactions can be removed. A known
+	// writer's refusal must reach the caller even when all else is text.
+	dropForeign := func() ([]byte, bool) {
+		if protectedCheckpoint {
+			return nil, false
+		}
+		return stripAllEncryptedContentFromBody(body)
+	}
+	if !bytes.Contains(body, []byte(`"reasoning"`)) {
+		return dropForeign()
+	}
+	var m map[string]json.RawMessage
+	var items []json.RawMessage
+	if json.Unmarshal(body, &m) != nil || json.Unmarshal(m["input"], &items) != nil {
+		return nil, false
+	}
+	kept := slices.DeleteFunc(items, func(raw json.RawMessage) bool {
+		var item struct{ Type string }
+		return json.Unmarshal(raw, &item) == nil && item.Type == "reasoning"
+	})
+	if len(kept) == len(items) {
+		return dropForeign()
+	}
+	m["input"], _ = json.Marshal(kept)
+	out, err := json.Marshal(m)
+	return out, err == nil
+}
+
+// A request with no reasoning may carry an unreadable foreign compaction.
 func stripAllEncryptedContentFromBody(body []byte) ([]byte, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -321,4 +316,109 @@ func stripAllEncryptedContentFromBody(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+func applyCodexDefaults(m map[string]any, lite bool) {
+	switch m["service_tier"] {
+	case "fast":
+		m["service_tier"] = "priority"
+	case "priority", "ultrafast":
+	default:
+		delete(m, "service_tier")
+	}
+	// Codex accounts always ask for auto. A replay-only search below can
+	// still disable tools for a turn that offered none.
+	m["tool_choice"] = "auto"
+	if _, ok := m["parallel_tool_calls"]; !ok {
+		m["parallel_tool_calls"] = true
+	}
+	if _, ok := m["text"]; !ok {
+		m["text"] = map[string]any{"verbosity": "medium"}
+	}
+	r, _ := m["reasoning"].(map[string]any)
+	if r["effort"] == "ultra" {
+		r["effort"] = "max"
+	}
+	if r["effort"] == "none" {
+		delete(m, "include")
+	} else {
+		if r != nil && !lite {
+			if _, ok := r["summary"]; !ok {
+				r["summary"] = "auto"
+			}
+		}
+		list, _ := m["include"].([]any)
+		found := false
+		for _, v := range list {
+			if v == "reasoning.encrypted_content" {
+				found = true
+			}
+		}
+		if !found {
+			m["include"] = append(list, "reasoning.encrypted_content")
+		}
+	}
+	declareReplayedSearch(m)
+}
+
+func offersSearch(tools []any) bool {
+	for _, v := range tools {
+		t, _ := v.(map[string]any)
+		kind, _ := t["type"].(string)
+		if strings.HasPrefix(kind, "web_search") || kind == "function" && t["name"] == "web.run" {
+			return true
+		}
+		if kind == "namespace" && t["name"] == "web" {
+			inner, _ := t["tools"].([]any)
+			for _, f := range inner {
+				fn, _ := f.(map[string]any)
+				if fn["type"] == "function" && fn["name"] == "run" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Historical searches require a declaration even if the current turn
+// enables no tools. Never grant live search just for history replay.
+func declareReplayedSearch(m map[string]any) {
+	items, _ := m["input"].([]any)
+	tools, _ := m["tools"].([]any)
+	offered := len(tools) > 0
+	searched := false
+	var extra map[string]any
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		switch item["type"] {
+		case "web_search_call":
+			searched = true
+		case "additional_tools":
+			have, _ := item["tools"].([]any)
+			if offersSearch(have) {
+				return
+			}
+			offered = offered || len(have) > 0
+			if extra == nil {
+				extra = item
+			}
+		}
+	}
+	if !searched || offersSearch(tools) {
+		return
+	}
+	search := map[string]any{"type": "web_search", "external_web_access": false}
+	switch {
+	case extra != nil:
+		have, _ := extra["tools"].([]any)
+		extra["tools"] = append(have, search)
+	case isCodexLite(m, items):
+		m["input"] = append([]any{map[string]any{"type": "additional_tools", "role": "developer", "tools": []any{search}}}, items...)
+	default:
+		m["tools"] = append(tools, search)
+	}
+	if !offered && (m["tool_choice"] == nil || m["tool_choice"] == "auto" || m["tool_choice"] == "") {
+		m["tool_choice"] = "none"
+	}
 }

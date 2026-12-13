@@ -30,21 +30,39 @@ func stageTapFiles(cwd string) (scriptPath, tapLogPath, guardPath string, err er
 }
 
 type tapEvent struct {
-	kind             string // "text_delta" | "thinking_delta" | "signature_delta" | "redacted_thinking" | "quota"
-	text             string
-	redactedThinking string
-	quota            *UsageReport
+	index             int
+	callID, name      string
+	input             json.RawMessage
+	stream            int
+	estimated         int
+	usage             UsageMetrics
+	msgID, stopReason string
+	kind              string // "text_delta" | "thinking_delta" | "signature_delta" | "redacted_thinking" | "quota"
+	text              string
+	signature         string
+	redactedThinking  string
+	quota             *UsageReport
 }
 
 // parseTapLine decodes one NDJSON line emitted by tap.js into zero or more tapEvents.
-func parseTapLine(raw []byte) *tapEvent {
+func parseTapLine(raw []byte) (event *tapEvent) {
 	var line struct {
-		Open bool              `json:"open"`
-		H    map[string]string `json:"h"`
-		E    json.RawMessage   `json:"e"`
+		Stream int               `json:"s"`
+		End    string            `json:"end"`
+		Open   bool              `json:"open"`
+		H      map[string]string `json:"h"`
+		E      json.RawMessage   `json:"e"`
 	}
 	if json.Unmarshal(raw, &line) != nil {
 		return nil
+	}
+	defer func() {
+		if event != nil {
+			event.stream = line.Stream
+		}
+	}()
+	if line.End == "cut" || line.End == "done" {
+		return &tapEvent{kind: line.End}
 	}
 	if line.Open && len(line.H) > 0 {
 		if q := ParseAnthropicRateLimitHeaders(line.H); q != nil {
@@ -56,42 +74,75 @@ func parseTapLine(raw []byte) *tapEvent {
 		return nil
 	}
 	var ev struct {
-		Type         string `json:"type"`
+		Index   int
+		Type    string `json:"type"`
+		Usage   UsageMetrics
+		Message struct {
+			ID    string
+			Usage UsageMetrics
+		} `json:"message"`
 		ContentBlock *struct {
-			Type string `json:"type"`
-			Data string `json:"data"`
+			ID, Name                  string
+			Text, Thinking, Signature string
+			Input                     json.RawMessage
+			Type                      string `json:"type"`
+			Data                      string `json:"data"`
 		} `json:"content_block"`
 		Delta *struct {
-			Type      string `json:"type"`
-			Text      string `json:"text"`
-			Thinking  string `json:"thinking"`
-			Signature string `json:"signature"`
+			Estimated  int    `json:"estimated_tokens"`
+			Partial    string `json:"partial_json"`
+			Type       string `json:"type"`
+			Text       string `json:"text"`
+			Thinking   string `json:"thinking"`
+			Signature  string `json:"signature"`
+			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 	}
 	if json.Unmarshal(line.E, &ev) != nil {
 		return nil
 	}
 	switch ev.Type {
+	case "message_start":
+		return &tapEvent{kind: ev.Type, msgID: ev.Message.ID, usage: ev.Message.Usage}
+	case "message_stop":
+		return &tapEvent{kind: ev.Type}
+	case "message_delta":
+		if ev.Delta != nil {
+			return &tapEvent{kind: ev.Type, stopReason: ev.Delta.StopReason, usage: ev.Usage}
+		}
+	case "content_block_stop":
+		return &tapEvent{kind: ev.Type, index: ev.Index}
 	case "content_block_start":
+		if b := ev.ContentBlock; b != nil && b.Type == "text" && b.Text != "" {
+			return &tapEvent{kind: "text_delta", index: ev.Index, text: b.Text}
+		}
+		if b := ev.ContentBlock; b != nil && b.Type == "thinking" && (b.Thinking != "" || b.Signature != "") {
+			return &tapEvent{kind: b.Type, index: ev.Index, text: b.Thinking, signature: b.Signature}
+		}
+		if b := ev.ContentBlock; b != nil && b.Type == "tool_use" {
+			return &tapEvent{kind: b.Type, index: ev.Index, callID: b.ID, name: b.Name, input: b.Input}
+		}
 		if ev.ContentBlock != nil && ev.ContentBlock.Type == "redacted_thinking" && ev.ContentBlock.Data != "" {
-			return &tapEvent{kind: "redacted_thinking", redactedThinking: ev.ContentBlock.Data}
+			return &tapEvent{kind: "redacted_thinking", index: ev.Index, redactedThinking: ev.ContentBlock.Data}
 		}
 	case "content_block_delta":
 		if ev.Delta == nil {
 			return nil
 		}
 		switch ev.Delta.Type {
+		case "input_json_delta":
+			return &tapEvent{kind: ev.Delta.Type, index: ev.Index, text: ev.Delta.Partial}
 		case "text_delta":
 			if ev.Delta.Text != "" {
-				return &tapEvent{kind: "text_delta", text: ev.Delta.Text}
+				return &tapEvent{kind: "text_delta", index: ev.Index, text: ev.Delta.Text}
 			}
 		case "thinking_delta":
-			if ev.Delta.Thinking != "" {
-				return &tapEvent{kind: "thinking_delta", text: ev.Delta.Thinking}
+			if ev.Delta.Thinking != "" || ev.Delta.Estimated > 0 {
+				return &tapEvent{kind: "thinking_delta", index: ev.Index, text: ev.Delta.Thinking, estimated: ev.Delta.Estimated}
 			}
 		case "signature_delta":
 			if ev.Delta.Signature != "" {
-				return &tapEvent{kind: "signature_delta", text: ev.Delta.Signature}
+				return &tapEvent{kind: "signature_delta", index: ev.Index, text: ev.Delta.Signature}
 			}
 		}
 	}
