@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -16,7 +15,7 @@ import (
 	"time"
 )
 
-const agyParkTimeout = 5 * time.Minute
+func ParkTimeout() time.Duration { return agyDuration("AGY_TUI_PARK_TIMEOUT_MS", time.Hour) }
 
 type agyMCPTool struct {
 	OrigName       string
@@ -27,6 +26,7 @@ type agyMCPTool struct {
 }
 
 type agyPendingCall struct {
+	cancelled <-chan struct{}
 	CallID    string
 	OrigName  string
 	Arguments string
@@ -34,83 +34,20 @@ type agyPendingCall struct {
 }
 
 type agyToolResult struct {
-	Content string
+	Blocks  []string
 	IsError bool
 }
 
 type agyMCPServer struct {
-	url            string
-	ln             net.Listener
-	srv            *http.Server
-	tools          []agyMCPTool
-	shortToOrig    map[string]string
-	hasToolSummary map[string]bool
-	parkCh         chan *agyPendingCall
-	done           chan struct{}
-	closeOnce      sync.Once
-}
-
-func parseOpenAITools(raw []any) []agyMCPTool {
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make([]agyMCPTool, 0, len(raw))
-	usedShort := make(map[string]bool, len(raw))
-	for _, item := range raw {
-		b, err := json.Marshal(item)
-		if err != nil {
-			continue
-		}
-		var dec struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			Parameters  json.RawMessage `json:"parameters"`
-			InputSchema json.RawMessage `json:"input_schema"`
-			Function    *struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				Parameters  json.RawMessage `json:"parameters"`
-			} `json:"function"`
-		}
-		if json.Unmarshal(b, &dec) != nil {
-			continue
-		}
-		name := strings.TrimSpace(dec.Name)
-		desc := dec.Description
-		schema := dec.Parameters
-		if len(schema) == 0 || string(schema) == "null" {
-			schema = dec.InputSchema
-		}
-		if dec.Function != nil {
-			if name == "" {
-				name = strings.TrimSpace(dec.Function.Name)
-			}
-			if desc == "" {
-				desc = dec.Function.Description
-			}
-			if (len(schema) == 0 || string(schema) == "null") && len(dec.Function.Parameters) > 0 {
-				schema = dec.Function.Parameters
-			}
-		}
-		if name == "" {
-			continue
-		}
-		if len(schema) == 0 || string(schema) == "null" {
-			schema = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		short := ShortToolName(name)
-		if usedShort[short] {
-			short = ShortToolName(fmt.Sprintf("%s_%d", name, len(out)))
-		}
-		usedShort[short] = true
-		out = append(out, agyMCPTool{
-			OrigName:    name,
-			ShortName:   short,
-			Description: desc,
-			InputSchema: schema,
-		})
-	}
-	return out
+	url         string
+	ln          net.Listener
+	srv         *http.Server
+	tools       []agyMCPTool
+	shortToOrig map[string]string
+	stripped    map[string][]string
+	parkCh      chan *agyPendingCall
+	done        chan struct{}
+	closeOnce   sync.Once
 }
 
 func newAgyMCPServer(tools []agyMCPTool) (*agyMCPServer, error) {
@@ -119,21 +56,25 @@ func newAgyMCPServer(tools []agyMCPTool) (*agyMCPServer, error) {
 		return nil, err
 	}
 	shortToOrig := make(map[string]string, len(tools))
-	hasToolSummary := make(map[string]bool, len(tools))
+	stripped := map[string][]string{}
 	for _, t := range tools {
 		shortToOrig[t.ShortName] = t.OrigName
-		if t.HasToolSummary {
-			hasToolSummary[t.OrigName] = true
+		var schema struct{ Properties map[string]json.RawMessage }
+		_ = json.Unmarshal(t.InputSchema, &schema)
+		for _, key := range strippedArgs {
+			if _, ok := schema.Properties[key]; ok || key == "toolSummary" && t.HasToolSummary {
+				stripped[t.OrigName] = append(stripped[t.OrigName], key)
+			}
 		}
 	}
 	s := &agyMCPServer{
-		url:            "http://" + ln.Addr().String() + "/mcp",
-		ln:             ln,
-		tools:          tools,
-		shortToOrig:    shortToOrig,
-		hasToolSummary: hasToolSummary,
-		parkCh:         make(chan *agyPendingCall, 16),
-		done:           make(chan struct{}),
+		url:         "http://" + ln.Addr().String() + "/mcp",
+		ln:          ln,
+		tools:       tools,
+		shortToOrig: shortToOrig,
+		stripped:    stripped,
+		parkCh:      make(chan *agyPendingCall, 16),
+		done:        make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleRPC)
@@ -229,32 +170,26 @@ func (s *agyMCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(-32602, "invalid tools/call params")
 			return
 		}
-		origName := s.shortToOrig[params.Name]
-		if origName == "" {
-			origName = strings.TrimPrefix(params.Name, "mcp_"+MCPServerName+"_")
+		origName := s.clientName(params.Name)
+		if _, ok := s.stripped[origName]; !ok {
+			found := false
+			for _, t := range s.tools {
+				if t.OrigName == origName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeRPCError(-32602, "unknown tool")
+				return
+			}
 		}
 		argsStr := strings.TrimSpace(string(params.Arguments))
 		if argsStr == "" || argsStr == "null" {
 			argsStr = "{}"
 		}
-		// Restore toolSummary when the client's tool declared it (agy strips toolSummary before calling MCP).
-		if s.hasToolSummary[origName] {
-			var obj map[string]any
-			if json.Unmarshal([]byte(argsStr), &obj) == nil && obj != nil {
-				if _, exists := obj["toolSummary"]; !exists {
-					if origName == "run_command" {
-						obj["toolSummary"] = "Run command"
-					} else {
-						obj["toolSummary"] = origName
-					}
-					if b, err := json.Marshal(obj); err == nil {
-						argsStr = string(b)
-					}
-				}
-			}
-		}
 		call := &agyPendingCall{
-			CallID:    newAgyCallID(),
+			CallID: newAgyCallID(), cancelled: r.Context().Done(),
 			OrigName:  origName,
 			Arguments: argsStr,
 			ResultCh:  make(chan agyToolResult, 1),
@@ -267,12 +202,16 @@ func (s *agyMCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
-		timer := time.NewTimer(agyParkTimeout)
+		timer := time.NewTimer(ParkTimeout())
 		defer timer.Stop()
 		select {
 		case res := <-call.ResultCh:
+			content := make([]map[string]any, len(res.Blocks))
+			for i, text := range res.Blocks {
+				content[i] = map[string]any{"type": "text", "text": text}
+			}
 			writeResult(map[string]any{
-				"content": []map[string]any{{"type": "text", "text": res.Content}},
+				"content": content,
 				"isError": res.IsError,
 			})
 		case <-timer.C:
@@ -338,8 +277,8 @@ func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string) (string, er
 	return turnHome, nil
 }
 
-// writeHomeMCPConfig writes homeDir/.gemini/config/mcp_config.json pointing agy's "magpie" HTTP
-// MCP server to serverURL. When serverURL is empty, it removes the "magpie" entry.
+// writeHomeMCPConfig writes homeDir/.gemini/config/mcp_config.json pointing agy's "tools" HTTP
+// MCP server to serverURL. When serverURL is empty, it removes the managed entry.
 func writeHomeMCPConfig(homeDir, serverURL string) error {
 	if strings.TrimSpace(homeDir) == "" {
 		return nil
@@ -357,6 +296,7 @@ func writeHomeMCPConfig(homeDir, serverURL string) error {
 	if servers == nil {
 		servers = map[string]any{}
 	}
+	delete(servers, "magpie") // old managed entry
 	if strings.TrimSpace(serverURL) == "" {
 		delete(servers, MCPServerName)
 	} else {
@@ -384,21 +324,42 @@ type agySpareReturnMeta struct {
 }
 
 type parkedAgyTurn struct {
-	sessionID string
-	term      *agyLiveTerminal
-	spareMeta *agySpareReturnMeta
-	workDir   string
-	ptmx      *os.File
-	cmd       *exec.Cmd
-	mcpSrv    *agyMCPServer
-	exitedCh  chan error
-	screenMu  *sync.Mutex
-	screenBuf *strings.Builder
-	dbPath    string
-	knownDBs  map[string]bool
-	stepBase    int64
-	genMetaBase int64
-	baseKnown   bool
+	reaper            *time.Timer
+	release           func()
+	held              []steerPart
+	remaining         []transcriptCall
+	batchKnown        bool
+	awaitPlanner      bool
+	batchStep         int64
+	queued            []*agyPendingCall
+	transcriptOffset  int64
+	transcriptSize    int64
+	transcriptUpdated time.Time
+	transcriptStat    time.Time
+
+	history      []chatMessage
+	pendingOrder []*agyPendingCall
+	cutHistory   bool
+
+	logOffsets    map[string]int64
+	warningBefore string
+	eligibility   eligibilityCheck
+	lastLogRead   time.Time
+	sessionID     string
+	term          *agyLiveTerminal
+	spareMeta     *agySpareReturnMeta
+	workDir       string
+	ptmx          *os.File
+	cmd           *exec.Cmd
+	mcpSrv        *agyMCPServer
+	exitedCh      chan error
+	screenMu      *sync.Mutex
+	screenBuf     *strings.Builder
+	dbPath        string
+	knownDBs      map[string]bool
+	stepBase      int64
+	genMetaBase   int64
+	baseKnown     bool
 	sentText      string
 	rawText       string
 	sentThink     string
@@ -418,11 +379,19 @@ type parkedAgyTurn struct {
 	cleanupOnce  sync.Once
 }
 
+func (p *parkedAgyTurn) releaseLease() {
+	if p.release != nil {
+		p.release()
+		p.release = nil
+	}
+}
+
 func (p *parkedAgyTurn) cleanup() {
 	if p == nil {
 		return
 	}
 	p.cleanupOnce.Do(func() {
+		defer p.releaseLease()
 		p.mu.Lock()
 		p.closed = true
 		p.mu.Unlock()
@@ -447,45 +416,9 @@ func (p *parkedAgyTurn) cleanup() {
 }
 
 type agyIncomingToolResult struct {
-	CallID  string
-	Content string
-	IsError bool
-}
-
-func extractTrailingToolResults(req chatReq) []agyIncomingToolResult {
-	// Support trailing user notes immediately following trailing tool results (matching Magpie resultOf).
-	end := len(req.Messages) - 1
-	var trailingNotes []string
-	for end >= 0 && req.Messages[end].Role == "user" {
-		if txt := strings.TrimSpace(extractMsgText(req.Messages[end].Content)); txt != "" {
-			trailingNotes = append([]string{txt}, trailingNotes...)
-		}
-		end--
-	}
-	if end < 0 || req.Messages[end].Role != "tool" {
-		return nil
-	}
-	var results []agyIncomingToolResult
-	for i := end; i >= 0; i-- {
-		m := req.Messages[i]
-		if m.Role != "tool" {
-			break
-		}
-		if strings.TrimSpace(m.ToolCallID) != "" {
-			results = append(results, agyIncomingToolResult{
-				CallID:  strings.TrimSpace(m.ToolCallID),
-				Content: extractMsgText(m.Content),
-				IsError: m.IsError,
-			})
-		}
-	}
-	if len(results) > 0 && len(trailingNotes) > 0 {
-		noteBlock := strings.Join(trailingNotes, "\n\n")
-		if strings.TrimSpace(results[0].Content) != "" {
-			results[0].Content = results[0].Content + "\n\n" + noteBlock
-		} else {
-			results[0].Content = noteBlock
-		}
-	}
-	return results
+	blocks      []toolBlock
+	unsupported bool
+	CallID      string
+	Content     string
+	IsError     bool
 }

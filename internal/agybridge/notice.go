@@ -17,28 +17,32 @@ type agyScreenError struct {
 }
 
 var (
-	agyANSIRe        = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	agySurveyLineRe  = regexp.MustCompile(`^(?:How.s the CLI experience so far\?.*|(?:\[\d\]\s*[A-Za-z]+\s*){2,})$`)
-	agyRuleLineRe    = regexp.MustCompile(`^\s*─{3,}`)
-	agyLinkLineRe    = regexp.MustCompile(`^[A-Z][A-Za-z ]{0,40}: https://\S+$`)
-	agyErrIDLineRe   = regexp.MustCompile(`^Error ID: [\w-]+$`)
-	agyRetriesRe     = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
-	agyResetRe       = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
-	agyQuotaRe       = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)`)
-	agyShortRateRe   = regexp.MustCompile(`(?i)\bper[ _-]?(?:sec(?:ond)?|min(?:ute)?)\b|\b[rt]p[ms]\b|每分钟|每秒`)
-	agyRateRe        = regexp.MustCompile(`(?i)(?:resource_exhausted|model_capacity_exhausted|rate[ _-]?limit|too many requests|code 429|http 429)`)
-	agyRetry429Re    = regexp.MustCompile(`(?i)\battempt\s+(\d+)\s+failed\b.*(?:resource_exhausted|resourceexhausted|model_capacity_exhausted|quota_exhausted|http 429|code 429)`)
-	agyCreditsRe     = regexp.MustCompile(`(?i)ai credits balance is too low`)
-	agyLicenseRe     = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
-	agyDisabledRe    = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
-	agyVerifyRe      = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required)`)
-	agyEligibilityRe = regexp.MustCompile(`(?i)(?:eligibility check failed|not eligible|unsupported (?:country|region)|does not support google tos|not currently available in your location)`)
-	agyNetworkErrRe  = regexp.MustCompile(`(?i)\b(?:eof|timeout|timed out|deadline exceeded|no such host|connection (?:refused|reset)|network|proxy|tls|ssl|certificate)\b`)
-	agyGlogLineRe    = regexp.MustCompile(`^\s*[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]`)
-	agySafetyRe      = regexp.MustCompile(`(?i)blocked by content safety filters`)
-	agyBusyRe        = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
-	agyAuthRe        = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
-	agyStatusLineRe  = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
+	agyANSIRe          = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	agySurveyLineRe    = regexp.MustCompile(`^(?:How.s the CLI experience so far\?.*|(?:\[\d\]\s*[A-Za-z]+\s*){2,})$`)
+	agyRuleLineRe      = regexp.MustCompile(`^\s*─{3,}`)
+	agyLinkLineRe      = regexp.MustCompile(`^[A-Z][A-Za-z ]{0,40}: https://\S+$`)
+	agyErrIDLineRe     = regexp.MustCompile(`^Error ID: [\w-]+$`)
+	agyRetriesRe       = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
+	agyResetRe         = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
+	agyMalformedStatus = regexp.MustCompile(`\(code \d{4,}\)`)
+	agyUsageLimitRe    = regexp.MustCompile(`(?i)^(?:\d+-(?:hour|day|week|month)\s+(?:[a-z-]+\s+){0,3}usage limit|(?:(?:weekly|daily)\s+)?(?:third-party\s+)?(?:usage|quota) limit) reached\b`)
+	agyExecutorRe      = regexp.MustCompile(`(?i)^agent executor error:\s*(?:generating and executing:\s*)?`)
+	agyLogQuotaRe      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)[^\n]*(?:code 429|exhausted your capacity|quota will reset|usage limit)|\b(?:5-hour (?:third-party )?usage limit|Individual quota|Third-party quota|Usage limit|Quota limit) reached\b`)
+	agyQuotaRe         = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)`)
+	agyShortRateRe     = regexp.MustCompile(`(?i)\bper[ _-]?(?:sec(?:ond)?|min(?:ute)?)\b|\b[rt]p[ms]\b|每分钟|每秒`)
+	agyRateRe          = regexp.MustCompile(`(?i)(?:resource_exhausted|model_capacity_exhausted|rate[ _-]?limit|too many requests|code 429|http 429)`)
+	agyRetry429Re      = regexp.MustCompile(`(?i)\battempt\s+(\d+)\s+failed\b.*(?:resource_exhausted|resourceexhausted|model_capacity_exhausted|quota_exhausted|http 429|code 429)`)
+	agyCreditsRe       = regexp.MustCompile(`(?i)ai credits balance is too low`)
+	agyLicenseRe       = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
+	agyDisabledRe      = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
+	agyVerifyRe        = regexp.MustCompile(`(?i)(?:please verify your account in your browser|verification required|verify your account to continue)`)
+	agyEligibilityRe   = regexp.MustCompile(`(?i)(?:eligibility check failed|not eligible|unsupported (?:country|region)|does not support google tos|not currently available in your location)`)
+	agyNetworkErrRe    = regexp.MustCompile(`(?i)\b(?:eof|timeout|timed out|deadline exceeded|no such host|connection (?:refused|reset)|network|proxy|tls|ssl|certificate)\b`)
+	agyGlogLineRe      = regexp.MustCompile(`^\s*[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]`)
+	agySafetyRe        = regexp.MustCompile(`(?i)blocked by content safety filters`)
+	agyBusyRe          = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
+	agyAuthRe          = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
+	agyStatusLineRe    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
 
 	agyApprovalRe = regexp.MustCompile(`(?m)^[ \t>]*1\.\s+Yes\b[^\n]*\n(?:[^\n]*\n){0,8}?[ \t>]*\d+\.\s+No,\s*(?:deny|cancel)\b`)
 	agyQuestionRe = regexp.MustCompile(`(?m)^[ \t]*Question \d+/\d+:`)
@@ -161,14 +165,24 @@ func extractAgyWarningNotice(rawScreen string) string {
 		return ""
 	}
 	var parts []string
+	ended := false
 	for _, l := range lines[warnIdx:] {
-		if agyRuleLineRe.MatchString(l) {
+		if agyRuleLineRe.MatchString(l) || strings.Contains(l, readyMarker) {
 			break
 		}
-		if agyLinkLineRe.MatchString(l) || agyErrIDLineRe.MatchString(l) || agyRetriesRe.MatchString(l) {
-			break
+		l = strings.TrimSpace(strings.TrimPrefix(l, "⎿"))
+		if agyErrIDLineRe.MatchString(l) || agyRetriesRe.MatchString(l) {
+			ended = true
+			continue
 		}
-		parts = append(parts, l)
+		if ended {
+			return ""
+		}
+		if n := len(parts); n > 0 && strings.Contains(parts[n-1], "https://") && !strings.ContainsAny(l, " \t") {
+			parts[n-1] += l
+		} else {
+			parts = append(parts, l)
+		}
 	}
 	joined := strings.Join(parts, " ")
 	return strings.Join(strings.Fields(joined), " ")
@@ -183,8 +197,8 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 	if notice == "" {
 		return nil
 	}
-	said := strings.TrimSpace(strings.TrimPrefix(notice, "⚠"))
-	if said == "" {
+	said := agyExecutorRe.ReplaceAllString(strings.TrimSpace(strings.TrimPrefix(notice, "⚠")), "")
+	if said == "" || agyMalformedStatus.MatchString(said) {
 		return nil
 	}
 	switch {
@@ -196,7 +210,7 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 		return &agyScreenError{Status: http.StatusBadRequest, ErrType: "invalid_request_error", ErrCode: "content_filter", Message: said}
 	case agyCreditsRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusTooManyRequests, ErrType: "rate_limit_error", ErrCode: "agy_credits_low", Message: said}
-	case agyQuotaRe.MatchString(said) && !agyShortRateRe.MatchString(said):
+	case (agyUsageLimitRe.MatchString(said) || agyQuotaRe.MatchString(said)) && !agyShortRateRe.MatchString(said):
 		return &agyScreenError{
 			Status:            http.StatusTooManyRequests,
 			ErrType:           "rate_limit_error",
@@ -347,4 +361,23 @@ func detectAgyRetryRateLimit(logDelta string) *agyScreenError {
 		}
 	}
 	return nil
+}
+
+func (se *agyScreenError) accountRefused() bool {
+	switch se.ErrCode {
+	case "agy_license_invalid", "agy_account_disabled", "agy_verification_required", "agy_not_eligible":
+		return se.Status == http.StatusForbidden
+	default:
+		return false
+	}
+}
+
+func (se *agyScreenError) write(w http.ResponseWriter) {
+	if se.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(se.RetryAfterSeconds))
+	}
+	if se.accountRefused() {
+		w.Header().Set("X-Should-Retry", "false")
+	}
+	writeErr(w, se.Status, se.ErrType, se.ErrCode, se.Message)
 }

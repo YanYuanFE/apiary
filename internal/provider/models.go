@@ -17,11 +17,12 @@ import (
 
 // ModelOption describes one selectable / routable model for a subscription provider.
 type ModelOption struct {
-	ID       string       `json:"id"`
-	Name     string       `json:"name"`
-	Family   string       `json:"family,omitempty"`
-	Provider ProviderName `json:"provider,omitempty"`
-	Gated    bool         `json:"gated,omitempty"` // true when discovered from an account's .claude.json / catalog rather than universal builtin
+	ContextLength int          `json:"context_length,omitempty"`
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	Family        string       `json:"family,omitempty"`
+	Provider      ProviderName `json:"provider,omitempty"`
+	Gated         bool         `json:"gated,omitempty"` // true when discovered from an account's .claude.json / catalog rather than universal builtin
 }
 
 // ClaudeVolumeModels captures the account identity and model entitlements passively written by
@@ -99,7 +100,11 @@ func BuiltinModels(prov ProviderName) []ModelOption {
 	case ProviderGrok:
 		return slices.Clone(grokBuiltinCatalog)
 	case ProviderAgy:
-		return slices.Clone(agyBuiltinCatalog)
+		models := slices.Clone(agyBuiltinCatalog)
+		for i := range models {
+			models[i].ContextLength = AgyContextLength(models[i].ID)
+		}
+		return models
 	case ProviderGemini:
 		return slices.Clone(geminiBuiltinCatalog)
 	default:
@@ -757,4 +762,27 @@ func normalizeClaudePlanType(subType, rateTier, displayName string) string {
 		}
 		return ""
 	}
+}
+
+// AgyContextLength mirrors agy-tui contextOf, including unfolded model IDs.
+func AgyContextLength(id string) int {
+	id = NormalizeModelID(id)
+	for _, suffix := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+		if base, ok := strings.CutSuffix(id, suffix); ok {
+			id = base
+			break
+		}
+	}
+	switch id {
+	case "gemini-4-neon":
+		return 524288
+	case "gpt-oss-120b":
+		return 131072
+	case "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-6-thinking", "claude-sonnet-4-6-thinking":
+		return 250000
+	}
+	if strings.HasPrefix(id, "claude-") {
+		return 1000000
+	}
+	return 1048576
 }

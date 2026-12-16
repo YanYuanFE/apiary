@@ -24,6 +24,10 @@ Claude 转到 `-p` 时会重新提交请求中的系统指令和完整历史。�
 
 Claude 默认关闭内置工具。显式提供 `web_search` 等搜索工具并允许调用时，Worker 只额外启用 Claude 自带的 `WebSearch`。普通同名函数仍交给客户端。跨协议转换时，`allowed_tools.mode` 只接受 `auto` 和 `required`。Claude 和 Chat 不能保证只查缓存，请求指定 `external_web_access:false` 时会返回 HTTP 400。
 
+Antigravity（Agy）兼容旧版和统一登录凭据。导入 `antigravity-oauth-token` 或 `antigravity-oauth-token-unified` 的完整内容即可。切换账号会停止旧终端并清除会话索引。续聊时请保留相同的网关密钥、会话标识、模型、工具定义和完整历史。每个账号最多保留 32 条续聊索引和 8 份快照，索引默认 24 小时过期。快照包含原生对话数据库和相关文件，存放在账号数据卷内。
+
+Agy 同批并行工具的结果需要一次提交。缺少结果时会返回 `incomplete_tool_results`，请补齐后重试。默认等待工具回传 1 小时。图片和超过 10,240 字节的工具输出会按调用标注后补发给原终端。流式响应中的 `: working` 是保活注释，收到 `error` 后的 `[DONE]` 只表示流已结束。
+
 Messages 与 Responses 互转时会保留签名思考块和脱敏思考块。客户端回放时应保留 `reasoning.encrypted_content` 原值。发往原生 Responses 服务前，网关会移除仅供 Claude 回放的封装。Chat 返回的调用 ID 如果含有 Messages 不接受的字符，网关会做可逆编码，回传结果时恢复原值。
 
 Chat 或 Messages 通过 Codex、Grok 调用工具时，请原样回传工具调用 ID。网关会用其中的随机标识关联可回放的加密推理，按密钥、分组、会话提示、账号和提供方隔离。该缓存仅保存在内存中，最多 6 小时、2048 条、32 MiB。缓存过期或网关重启后仍可还原原始调用 ID。Messages 请求需显式设置 `thinking.type` 为 `adaptive` 或 `enabled`，单独提供 `output_config.effort` 不会开启思考。

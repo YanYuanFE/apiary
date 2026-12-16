@@ -1,10 +1,7 @@
 package agybridge
 
 import (
-	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -43,16 +40,12 @@ func agyCannotRenew(homeDir string) bool {
 	if strings.TrimSpace(homeDir) == "" {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+	raw, err := readToken(homeDir)
 	if err != nil {
 		return false
 	}
-	var stored struct {
-		Token *struct {
-			RefreshToken string `json:"refresh_token"`
-		} `json:"token"`
-	}
-	if json.Unmarshal(raw, &stored) != nil || stored.Token == nil {
+	stored, err := parseCredential(raw)
+	if err != nil || stored.Token == nil {
 		return false
 	}
 	return strings.TrimSpace(stored.Token.RefreshToken) == ""

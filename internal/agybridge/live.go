@@ -20,6 +20,7 @@ const (
 
 // LiveStep represents the latest model response row read from agy's conversations/<id>.db.
 type LiveStep struct {
+	PayloadBytes        int
 	StepIndex           int64
 	Status              int
 	Text                string
@@ -221,10 +222,11 @@ func ReadLiveReplyWithCursors(dbPath string, minStepIndex, minGenMetaIndex int64
 	defer rows.Close()
 
 	var (
-		found                            bool
-		lastIdx                          int64
-		lastStatus                       int
-		lastPayload                      []byte
+		found                               bool
+		lastIdx                             int64
+		lastStatus                          int
+		texts, thoughts                     []string
+		payloadBytes                        int
 		totalIn, totalOut, totalCC, totalCR int64
 	)
 	for rows.Next() {
@@ -240,10 +242,21 @@ func ReadLiveReplyWithCursors(dbPath string, minStepIndex, minGenMetaIndex int64
 				return nil, err
 			}
 		}
+		if found {
+			thoughts = append(thoughts, "[agy turned the step above down before it reached the client; the model is trying again]")
+		}
 		found = true
+		payloadBytes += len(payload)
+		text, thinking := decodePlannerPayload(payload)
+		if text != "" {
+			texts = append(texts, text)
+		}
+		if thinking != "" {
+			thoughts = append(thoughts, thinking)
+		}
 		lastIdx = idx
 		lastStatus = status
-		lastPayload = payload
+
 		if len(meta) > 0 {
 			inTok, outTok, ccTok, crTok := decodeStepUsage(meta)
 			totalIn += inTok
@@ -260,12 +273,15 @@ func ReadLiveReplyWithCursors(dbPath string, minStepIndex, minGenMetaIndex int64
 	if gIn, gOut, gCC, gCR := readGenMetadataUsage(db, minGenMetaIndex); gIn > 0 || gOut > 0 || gCC > 0 || gCR > 0 {
 		totalIn, totalOut, totalCC, totalCR = gIn, gOut, gCC, gCR
 	}
-	text, thinking := decodePlannerPayload(lastPayload)
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return &LiveStep{
 		StepIndex:           lastIdx,
 		Status:              lastStatus,
-		Text:                text,
-		Thinking:            thinking,
+		Text:                strings.Join(texts, "\n\n"),
+		Thinking:            strings.Join(thoughts, "\n\n"),
+		PayloadBytes:        payloadBytes,
 		InputTokens:         totalIn,
 		OutputTokens:        totalOut,
 		CacheCreationTokens: totalCC,

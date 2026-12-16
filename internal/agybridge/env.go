@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	MCPServerName       = "magpie"
+	MCPServerName       = "tools"
 	MaxAgyToolNameLen   = 64
-	defaultInstructions = "Answer in text. Every built-in tool is turned off in this session."
-	toolInstructions    = "agy's own tools are turned off in this session. The user's tools are given to you as mcp_magpie_<name>: each is the tool the conversation calls <name>, run on the user's computer. Call them when the task needs one."
+	defaultInstructions = "Answer in text. Every tool is turned off in this session."
+	toolInstructions    = "agy's own tools are turned off in this session. The user's tools are given to you as mcp_tools_<name>: each is the tool the conversation calls <name>, run on the user's computer. Call them when the task needs one."
 )
 
 var (
@@ -38,14 +38,16 @@ var (
 )
 
 // AgyEnv builds the isolated environment for running agy under an account's dedicated home.
-// Setting SSH_CONNECTION forces agy to persist OAuth credentials in antigravity-oauth-token
-// instead of a shared OS keyring.
+// Force file storage even on agy versions that prefer the OS keyring over SSH.
 func AgyEnv(homeDir string, baseEnv []string) []string {
 	out := make([]string, 0, len(baseEnv)+6)
 	for _, kv := range baseEnv {
 		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(k), "MAGPIE_") {
+			continue
+		}
 		switch strings.ToUpper(k) {
-		case "HOME", "SSH_CONNECTION", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE":
+		case "HOME", "SSH_CONNECTION", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE":
 			continue
 		}
 		out = append(out, kv)
@@ -54,36 +56,10 @@ func AgyEnv(homeDir string, baseEnv []string) []string {
 		"HOME="+homeDir,
 		"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0",
 		"TERM=xterm-256color",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 	)
 	return out
-}
-
-// TokenFilePath returns the file-backed Google OAuth token path inside an account's agy home.
-func TokenFilePath(homeDir string) string {
-	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-}
-
-// ExtractEmailFromHome reads the Google account email from antigravity-oauth-token inside homeDir.
-func ExtractEmailFromHome(homeDir string) string {
-	b, err := os.ReadFile(TokenFilePath(homeDir))
-	if err != nil {
-		return ""
-	}
-	var payload struct {
-		IDTokenEmail string `json:"id_token_email"`
-		Email        string `json:"email"`
-		UserEmail    string `json:"user_email"`
-	}
-	if json.Unmarshal(b, &payload) != nil {
-		return ""
-	}
-	for _, cand := range []string{payload.IDTokenEmail, payload.Email, payload.UserEmail} {
-		if s := strings.TrimSpace(cand); s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 // SettleHome marks agy's first-run onboarding complete inside homeDir using an atomic
@@ -119,21 +95,6 @@ func SettleHome(homeDir string) error {
 	return nil
 }
 
-// ImportOAuthToken writes a raw OAuth token payload into the account's agy home and settles onboarding.
-func ImportOAuthToken(homeDir string, rawToken []byte) error {
-	if len(strings.TrimSpace(string(rawToken))) == 0 {
-		return errors.New("empty oauth token")
-	}
-	dest := TokenFilePath(homeDir)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(dest, rawToken, 0o600); err != nil {
-		return err
-	}
-	return SettleHome(homeDir)
-}
-
 // agyDeniedPermissions matches opencode-agy-tui-auth@0.1.33's AGY_DENIED rules so agy's
 // built-in file, shell, and URL tools are rejected by permission policy before prompting.
 var agyDeniedPermissions = []string{
@@ -144,7 +105,7 @@ var agyDeniedPermissions = []string{
 }
 
 // BuildSettingsJSON builds the inline JSON passed to `agy --settings <json>`, matching
-// opencode-agy-tui-auth@0.1.33 (trustedWorkspaces + permissions.deny + optional mcp(magpie/*) allow).
+// opencode-agy-tui-auth@0.1.33 (trustedWorkspaces + permissions.deny + optional mcp(tools/*) allow).
 func BuildSettingsJSON(workDir string, hasTools bool) string {
 	perms := map[string]any{
 		"deny": agyDeniedPermissions,
@@ -154,6 +115,7 @@ func BuildSettingsJSON(workDir string, hasTools bool) string {
 	}
 	b, _ := json.Marshal(map[string]any{
 		"trustedWorkspaces": []string{workDir},
+		"queuedMessages":    "send-immediately",
 		"permissions":       perms,
 	})
 	return string(b)
@@ -164,6 +126,7 @@ func BuildSettingsJSON(workDir string, hasTools bool) string {
 //   - AGENTS.md with text-only or MCP-only instructions
 //   - .agents/skills.json with {"exclude": [...]} disabling bundled skills
 //   - .agents/hooks.json registering a PreToolUse gate script checking input.toolCall.name and exiting 0
+//
 // Returns the inline JSON string to pass to `agy --settings`.
 func WriteDefaultAgentFiles(workDir, homeDir string, hasTools bool) (settingsJSON string, err error) {
 	if err := os.MkdirAll(filepath.Join(workDir, ".agents"), 0o700); err != nil {
@@ -203,16 +166,11 @@ func WriteDefaultAgentFiles(workDir, homeDir string, hasTools bool) (settingsJSO
 	gateScript := filepath.Join(workDir, ".agents", "tool-gate.sh")
 	gateBody := "#!/bin/sh\n"
 	if hasTools {
-		gateBody += `input=$(cat)
-case "$input" in
-  *'"toolCall"'*'"name":"mcp_magpie_'*|*'"toolCall"'*'"name": "mcp_magpie_'*)
-    printf '%s' '{"decision":"allow"}'
-    exit 0
-    ;;
-esac
-printf '%s' '{"decision":"deny","reason":"This tool is turned off in this session. Use only the tools you were given."}'
-exit 0
-`
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		gateBody += "exec '" + strings.ReplaceAll(exe, "'", `'\''`) + "' --agy-tool-gate\n"
 	} else {
 		gateBody += `cat >/dev/null
 printf '%s' '{"decision":"deny","reason":"This tool is turned off in this session. Use only the tools you were given."}'
@@ -224,7 +182,7 @@ exit 0
 	}
 
 	hooksJSON, _ := json.MarshalIndent(map[string]any{
-		"magpie-tool-gate": map[string]any{
+		"apiary-tool-gate": map[string]any{
 			"PreToolUse": []map[string]any{{
 				"matcher": "*",
 				"hooks": []map[string]any{{
@@ -242,54 +200,34 @@ exit 0
 	return BuildSettingsJSON(workDir, hasTools), nil
 }
 
-// ShortToolName maps an arbitrary client tool name into agy's 64-character limit
-// under the `mcp_magpie_` prefix, matching opencode-agy-tui-auth@0.1.33.
-func ShortToolName(name string) string {
-	const prefixLen = len("mcp_" + MCPServerName + "_") // 11
-	maxBare := MaxAgyToolNameLen - prefixLen            // 53
-	clean := sanitizeToolChars(name)
-	if len(clean) <= maxBare && clean == name {
-		return clean
-	}
-	sum := sha256.Sum256([]byte(name))
-	hash := hex.EncodeToString(sum[:6]) // 12 hex chars
-	head := clean
-	if len(head) > 20 {
-		head = head[:20]
-	}
-	tail := ""
-	if len(clean) > 20 {
-		tStart := len(clean) - 18
-		if tStart < 20 {
-			tStart = 20
+func bareToolName(name string) string {
+	for _, prefix := range []string{"mcp_" + MCPServerName + "_", "mcp_magpie_"} {
+		if n, ok := strings.CutPrefix(name, prefix); ok {
+			return n
 		}
-		tail = clean[tStart:]
 	}
-	if tail != "" {
-		res := head + "_" + hash + "_" + tail
-		if len(res) > maxBare {
-			return res[:maxBare]
-		}
-		return res
-	}
-	return head + "_" + hash
+	return name
 }
 
-func sanitizeToolChars(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-			b.WriteByte(c)
-		} else {
-			b.WriteByte('_')
+const toolNameRoom = MaxAgyToolNameLen - len("mcp_"+MCPServerName+"_")
+
+func ShortToolName(name string) string { return shortToolName(name, nil) }
+
+func shortToolName(name string, taken map[string]bool) string {
+	if len(name) <= toolNameRoom {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	digest := hex.EncodeToString(sum[:])
+	for n := 8; n <= 32; n += 4 {
+		left := toolNameRoom - n - 2
+		head := left / 3
+		short := name[:head] + "_" + digest[:n] + "_" + name[len(name)-(left-head):]
+		if !taken[short] {
+			return short
 		}
 	}
-	if b.Len() == 0 {
-		return "tool"
-	}
-	return b.String()
+	return ""
 }
 
 // LoginSession manages an active `agy acp --login` process awaiting the Google authorization code.
@@ -307,9 +245,19 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 	if strings.TrimSpace(agyBin) == "" {
 		return nil, errors.New("agy binary not configured")
 	}
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+	if err := os.MkdirAll(homeDir, 0700); err != nil {
 		return nil, err
 	}
+	homeDir, err := os.MkdirTemp(homeDir, ".apiary-login-*")
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(homeDir)
+		}
+	}()
 	cmd := exec.CommandContext(ctx, agyBin, "acp", "--login")
 	cmd.Dir = os.TempDir()
 	env := AgyEnv(homeDir, os.Environ())
@@ -369,6 +317,7 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 
 	select {
 	case u := <-urlCh:
+		keep = true
 		return &LoginSession{
 			AuthURL: u,
 			cmd:     cmd,
@@ -420,10 +369,29 @@ func (s *LoginSession) SubmitCode(ctx context.Context, code string) error {
 
 // Cancel terminates the pending login process.
 func (s *LoginSession) Cancel() {
+	if strings.HasPrefix(filepath.Base(s.homeDir), ".apiary-login-") {
+		defer os.RemoveAll(s.homeDir)
+	}
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
+}
+
+// RunToolGate is the worker's PreToolUse hook. Parse only toolCall.name,
+// never similarly named fields inside the arguments of another tool.
+func RunToolGate(in io.Reader, out io.Writer) {
+	var input struct {
+		ToolCall struct {
+			Name string `json:"name"`
+		} `json:"toolCall"`
+	}
+	b, err := io.ReadAll(io.LimitReader(in, 16<<20))
+	if err == nil && json.Unmarshal(b, &input) == nil && strings.HasPrefix(input.ToolCall.Name, "mcp_"+MCPServerName+"_") {
+		_, _ = io.WriteString(out, `{"decision":"allow"}`)
+		return
+	}
+	_, _ = io.WriteString(out, `{"decision":"deny","reason":"This tool is turned off in this session. Use only the tools you were given."}`)
 }

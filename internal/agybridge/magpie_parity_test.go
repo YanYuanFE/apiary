@@ -46,12 +46,7 @@ func TestSeedStepsAndWriteSeededConversation(t *testing.T) {
 	bigUser := strings.Repeat("line of oversized prompt content\n", 8000) // ~264KB > 180KB
 	req := chatReq{
 		Model: "gemini-4-carbon",
-		Messages: []struct {
-			Role       string `json:"role"`
-			Content    any    `json:"content"`
-			ToolCallID string `json:"tool_call_id"`
-			IsError    bool   `json:"is_error"`
-		}{
+		Messages: []chatMessage{
 			{Role: "system", Content: "You are a concise assistant."},
 			{Role: "user", Content: "first question"},
 			{Role: "assistant", Content: "first answer"},
@@ -449,12 +444,7 @@ func TestExtractAgyEffortAndTextCallsAndWorkDirForget(t *testing.T) {
 
 	// Trailing tool result with is_error and trailing user note.
 	var r3 chatReq
-	r3.Messages = []struct {
-		Role       string `json:"role"`
-		Content    any    `json:"content"`
-		ToolCallID string `json:"tool_call_id"`
-		IsError    bool   `json:"is_error"`
-	}{
+	r3.Messages = []chatMessage{
 		{Role: "user", Content: "run it"},
 		{Role: "tool", ToolCallID: "call_1", Content: "exit 1", IsError: true},
 		{Role: "user", Content: "please fix the error"},

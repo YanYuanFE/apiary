@@ -28,13 +28,14 @@ const (
 
 // Config configures an Agy TUI Hive Worker.
 type Config struct {
-	AgyBin      string // path to official `agy` binary (>= 1.5.19)
-	HomeDir     string // per-account isolated agy HOME
-	ProxyURL    string // optional HTTP/SOCKS5 proxy URL when running in-process on host
-	MaxActive   int
-	MaxParked   int
-	StartWait   time.Duration
-	TurnTimeout time.Duration
+	AgyBin                                    string // path to official `agy` binary (>= 1.5.19)
+	HomeDir                                   string // per-account isolated agy HOME
+	ProxyURL                                  string // optional HTTP/SOCKS5 proxy URL when running in-process on host
+	MaxActive                                 int
+	MaxParked                                 int
+	StartWait                                 time.Duration
+	TurnTimeout                               time.Duration
+	IdleTimeout, StreamIdleTimeout, Keepalive time.Duration
 }
 
 func (c *Config) normalize() {
@@ -48,7 +49,16 @@ func (c *Config) normalize() {
 		c.StartWait = 90 * time.Second
 	}
 	if c.TurnTimeout <= 0 {
-		c.TurnTimeout = 15 * time.Minute
+		c.TurnTimeout = agyDuration("AGY_TUI_TURN_TIMEOUT_MS", 15*time.Minute)
+	}
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = agyDuration("AGY_TUI_IDLE_TIMEOUT_MS", 4*time.Minute)
+	}
+	if c.StreamIdleTimeout <= 0 {
+		c.StreamIdleTimeout = agyDuration("AGY_TUI_STREAM_IDLE_TIMEOUT_MS", 110*time.Second)
+	}
+	if c.Keepalive <= 0 {
+		c.Keepalive = agyDuration("AGY_TUI_KEEPALIVE_MS", 15*time.Second)
 	}
 }
 
@@ -86,11 +96,13 @@ type agyEffortRoute struct {
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
 	cfg.normalize()
-	return &WorkerHandler{
+	h := &WorkerHandler{
 		cfg:    cfg,
 		sem:    make(chan struct{}, cfg.MaxActive),
 		closed: make(chan struct{}),
 	}
+	h.sessions.open(cfg.HomeDir, &h.spares)
+	return h
 }
 
 func (h *WorkerHandler) supportsNoDefaultCustomizations() bool {
@@ -118,11 +130,13 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 func (h *WorkerHandler) Close() {
 	h.once.Do(func() {
 		close(h.closed)
+		h.sessions.close()
 		h.spares.closeAll()
 		h.parkedMu.Lock()
 		h.closing = true
 		all := make([]*parkedAgyTurn, 0, len(h.parked))
 		for id, p := range h.parked {
+			p.reaper.Stop()
 			all = append(all, p)
 			delete(h.parked, id)
 		}
@@ -270,6 +284,9 @@ func foldAgyModels(rows []provider.ModelOption) ([]provider.ModelOption, map[str
 			efforts:       effs,
 			defaultEffort: defaultEff,
 		}
+	}
+	for i := range folded {
+		folded[i].ContextLength = provider.AgyContextLength(folded[i].ID)
 	}
 	return folded, routes
 }
@@ -455,37 +472,32 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	}
 	logsBefore := snapshotAgyLogs(h.cfg.HomeDir)
 	outStr, errStr, err := runModels("--settings", `{"modelProvider":""}`, "models")
-	if err != nil {
-		// Retry plain `agy models` in case an older build doesn't accept --settings before subcommand.
-		if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
-			se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, "", logsBefore), errStr+"\n"+outStr)
-			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
-		}
+	refusal := detectAgyStartupRefusal(errStr + "\n" + outStr)
+	if err != nil && refusal == nil && mctx.Err() == nil {
 		outStr, errStr, err = runModels("models")
-		if err != nil {
-			if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
-				se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, "", logsBefore), errStr+"\n"+outStr)
-				return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
-			}
-			detail := strings.TrimSpace(errStr)
-			if detail == "" {
-				detail = strings.TrimSpace(outStr)
-			}
-			if detail != "" {
-				if len(detail) > 400 {
-					detail = detail[len(detail)-400:]
-				}
-				return nil, fmt.Errorf("agy models failed: %w (%s)", err, detail)
-			}
-			return nil, fmt.Errorf("agy models failed: %w", err)
-		}
+		refusal = detectAgyStartupRefusal(errStr + "\n" + outStr)
 	}
 	rawModels := parseAgyModelsOutput(outStr)
-	if len(rawModels) == 0 {
-		if se := detectAgyStartupRefusal(errStr + "\n" + outStr); se != nil {
-			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+	if err != nil || len(rawModels) == 0 {
+		if refusal != nil {
+			if refusal.ErrCode == "agy_not_eligible" {
+				rawModels = acpModels(ctx, h.cfg.AgyBin, env)
+			} else {
+				rawModels = nil
+			}
+			if len(rawModels) == 0 {
+				se := guardAgyAuthFailure(refusal, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, "", logsBefore), errStr+"\n"+outStr)
+				return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
+			}
+		} else if err != nil {
+			detail := strings.TrimSpace(firstNonEmpty(errStr, outStr))
+			if detail != "" {
+				return nil, fmt.Errorf("agy models failed: %w (%s)", err, detail[max(0, len(detail)-400):])
+			}
+			return nil, fmt.Errorf("agy models failed: %w", err)
+		} else {
+			return nil, fmt.Errorf("agy models returned no models for this account")
 		}
-		return nil, fmt.Errorf("agy models returned no models for this account")
 	}
 	models, routes := foldAgyModels(rawModels)
 	rawIDs := make(map[string]bool, len(rawModels))
@@ -567,15 +579,10 @@ type chatReq struct {
 	Thinking *struct {
 		Type string `json:"type"`
 	} `json:"thinking"`
-	ToolChoice        any   `json:"tool_choice"`
-	ParallelToolCalls *bool `json:"parallel_tool_calls"`
-	Messages          []struct {
-		Role       string `json:"role"`
-		Content    any    `json:"content"`
-		ToolCallID string `json:"tool_call_id"`
-		IsError    bool   `json:"is_error"`
-	} `json:"messages"`
-	Tools []any `json:"tools"`
+	ToolChoice        any           `json:"tool_choice"`
+	ParallelToolCalls *bool         `json:"parallel_tool_calls"`
+	Messages          []chatMessage `json:"messages"`
+	Tools             []any         `json:"tools"`
 }
 
 // extractAgyEffort resolves requested reasoning effort across header, snake/camel body fields,
@@ -626,11 +633,19 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var req chatReq
-	if err := json.Unmarshal(rawBody, &req); err != nil {
+	if err := decodeToolJSON(rawBody, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
 		return
 	}
 
+	if signedOut(h.cfg.HomeDir) {
+		writeErr(w, 401, "authentication_error", "agy_auth_failed", "agy is signed out; sign in again")
+		return
+	}
+	if r.Header.Get("X-Apiary-Join-Wakeup") == "1" {
+		rejectIncomplete(w)
+		return
+	}
 	select {
 	case h.sem <- struct{}{}:
 		defer func() { <-h.sem }()
@@ -641,24 +656,16 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Fast-path: wake up a live parked agy TUI session when the caller returns tool_result(s).
 	convID := strings.TrimSpace(r.Header.Get("X-Apiary-Session-Id"))
 	toolResults := extractTrailingToolResults(req)
-	if len(toolResults) > 0 {
-		if parked := h.claimParkedTurn(convID, toolResults); parked != nil {
-			turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
-			defer cancel()
-			h.driveTurnLoop(turnCtx, w, req.Model, req.Stream, parked)
-			return
-		}
-		// If the parked session is gone (e.g. after worker restart), clear our synthetic
-		// "agysess_" ID so agy starts a fresh conversation from the caller's full transcript
-		// instead of failing on an unknown --conversation ID.
-		if strings.HasPrefix(convID, "agysess_") {
-			convID = ""
+	if convID == "" {
+		for i := len(req.Messages) - 1; i >= 0 && req.Messages[i].Role != "tool"; i-- {
+			if req.Messages[i].Role == "assistant" {
+				toolResults = nil
+				break
+			}
 		}
 	}
-
 	prompt, media, mediaErr := buildTranscriptPromptWithMedia(req)
 	if mediaErr != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", mediaErr.Error())
@@ -701,22 +708,44 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	// Try native `--conversation <uuid>` reuse for multi-turn chats scoped to the same GatewayKey
 	// BEFORE enforcing the 180 KiB single-paste limit on the full replayed transcript, so long
 	// conversations that only send a small new user message can still resume natively.
-	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
+	scopeKey := ToolScope(strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id")), r.Header.Get("X-Apiary-Conversation"))
 	var resumePrompt string
 	var resumeMedia []agyMedia
 	var preferWorkDir string
+	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
+	defer cancel()
 	var saveSessionKey func(convUUID, replyText, workDir string)
 	if scopeKey != "" {
 		saveSessionKey = func(convUUID, replyText, workDir string) {
 			if convUUID == "" || strings.TrimSpace(replyText) == "" {
 				return
 			}
-			nextKey := fingerprintChatPrefix(scopeKey, agyModel, req, false, replyText)
-			h.sessions.PutWithWorkDir(nextKey, convUUID, workDir, time.Now())
+			nextKey := chatPrefix(scopeKey, agyModel+"|"+toolsHash, req, false, replyText)
+			h.sessions.putPrefix(nextKey, convUUID, workDir, time.Now())
 		}
+	}
+	if len(toolResults) > 0 && convID != "" {
+		if parked := h.claimParkedTurn(turnCtx, convID, scopeKey, agyModel, toolsHash, req, toolResults); parked != nil {
+			if !parked.cutHistory {
+				parked.onCompleted = saveSessionKey
+			}
+			parked.history = req.Messages
+			parked.parallelTools = parallelTools
+			h.driveTurnLoop(turnCtx, w, req.Model, req.Stream, parked)
+			return
+		}
+	}
+	if r.Header.Get("X-Apiary-Live-Only") == "1" || len(toolResults) > 0 && !completeExchange(req, toolResults) {
+		rejectIncomplete(w)
+		return
+	}
+	if strings.HasPrefix(convID, "agysess_") {
+		convID = ""
+	}
+	if scopeKey != "" {
 		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
-			prefixKey := fingerprintChatPrefix(scopeKey, agyModel, req, true, "")
-			if reusedUUID, reusedDir, ok := h.sessions.TakeWithWorkDir(prefixKey, h.cfg.HomeDir, time.Now()); ok {
+			prefixKey := chatPrefix(scopeKey, agyModel+"|"+toolsHash, req, true, "")
+			if reusedUUID, reusedDir, ok := h.sessions.checkoutPrefix(turnCtx, prefixKey, h.cfg.HomeDir, time.Now()); ok {
 				var rMedia []agyMedia
 				lastPart, rerr := extractMsgParts(req.Messages[len(req.Messages)-1].Content, &rMedia)
 				lastText := strings.TrimSpace(lastPart)
@@ -725,12 +754,23 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 					preferWorkDir = reusedDir
 					resumePrompt = lastText
 					resumeMedia = rMedia
+				} else {
+					h.sessions.release(reusedUUID)
 				}
 			}
 		}
 	}
 
 	seededConv := false
+	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0) && !seededConv {
+		// Attempt native resume first (reusing warm spare PTY or prior workDir if available);
+		// if agy rejects/exits early before prompt, transparently rebuild from the full transcript.
+		if ok := h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, parallelTools, true, false, saveSessionKey); ok {
+			return
+		}
+		convID = ""
+		preferWorkDir = ""
+	}
 	if convID == "" && len(prompt) > maxPasteBytes {
 		steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
 		if serr == nil && len(steps) > 0 {
@@ -746,36 +786,12 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, prompt, media, req.Stream, parsedTools, toolsHash, parallelTools, false, seededConv, saveSessionKey)
+}
 
-	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
-	defer cancel()
-
-	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0) && !seededConv {
-		// Attempt native resume first (reusing warm spare PTY or prior workDir if available);
-		// if agy rejects/exits early before prompt, transparently rebuild from the full transcript.
-		if ok := h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, parallelTools, true, false, saveSessionKey); ok {
-			return
-		}
-		convID = ""
-		preferWorkDir = ""
-		if len(prompt) > maxPasteBytes {
-			steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
-			if serr == nil && len(steps) > 0 {
-				if seededID, werr := WriteSeededConversation(h.cfg.HomeDir, "", steps); werr == nil && seededID != "" {
-					convID = seededID
-					prompt = lastChunk
-					media = seedMedia
-					seededConv = true
-				}
-			}
-			if convID == "" {
-				writeErr(w, http.StatusBadRequest, "invalid_request_error", "prompt_too_large", "prompt exceeds agy single-paste 180KB limit")
-				return
-			}
-		}
-	}
-
-	h.runInteractiveTurn(turnCtx, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, prompt, media, req.Stream, parsedTools, toolsHash, parallelTools, false, seededConv, saveSessionKey)
+func rejectIncomplete(w http.ResponseWriter) {
+	w.Header().Set("X-Apiary-Keep-Parked", "1")
+	writeErr(w, 400, "invalid_request_error", "incomplete_tool_results", "Resend the tool call history and all results together.")
 }
 
 func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool {
@@ -785,107 +801,85 @@ func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool
 		return false
 	}
 	if h.parked == nil {
-		h.parked = make(map[string]*parkedAgyTurn)
+		h.parked = map[string]*parkedAgyTurn{}
 	}
+	var oldest *parkedAgyTurn
 	if h.cfg.MaxParked > 0 && len(h.parked) >= h.cfg.MaxParked {
-		h.parkedMu.Unlock()
-		return false
+		for _, cur := range h.parked {
+			if oldest == nil || cur.expiresAt.Before(oldest.expiresAt) {
+				oldest = cur
+			}
+		}
+		delete(h.parked, oldest.sessionID)
+		oldest.reaper.Stop()
 	}
-	p.mu.Lock()
-	if p.pendingCalls == nil {
-		p.pendingCalls = make(map[string]*agyPendingCall, len(calls))
-	}
+	p.pendingOrder = calls
+	p.pendingCalls = make(map[string]*agyPendingCall, len(calls))
 	for _, c := range calls {
 		p.pendingCalls[c.CallID] = c
 	}
-	p.expiresAt = time.Now().Add(agyParkTimeout)
-	p.mu.Unlock()
-
+	ttl := ParkTimeout()
+	p.expiresAt = time.Now().Add(ttl)
 	h.parked[p.sessionID] = p
-	h.parkedMu.Unlock()
-
-	// Bounded reaper ensures abandoned parked turns never leak PTY processes.
-	go func(sid string, exp time.Time) {
-		timer := time.NewTimer(time.Until(exp) + 2*time.Second)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			h.parkedMu.Lock()
-			cur, ok := h.parked[sid]
-			if ok && cur == p {
-				p.mu.Lock()
-				expired := !p.closed && time.Now().After(p.expiresAt)
-				p.mu.Unlock()
-				if expired {
-					delete(h.parked, sid)
-					h.parkedMu.Unlock()
-					p.cleanup()
-					return
-				}
-			}
-			h.parkedMu.Unlock()
-		case <-h.closed:
+	expires := p.expiresAt
+	p.reaper = time.AfterFunc(ttl, func() {
+		h.parkedMu.Lock()
+		expire := h.parked[p.sessionID] == p && p.expiresAt == expires
+		if expire {
+			delete(h.parked, p.sessionID)
 		}
-	}(p.sessionID, p.expiresAt)
+		h.parkedMu.Unlock()
+		if expire {
+			p.cleanup()
+		}
+	})
+	h.parkedMu.Unlock()
+	if oldest != nil {
+		oldest.cleanup()
+	}
 	return true
 }
 
-func (h *WorkerHandler) claimParkedTurn(sessionID string, results []agyIncomingToolResult) *parkedAgyTurn {
-	// Strictly require the Gateway-verified X-Apiary-Session-Id AND atomically verify that at
-	// least one incoming tool_call_id matches the session's current pendingCalls BEFORE removing
-	// it from h.parked (preventing late duplicate callbacks from hijacking a newer tool batch).
-	sid := strings.TrimSpace(sessionID)
+// The gateway reserves one route for the whole batch. Recheck its
+// scope, history and ordered declarations here before writing to the PTY.
+func (h *WorkerHandler) claimParkedTurn(ctx context.Context, sid, scope, model, toolsHash string, req chatReq, results []agyIncomingToolResult) *parkedAgyTurn {
 	if sid == "" || len(results) == 0 {
 		return nil
 	}
 	h.parkedMu.Lock()
 	p := h.parked[sid]
-	if p == nil {
+	if p == nil || p.spareMeta != nil && scope != p.spareMeta.scopeKey {
 		h.parkedMu.Unlock()
 		return nil
 	}
-	p.mu.Lock()
-	matched := false
-	for _, res := range results {
-		if _, ok := p.pendingCalls[res.CallID]; ok {
-			matched = true
-			break
+	ids, cut := p.matches(req, results)
+	if ids == nil {
+		// Release superseded native state only for a complete, original batch.
+		if !completeExchange(req, results) || len(results) != len(p.pendingCalls) {
+			h.parkedMu.Unlock()
+			return nil
+		}
+		for _, r := range results {
+			if p.pendingCalls[r.CallID] == nil {
+				h.parkedMu.Unlock()
+				return nil
+			}
 		}
 	}
-	if !matched {
-		p.mu.Unlock()
-		h.parkedMu.Unlock()
-		return nil
-	}
-	pending := p.pendingCalls
-	p.pendingCalls = nil
-	p.mu.Unlock()
+	p.reaper.Stop()
 	delete(h.parked, sid)
 	h.parkedMu.Unlock()
-	delivered := make(map[string]bool, len(results))
-	for _, res := range results {
-		if c, ok := pending[res.CallID]; ok {
-			delivered[res.CallID] = true
-			select {
-			case c.ResultCh <- agyToolResult{Content: res.Content, IsError: res.IsError}:
-			default:
-			}
-		}
+	if ids == nil || time.Now().After(p.expiresAt) || p.spareMeta != nil && (p.spareMeta.agyModel != model || p.spareMeta.toolsHash != toolsHash) || !p.deliver(ctx, h.cfg.HomeDir, results, ids) {
+		p.cleanup()
+		return nil
 	}
-	// Unblock any remaining calls in the batch that the caller omitted so agy never deadlocks.
-	for cid, c := range pending {
-		if !delivered[cid] {
-			select {
-			case c.ResultCh <- agyToolResult{Content: "no tool result provided by caller", IsError: true}:
-			default:
-			}
-		}
-	}
+	p.cutHistory = p.cutHistory || cut
 	return p
 }
 
 func (h *WorkerHandler) runInteractiveTurn(
 	ctx context.Context,
+	history []chatMessage,
 	w http.ResponseWriter,
 	clientModel, agyModel, scopeKey, convID, preferWorkDir, prompt string,
 	media []agyMedia,
@@ -897,6 +891,15 @@ func (h *WorkerHandler) runInteractiveTurn(
 	seededConv bool,
 	onCompleted func(convUUID, replyText, workDir string),
 ) bool {
+	var release func()
+	if allowResumeFallback {
+		release = func() { h.sessions.release(convID) }
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+	}
 	// Try reusing a warm spare PTY first (conversation-bound spare if convID != "", or
 	// pre-warmed fresh spare if convID == ""), matching Magpie agy-tui startTurn/spares.
 	spareLookupScope := ""
@@ -905,6 +908,15 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 	spareKey := agySpareKey(agyModel, toolsHash, convID, spareLookupScope)
 	term := h.spares.take(ctx, spareKey)
+	if ctx.Err() != nil {
+		if term != nil {
+			term.cleanup()
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			turnTimeoutError().write(w)
+		}
+		return true
+	}
 
 	if term == nil {
 		var err error
@@ -919,6 +931,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 		select {
 		case <-term.bootDone:
 		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded {
+				turnTimeoutError().write(w)
+			}
 			term.cleanup()
 			if seededConv {
 				forgetAgyConversation(h.cfg.HomeDir, convID)
@@ -939,7 +954,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 			if seededConv {
 				forgetAgyConversation(h.cfg.HomeDir, convID)
 			}
-			if allowResumeFallback {
+			if allowResumeFallback && status >= 500 {
 				return false
 			}
 			errType := "api_error"
@@ -963,10 +978,13 @@ func (h *WorkerHandler) runInteractiveTurn(
 		go h.prewarmFreshSpare(agyModel, parsedTools, toolsHash)
 	}
 
-	// Reset rolling screen buffer before this turn so reused spare PTYs start with a clean screen.
-	term.screenMu.Lock()
-	term.screenBuf.Reset()
-	term.screenMu.Unlock()
+	if se := term.beforePaste(ctx); se != nil {
+		term.cleanup()
+		if ctx.Err() != context.Canceled {
+			se.write(w)
+		}
+		return true
+	}
 
 	// Refresh SQLite step & gen_metadata baselines right before pasting this turn's prompt.
 	dbPath := term.dbPath
@@ -1001,6 +1019,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 
 	turn := &parkedAgyTurn{
+		history:   history,
 		sessionID: newAgySessionID(),
 		term:      term,
 		spareMeta: &agySpareReturnMeta{
@@ -1026,68 +1045,22 @@ func (h *WorkerHandler) runInteractiveTurn(
 		onCompleted:   onCompleted,
 	}
 
-	// Attach inline image/video media files via bracketed path paste (matching Magpie index.mjs).
-	if len(media) > 0 {
-		attachDir := filepath.Join(term.workDir, fmt.Sprintf("attachments-%d", time.Now().UnixNano()))
-		files, merr := writeAgyMedia(attachDir, media)
-		if merr != nil {
-			turn.cleanup()
-			writeErr(w, http.StatusInternalServerError, "api_error", "media_write_error", merr.Error())
-			return true
-		}
-		sent := 0
-		for _, paste := range agyAttachmentPastes(files) {
-			_, _ = term.ptmx.Write([]byte(paste))
-			sent += agyPasteLines
-			if sent > len(files) {
-				sent = len(files)
-			}
-			attachDeadline := time.Now().Add(15 * time.Second)
-			attachedOK := false
-			for time.Now().Before(attachDeadline) {
-				term.screenMu.Lock()
-				cur := term.screenBuf.String()
-				term.screenMu.Unlock()
-				if countAgyAttached(cur) >= sent {
-					attachedOK = true
-					break
-				}
-				select {
-				case <-ctx.Done():
-					turn.cleanup()
-					return true
-				case <-term.exitedCh:
-					turn.cleanup()
-					writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_early", "agy exited while attaching media")
-					return true
-				case <-time.After(100 * time.Millisecond):
-				}
-			}
-			if !attachedOK {
-				term.screenMu.Lock()
-				cur := term.screenBuf.String()
-				term.screenMu.Unlock()
-				got := countAgyAttached(cur)
-				snippet := summarizePTYOutput(cur)
-				turn.cleanup()
-				msg := fmt.Sprintf("agy didn't attach %d media file(s) (it shows %d)", len(files), got)
-				if snippet != "" {
-					msg += ": " + snippet
-				}
-				writeErr(w, http.StatusBadGateway, "api_error", "agy_attach_failed", msg)
-				return true
-			}
-		}
-	}
-
-	// Inject sanitized prompt via bracketed paste and press Enter.
+	turn.markStart(h.cfg.HomeDir)
 	pasted := sanitizePaste(prompt)
-	if pasted != "" {
-		_, _ = term.ptmx.Write([]byte("\x1b[200~" + pasted + "\x1b[201~"))
-		time.Sleep(150 * time.Millisecond)
+	if !turn.attach(ctx, media) || pasted != "" && (!turn.writeInput(ctx, "\x1b[200~"+pasted+"\x1b[201~") || !waitAgy(ctx, 300*time.Millisecond)) || !turn.writeInput(ctx, "\r") {
+		turn.cleanup()
+		if ctx.Err() == context.DeadlineExceeded {
+			turnTimeoutError().write(w)
+		} else if ctx.Err() == nil {
+			if allowResumeFallback {
+				return false
+			}
+			writeErr(w, 502, "api_error", "agy_input_failed", "agy failed while accepting the message or attachments")
+		}
+		return true
 	}
-	_, _ = term.ptmx.Write([]byte("\r"))
-
+	turn.release = release
+	release = nil
 	h.driveTurnLoop(ctx, w, clientModel, stream, turn)
 	return true
 }
@@ -1106,10 +1079,7 @@ func (h *WorkerHandler) driveTurnLoop(
 		}
 	}()
 
-	var logStartOffsets map[string]int64
-	if turn.term != nil {
-		logStartOffsets = snapshotAgyLogOffsets(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore)
-	}
+	progress := turnProgress{at: time.Now(), quiet: time.Now()}
 	// Poll agy's SQLite conversation DB for live streaming text & thinking deltas, while also
 	// watching the MCP bridge channel for any tool_calls that should park this turn.
 	chatID := fmt.Sprintf("chatcmpl-agy-%d", time.Now().UnixNano())
@@ -1128,27 +1098,27 @@ func (h *WorkerHandler) driveTurnLoop(
 
 	writeScreenErr := func(se *agyScreenError) {
 		if se != nil && se.Status == http.StatusUnauthorized && turn.term != nil {
-			turn.screenMu.Lock()
-			rawScreen := turn.screenBuf.String()
-			turn.screenMu.Unlock()
-			se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyTurnLogs(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore), rawScreen)
+			rawScreen := turn.screen()
+			se = guardAgyAuthFailure(se, h.cfg.HomeDir, readAgyLogDelta(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore, turn.logOffsets), rawScreen)
 		}
-		if !streamStarted {
-			if se.RetryAfterSeconds > 0 {
-				w.Header().Set("Retry-After", fmt.Sprintf("%d", se.RetryAfterSeconds))
-			}
-			writeErr(w, se.Status, se.ErrType, se.ErrCode, se.Message)
+		if !stream {
+			se.write(w)
 			return
 		}
-		errPayload, _ := json.Marshal(map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    se.ErrType,
-				"code":    se.ErrCode,
-				"message": se.Message,
-			},
-		})
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
+		ensureStreamStarted()
+		if report := QuotaReport(clientModel, se.ErrCode, se.RetryAfterSeconds); report != nil {
+			data, _ := json.Marshal(report)
+			_, _ = fmt.Fprintf(w, ": apiary-quota %s\n\n", data)
+		}
+		detail := map[string]any{"type": se.ErrType, "code": se.ErrCode, "message": se.Message, "status": se.Status}
+		if se.accountRefused() {
+			detail["noRetry"] = true
+		}
+		if se.RetryAfterSeconds > 0 {
+			detail["resets_in_seconds"] = se.RetryAfterSeconds
+		}
+		errPayload, _ := json.Marshal(map[string]any{"type": "error", "error": detail})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -1159,7 +1129,7 @@ func (h *WorkerHandler) driveTurnLoop(
 
 	var idleSince time.Time
 	var lastApprovalDecline time.Time
-	var lastLogRefusalCheck time.Time
+	var wasBusy bool
 
 	resolveOwnDB := func() string {
 		if turn.dbPath != "" {
@@ -1174,6 +1144,8 @@ func (h *WorkerHandler) driveTurnLoop(
 			return
 		}
 		ensureStreamStarted()
+		progress.quiet = time.Now()
+		progress.pulsed = progress.bytes
 		chunk := map[string]any{
 			"id":      chatID,
 			"object":  "chat.completion.chunk",
@@ -1198,29 +1170,46 @@ func (h *WorkerHandler) driveTurnLoop(
 	}
 
 	exitedAbnormal := false
+	if len(turn.queued) > 0 {
+		next := make(chan *agyPendingCall, 1)
+		next <- turn.queued[0]
+		turn.queued = turn.queued[1:]
+		parkCh = next
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case firstCall := <-parkCh:
-			// Collect any additional parallel tool_calls emitted in the same turn (80ms batch window).
-			calls := []*agyPendingCall{firstCall}
-			batchTimer := time.NewTimer(80 * time.Millisecond)
-		batchLoop:
-			for {
-				select {
-				case extra := <-parkCh:
-					calls = append(calls, extra)
-				case <-batchTimer.C:
-					break batchLoop
+			if ctx.Err() == context.DeadlineExceeded {
+				if se := turn.failure(h.cfg.HomeDir, turn.screen(), true); se != nil {
+					writeScreenErr(se)
+				} else {
+					writeScreenErr(turnTimeoutError())
 				}
 			}
-			batchTimer.Stop()
-
+			return
+		case <-h.closed:
+			return
+		case firstCall := <-parkCh:
+			calls := turn.collectCalls(ctx, h.cfg.HomeDir, resolveOwnDB, firstCall, h.cfg.MaxParked)
+			if len(calls) == 0 {
+				if ctx.Err() == context.DeadlineExceeded {
+					writeScreenErr(turnTimeoutError())
+				}
+				return
+			}
 			// Capture and settle pre-park token usage, then advance stepBase & reset per-turn
 			// accumulators so parked usage is neither lost nor double-counted on resume.
 			if p := resolveOwnDB(); p != "" {
 				if step, _ := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase); step != nil {
+					turn.awaitPlanner = false
+					if len(step.Text) > len(turn.sentText) && strings.HasPrefix(step.Text, turn.sentText) {
+						emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):]}, nil)
+						turn.sentText = step.Text
+					}
+					if len(step.Thinking) > len(turn.sentThink) && strings.HasPrefix(step.Thinking, turn.sentThink) {
+						emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
+						turn.sentThink = step.Thinking
+					}
 					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 					}
@@ -1237,30 +1226,21 @@ func (h *WorkerHandler) driveTurnLoop(
 			parkText, parkThink := turn.sentText, turn.sentThink
 			turn.inTok, turn.outTok, turn.ccTok, turn.crTok = 0, 0, 0, 0
 			turn.sentText = ""
+			turn.rawText = ""
+			if turn.batchKnown {
+				turn.stepBase = max(turn.stepBase, turn.batchStep)
+			}
 			turn.sentThink = ""
 
-			// Once a turn parks for tool_calls, the native DB will contain intermediate tool calls
-			// and results that are not represented by the initial request's text-only fingerprint.
-			// Skip caching this session for native reuse so pruned follow-ups never inherit extra tool state.
+			// Rebuild the cache key from the next complete history after wakeup.
 			turn.onCompleted = nil
 
+			match := ""
+			if turn.spareMeta != nil {
+				match = toolMatchKey(turn.spareMeta.scopeKey, turn.history, callsForClient(calls))
+			}
 			if !h.parkTurn(turn, calls) {
-				if stream {
-					errPayload, _ := json.Marshal(map[string]any{
-						"type": "error",
-						"error": map[string]any{
-							"type":    "rate_limit_error",
-							"code":    "max_parked_turns_reached",
-							"message": "account reached maximum parked tool-call sessions",
-						},
-					})
-					_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
-					if flusher != nil {
-						flusher.Flush()
-					}
-					return
-				}
-				writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "max_parked_turns_reached", "account reached maximum parked tool-call sessions")
+				writeScreenErr(&agyScreenError{Status: 429, ErrType: "rate_limit_error", ErrCode: "max_parked_turns_reached", Message: "account reached maximum parked tool-call sessions"})
 				return
 			}
 			keptParked = true
@@ -1279,7 +1259,7 @@ func (h *WorkerHandler) driveTurnLoop(
 							},
 						}},
 					}, nil)
-					_, _ = fmt.Fprintf(w, ": apiary-parked call_id=%s session_id=%s\n\n", c.CallID, turn.sessionID)
+					_, _ = fmt.Fprintf(w, ": apiary-parked call_id=%s session_id=%s match=%s\n\n", c.CallID, turn.sessionID, match)
 				}
 				emitChunk(map[string]any{}, "tool_calls")
 				if parkIn > 0 || parkOut > 0 || parkCC > 0 || parkCR > 0 {
@@ -1307,6 +1287,9 @@ func (h *WorkerHandler) driveTurnLoop(
 			}
 			w.Header().Set("X-Apiary-Tool-Call-Id", strings.Join(callIDs, ","))
 			w.Header().Set("X-Apiary-Session-Id", turn.sessionID)
+			if match != "" {
+				w.Header().Set("X-Apiary-Tool-Match", match)
+			}
 			if parkIn > 0 || parkOut > 0 || parkCC > 0 || parkCR > 0 {
 				w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", parkIn, parkOut, parkCC, parkCR))
 			}
@@ -1335,10 +1318,14 @@ func (h *WorkerHandler) driveTurnLoop(
 			})
 			return
 		case <-turn.exitedCh:
+			if se := turn.failure(h.cfg.HomeDir, turn.screen(), true); se != nil {
+				writeScreenErr(se)
+				return
+			}
 			// Final read in case agy flushed right before exit.
 			stepDone := false
 			if p := resolveOwnDB(); p != "" && turn.baseKnown {
-				if step, _ := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase); step != nil {
+				if step, _ := turn.currentReply(h.cfg.HomeDir); step != nil {
 					stepDone = step.Done
 					if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 						turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
@@ -1353,32 +1340,42 @@ func (h *WorkerHandler) driveTurnLoop(
 					}
 				}
 			}
-			if !stepDone && turn.sentText == "" && turn.sentThink == "" {
+			if !stepDone || turn.sentText == "" {
 				exitedAbnormal = true
 			}
 			goto done
 		case <-ticker.C:
-			// Fail fast on agy terminal warning notices (e.g. "⚠ ... Third-party quota reached ... Resets in ...")
-			// and handle unexpected approval prompts or idle-return-to-prompt without a reply (matching Magpie agy-tui).
-			if turn.sentText == "" && turn.sentThink == "" {
-				turn.screenMu.Lock()
-				rawScreen := turn.screenBuf.String()
-				turn.screenMu.Unlock()
-				if se := detectAgyScreenNotice(rawScreen); se != nil {
-					writeScreenErr(se)
-					return
-				}
-				if time.Since(lastLogRefusalCheck) >= time.Second && turn.term != nil {
-					lastLogRefusalCheck = time.Now()
-					if se := detectAgyLogRefusal(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore); se != nil {
-						writeScreenErr(se)
-						return
-					}
-					if se := detectAgyTurnLogRateLimit(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore, logStartOffsets); se != nil {
-						writeScreenErr(se)
-						return
+			rawScreen := turn.screen()
+			if se := turn.failure(h.cfg.HomeDir, rawScreen, false); se != nil {
+				writeScreenErr(se)
+				return
+			}
+			if stream && time.Since(progress.quiet) >= h.cfg.Keepalive {
+				if progress.bytes > progress.pulsed {
+					emitChunk(map[string]any{}, nil)
+				} else {
+					ensureStreamStarted()
+					_, _ = io.WriteString(w, ": working\n\n")
+					if flusher != nil {
+						flusher.Flush()
 					}
 				}
+				progress.pulsed = progress.bytes
+				progress.quiet = time.Now()
+			}
+			resolveOwnDB()
+			if answer := turn.transcriptAnswer(h.cfg.HomeDir, rawScreen, &progress); answer != "" {
+				turn.rawText = answer
+				goto done
+			}
+			if se := progress.timeout(h.cfg, time.Now()); se != nil {
+				if refusal := turn.failure(h.cfg.HomeDir, rawScreen, true); refusal != nil {
+					se = refusal
+				}
+				writeScreenErr(se)
+				return
+			}
+			{
 				if detectAgyPromptKind(rawScreen) == "approval" && time.Since(lastApprovalDecline) > time.Second {
 					// Auto-decline agy's own built-in tool approval prompt (never accept).
 					lastApprovalDecline = time.Now()
@@ -1397,7 +1394,8 @@ func (h *WorkerHandler) driveTurnLoop(
 				cleanScreen := stripAgyANSI(rawScreen)
 				lastBusy := strings.LastIndex(cleanScreen, busyMarker)
 				lastReady := strings.LastIndex(cleanScreen, readyMarker)
-				if lastBusy >= 0 && lastReady > lastBusy {
+				wasBusy = wasBusy || lastBusy >= 0
+				if wasBusy && lastReady > lastBusy && turn.sentText == "" && turn.sentThink == "" && turn.eligibility.since.IsZero() {
 					if idleSince.IsZero() {
 						idleSince = time.Now()
 					} else if time.Since(idleSince) >= 5*time.Second {
@@ -1413,10 +1411,11 @@ func (h *WorkerHandler) driveTurnLoop(
 			if p == "" || !turn.baseKnown {
 				continue
 			}
-			step, err := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase)
+			step, err := turn.currentReply(h.cfg.HomeDir)
 			if err != nil || step == nil {
 				continue
 			}
+			progress.observe(step, time.Now())
 			if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 				turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 			}
@@ -1427,7 +1426,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			if len(step.Text) > len(turn.rawText) {
 				turn.rawText = step.Text
 				safeEnd := len(step.Text)
-				if len(turn.offeredTools) > 0 && !step.Done {
+				if len(turn.offeredTools) > 0 {
 					safeEnd = heldAgyTextCallIndex(step.Text)
 				}
 				if safeEnd > len(turn.sentText) {
@@ -1435,7 +1434,17 @@ func (h *WorkerHandler) driveTurnLoop(
 					turn.sentText = step.Text[:safeEnd]
 				}
 			}
-			if step.Done {
+			if step.Done && len(step.Text) > 0 {
+				// A planner step may end at an MCP dispatch. Wait for the actual callback.
+				if len(turn.offeredTools) > 0 {
+					row := lastPlanner(h.cfg.HomeDir, p, turn.transcriptOffset, false)
+					if row != nil && len(row.Calls) > 0 && (row.Index == nil || *row.Index >= step.StepIndex) {
+						continue
+					}
+					if row == nil && time.Since(progress.at) < 700*time.Millisecond {
+						continue
+					}
+				}
 				goto done
 			}
 		}
@@ -1446,40 +1455,11 @@ done:
 		if turn.seededConvID != "" {
 			forgetAgyConversation(h.cfg.HomeDir, turn.seededConvID)
 		}
-		turn.screenMu.Lock()
-		rawScreen := turn.screenBuf.String()
-		turn.screenMu.Unlock()
-		if se := detectAgyScreenNotice(rawScreen); se != nil {
+		if se := turn.failure(h.cfg.HomeDir, turn.screen(), true); se != nil {
 			writeScreenErr(se)
 			return
 		}
-		if turn.term != nil {
-			if se := detectAgyLogRefusal(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore); se != nil {
-				writeScreenErr(se)
-				return
-			}
-		}
-		snippet := summarizePTYOutput(rawScreen)
-		msg := "agy process exited before producing a reply"
-		if snippet != "" {
-			msg += ": " + snippet
-		}
-		if streamStarted {
-			errPayload, _ := json.Marshal(map[string]any{
-				"type": "error",
-				"error": map[string]any{
-					"type":    "api_error",
-					"code":    "agy_exited_empty",
-					"message": msg,
-				},
-			})
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(errPayload))
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return
-		}
-		writeErr(w, http.StatusBadGateway, "api_error", "agy_exited_empty", msg)
+		writeScreenErr(&agyScreenError{Status: 502, ErrType: "api_error", ErrCode: "agy_exited_empty", Message: "agy process ended before completing its reply"})
 		return
 	}
 
@@ -1488,6 +1468,10 @@ done:
 		fullText = turn.sentText
 	}
 	if prefix, textCalls, isTextCalls := parseAgyTextCalls(fullText, turn.offeredTools, turn.parallelTools); isTextCalls {
+		for i := range textCalls {
+			tc := &textCalls[i]
+			tc.Arguments = turn.mcpSrv.restoreArgs(tc.Name, tc.Arguments, nil)
+		}
 		// Emit fallback text-encoded tool calls as standard OpenAI tool_calls (Magpie index.mjs textCalls).
 		if stream {
 			if len(prefix) > len(turn.sentText) {
@@ -1560,9 +1544,12 @@ done:
 		turn.sentText = fullText
 	}
 
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
 		if convUUID := agyConversationUUIDFromDB(turn.dbPath); convUUID != "" {
-			turn.onCompleted(convUUID, turn.sentText, turn.workDir)
+
 			// Retain the live agy terminal in the spares pool so the next turn of this conversation
 			// skips cold-start latency (matching Magpie agy-tui leaveSpare).
 			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil {
@@ -1573,6 +1560,11 @@ done:
 					keptParked = true
 				}
 			}
+			if !keptParked && turn.term != nil {
+				turn.term.cleanup()
+			}
+			turn.onCompleted(convUUID, turn.sentText, turn.workDir)
+			turn.releaseLease()
 		}
 	}
 	if stream {
@@ -1652,7 +1644,7 @@ func buildTranscriptPromptWithMedia(req chatReq) (string, []agyMedia, error) {
 		return txt, media, err
 	}
 	var parts []string
-	for _, m := range req.Messages {
+	for _, m := range replayToolHistory(req.Messages) {
 		rawTxt, err := extractMsgParts(m.Content, &media)
 		if err != nil {
 			return "", nil, err

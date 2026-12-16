@@ -84,7 +84,7 @@ func parseOpenAIToolsWithChoice(rawTools []any, toolChoice any) ([]agyMCPTool, e
 			return nil, fmt.Errorf("a tool without a valid name (%q)", name)
 		}
 		if seen[name] {
-			continue
+			return nil, fmt.Errorf("the tool %s is declared twice", name)
 		}
 		seen[name] = true
 		if selectedName != "" && name != selectedName {
@@ -117,6 +117,20 @@ func parseOpenAIToolsWithChoice(rawTools []any, toolChoice any) ([]agyMCPTool, e
 		}
 		// agy injects its own required toolSummary and strips it before calling MCP;
 		// remove toolSummary from required here and restore it on callback (Magpie tools.mjs:209).
+		if rawRequired, ok := schemaMap["required"].([]any); ok && !hasToolSummary {
+			for _, key := range rawRequired {
+				if key == "toolSummary" {
+					props, _ := sanitized["properties"].(map[string]any)
+					if props == nil {
+						props = map[string]any{}
+						sanitized["properties"] = props
+					}
+					props["toolSummary"] = map[string]any{"type": "string"}
+					hasToolSummary = true
+					break
+				}
+			}
+		}
 		if reqList, ok := sanitized["required"].([]any); ok {
 			filtered := make([]any, 0, len(reqList))
 			for _, item := range reqList {
@@ -136,25 +150,28 @@ func parseOpenAIToolsWithChoice(rawTools []any, toolChoice any) ([]agyMCPTool, e
 			schemaBytes = []byte(`{"type":"object","properties":{}}`)
 		}
 
-		short := ShortToolName(name)
-		if usedShort[short] {
-			for i := 2; i < 100; i++ {
-				cand := ShortToolName(fmt.Sprintf("%s_%d", name, i))
-				if !usedShort[cand] {
-					short = cand
-					break
-				}
-			}
+		if len(name) <= toolNameRoom {
+			usedShort[name] = true
 		}
-		usedShort[short] = true
-
 		out = append(out, agyMCPTool{
 			OrigName:       name,
-			ShortName:      short,
+			ShortName:      name,
 			Description:    desc,
 			InputSchema:    schemaBytes,
 			HasToolSummary: hasToolSummary,
 		})
+	}
+	for i := range out {
+		t := &out[i]
+		if len(t.OrigName) <= toolNameRoom {
+			continue
+		}
+		t.ShortName = shortToolName(t.OrigName, usedShort)
+		if t.ShortName == "" {
+			return nil, fmt.Errorf("no short name for the tool %s", t.OrigName)
+		}
+		usedShort[t.ShortName] = true
+		t.Description = strings.TrimSpace("The conversation calls this tool " + t.OrigName + ". " + t.Description)
 	}
 	if selectedName != "" && len(out) == 0 {
 		return nil, fmt.Errorf("tool_choice names %s, which the request doesn't declare", selectedName)
@@ -225,6 +242,9 @@ func sanitizeAgyInputSchema(schema map[string]any) map[string]any {
 		out[k] = v
 	}
 
+	if t, ok := out["type"].(string); ok {
+		out["type"] = normalizeSchemaType(t)
+	}
 	// Collapse union type arrays to a single non-null type (+ optional "null").
 	if typeArr, ok := out["type"].([]any); ok {
 		var types, nonNull []string
@@ -234,6 +254,7 @@ func sanitizeAgyInputSchema(schema map[string]any) map[string]any {
 			if !ok {
 				continue
 			}
+			s = normalizeSchemaType(s)
 			types = append(types, s)
 			if s == "null" {
 				nullable = true
@@ -625,4 +646,12 @@ func heldAgyTextCallIndex(text string) int {
 		at--
 	}
 	return at
+}
+
+func normalizeSchemaType(v string) string {
+	switch lower := strings.ToLower(v); lower {
+	case "object", "array", "string", "integer", "number", "boolean", "null":
+		return lower
+	}
+	return v
 }

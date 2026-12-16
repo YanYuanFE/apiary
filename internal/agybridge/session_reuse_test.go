@@ -24,38 +24,28 @@ func TestAgySessionReuseCacheAndLegacyModelAliases(t *testing.T) {
 	var cache agySessionCache
 	req1 := chatReq{
 		Model: "claude-sonnet-5-5",
-		Messages: []struct {
-			Role       string `json:"role"`
-			Content    any    `json:"content"`
-			ToolCallID string `json:"tool_call_id"`
-			IsError    bool   `json:"is_error"`
-		}{
+		Messages: []chatMessage{
 			{Role: "user", Content: "hi"},
 		},
 	}
-	k1 := fingerprintChatPrefix("gk-1", "claude-sonnet-5-5-high", req1, false, "hello!")
+	k1 := chatPrefix("gk-1", "claude-sonnet-5-5-high", req1, false, "hello!").key
 	cache.Put(k1, convUUID, time.Now())
 
 	// Next turn with matching prefix under same gateway key hits the cached native UUID.
 	req2 := chatReq{
 		Model: "claude-sonnet-5-5",
-		Messages: []struct {
-			Role       string `json:"role"`
-			Content    any    `json:"content"`
-			ToolCallID string `json:"tool_call_id"`
-			IsError    bool   `json:"is_error"`
-		}{
+		Messages: []chatMessage{
 			{Role: "user", Content: "hi"},
 			{Role: "assistant", Content: "hello!"},
 			{Role: "user", Content: "next question"},
 		},
 	}
 	// Different gateway key cannot hit gk-1's conversation.
-	otherPrefix := fingerprintChatPrefix("gk-2", "claude-sonnet-5-5-high", req2, true, "")
+	otherPrefix := chatPrefix("gk-2", "claude-sonnet-5-5-high", req2, true, "").key
 	if _, ok := cache.Take(otherPrefix, home, time.Now()); ok {
 		t.Fatal("cross-key session reuse must not match")
 	}
-	samePrefix := fingerprintChatPrefix("gk-1", "claude-sonnet-5-5-high", req2, true, "")
+	samePrefix := chatPrefix("gk-1", "claude-sonnet-5-5-high", req2, true, "").key
 	gotUUID, ok := cache.Take(samePrefix, home, time.Now())
 	if !ok || gotUUID != convUUID {
 		t.Fatalf("expected cached UUID %q, got %q (ok=%v)", convUUID, gotUUID, ok)

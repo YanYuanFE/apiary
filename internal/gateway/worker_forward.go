@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
 	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/provider"
@@ -155,7 +156,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		_ = json.Unmarshal(body, &reqMeta)
 		_, strippedModel := provider.InferProvider(reqMeta.Model)
 
-		translation := protocolTranslation{liveTools: getInternalSessionID(ctx) != ""}
+		translation := protocolTranslation{agyTools: seat.Provider == provider.ProviderAgy, liveTools: getInternalSessionID(ctx) != ""}
 		if fromProto != toProto && toProto == provider.ProtocolResponses {
 			translation.carry, _ = ctx.Value(reasoningContextKey{}).(*reasoningAttempt)
 		}
@@ -199,7 +200,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 					req.Header.Set("X-Apiary-Checkpoint", "1")
 				}
 			}
-			if seat.Provider == provider.ProviderClaudeCode {
+			if seat.Provider == provider.ProviderClaudeCode || seat.Provider == provider.ProviderAgy {
 				if hint := hashSessionAffinityKey(gk, extractClientSessionHint(origReq, body)); hint != "" {
 					req.Header.Set("X-Apiary-Conversation", hint)
 				}
@@ -298,18 +299,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				return resp.StatusCode, false
 			}
 			eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
-			// A short rate limit also carries Retry-After. Only a confirmed
-			// quota notice can supply a missing pool reset.
-			if onQuota != nil && seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 &&
-				eCode == "agy_quota_reached" && strings.TrimSpace(resp.Header.Get("X-Apiary-Quota")) == "" {
+			if seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 && resp.Header.Get("X-Apiary-Quota") == "" {
 				secs, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
-				pool := provider.ModelPool(seat.Provider, firstNonEmpty(strippedModel, reqMeta.Model))
-				if secs > 0 && pool != "" {
-					until := time.Now().UTC().Add(time.Duration(min(secs, 7*24*3600)) * time.Second)
-					onQuota(&provider.UsageReport{UsageScope: "partial", Windows: []provider.UsageWindow{{
-						Name: pool, Pool: pool, Utilization: 100, ResetsAt: until.Format(time.RFC3339),
-					}}})
-				}
+				reportAgyQuota(onQuota, firstNonEmpty(strippedModel, reqMeta.Model), eCode, secs)
 			}
 			if onErr := getErrorCallback(ctx); onErr != nil {
 				rawStr := strings.TrimSpace(string(rawSnippet))
@@ -372,8 +364,23 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				if onQuota != nil || onUsage != nil {
 					filterAndInspectSSE(string(peek.buffered), nil, onUsage, onQuota)
 				}
-				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) {
-					// No response bytes have been committed yet.
+				if seat.Provider == provider.ProviderAgy && peek.status == 429 && peek.failure != nil && resp.Header.Get("X-Apiary-Quota") == "" && !bytes.Contains(peek.buffered, []byte(": apiary-quota ")) {
+					reportAgyQuota(onQuota, firstNonEmpty(strippedModel, reqMeta.Model), peek.errCode, peek.failure.ResetsInSeconds)
+				}
+				// An account refusal forbids retrying that identity. Gateway failover
+				// selects an untried account, just as for an HTTP refusal.
+				accountRefused := seat.Provider == provider.ProviderAgy && peek.status == 403 && ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
+				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
+					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
+						headers := provider.ResponseErrorHeaders(resp.Header)
+						if peek.failure != nil && peek.failure.ResetsInSeconds > 0 {
+							if headers == nil {
+								headers = make(map[string]string)
+							}
+							headers["retry-after"] = strconv.Itoa(peek.failure.ResetsInSeconds)
+						}
+						*dst = headers
+					}
 					if onErr := getErrorCallback(ctx); onErr != nil {
 						onErr(peek.errCode, peek.errMsg, peek.errMsg)
 					}
@@ -638,4 +645,12 @@ func filterAndInspectSSE(buf string, onParked ParkedCallback, onUsage UsageCallb
 func inspectSSEMetadataComments(buf string, onParked ParkedCallback, onUsage UsageCallback) string {
 	carry, _ := filterAndInspectSSE(buf, onParked, onUsage, nil)
 	return carry
+}
+
+func reportAgyQuota(onQuota QuotaCallback, model, code string, secs int) {
+	if onQuota != nil {
+		if report := agybridge.QuotaReport(model, code, secs); report != nil {
+			onQuota(report)
+		}
+	}
 }

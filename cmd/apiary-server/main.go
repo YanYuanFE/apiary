@@ -61,6 +61,10 @@ func isValidGroupID(groupID string) bool {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--agy-tool-gate" {
+		agybridge.RunToolGate(os.Stdin, os.Stdout)
+		return
+	}
 	strategy, strategyErr := scheduler.ParseStrategy(os.Getenv("APIARY_ROUTING_STRATEGY"))
 	if strategyErr != nil {
 		log.Fatal(strategyErr)
@@ -169,7 +173,7 @@ func main() {
 		case provider.ProviderGrok:
 			_ = os.Remove(filepath.Join(volDir, "auth.json"))
 		case provider.ProviderAgy:
-			_ = os.Remove(filepath.Join(volDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+			_ = agybridge.ClearCredentials(volDir)
 		default:
 			_ = os.Remove(filepath.Join(volDir, ".credentials.json"))
 			_ = os.Remove(filepath.Join(volDir, ".claude.json"))
@@ -702,6 +706,39 @@ func main() {
 			}
 		}
 		return canonical
+	}
+
+	// The caller holds the account operation lock and has fenced live requests.
+	installAgyCredential := func(w http.ResponseWriter, ctx context.Context, acc store.HiveAccount, raw []byte) bool {
+		email := agybridge.CredentialEmail(raw)
+		if email != "" {
+			dup, err := st.FindDuplicateHiveByEmail(ctx, provider.ProviderAgy, email, acc.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return false
+			}
+			if dup != nil {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请在原实例重新授权", email, dup.ID),
+					"code":                "duplicate_account",
+					"existing_account_id": dup.ID,
+				})
+				return false
+			}
+		}
+		if err := localWorkers.Stop(acc.ID); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return false
+		}
+		if err := agybridge.ImportOAuthToken(resolveVolumeDir(acc), raw); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return false
+		}
+		if err := st.SetHiveEmail(context.WithoutCancel(ctx), acc.ID, email); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return false
+		}
+		return true
 	}
 
 	isServableStatus := func(st hive.Status) bool {
@@ -2522,8 +2559,7 @@ func main() {
 					go func() {
 						defer loginCancel()
 						<-loginCtx.Done()
-						if cur, ok := agyLoginSessions.Load(accountID); ok && cur == sess {
-							agyLoginSessions.Delete(accountID)
+						if agyLoginSessions.CompareAndDelete(accountID, sess) {
 							sess.Cancel()
 						}
 					}()
@@ -2544,33 +2580,40 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请提供授权页面返回的 code"})
 					return
 				}
+				unlock := lockAccountOp(accountID)
+				defer unlock()
+				unfence, _, _, ok := loadTracker.TryFenceAccount(accountID, false)
+				if !ok {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "实例仍有进行中的请求或挂起回调，请等待排空后再完成登录"})
+					return
+				}
+				defer unfence()
 				v, ok := agyLoginSessions.LoadAndDelete(accountID)
 				if !ok {
 					writeJSON(w, http.StatusNotFound, map[string]any{"error": "当前实例没有等待中的 agy 登录会话，请先发起 device-auth"})
 					return
 				}
 				sess := v.(*agybridge.LoginSession)
+				defer sess.Cancel()
 				if err := sess.SubmitCode(r.Context(), req.Code); err != nil {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 					return
 				}
-				if accObj, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && accObj != nil {
-					agyVol := resolveVolumeDir(*accObj)
-					if em := agybridge.ExtractEmailFromHome(agyVol); em != "" {
-						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), provider.ProviderAgy, em, accountID); derr == nil && dup != nil {
-							wipeHiveCredentials(provider.ProviderAgy, agyVol)
-							writeJSON(w, http.StatusConflict, map[string]any{
-								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", em, dup.ID),
-								"code":                "duplicate_account",
-								"existing_account_id": dup.ID,
-							})
-							return
-						}
-						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, em)
-					}
+				raw, err := sess.Credential()
+				if err != nil {
+					writeJSON(w, 502, map[string]any{"error": "agy 未写入有效的登录凭据"})
+					return
+				}
+				accObj, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil || accObj == nil || accObj.Provider != provider.ProviderAgy {
+					writeJSON(w, 404, map[string]any{"error": "agy hive not found"})
+					return
+				}
+				if !installAgyCredential(w, r.Context(), *accObj, raw) {
+					return
 				}
 				_ = st.SetAccountAlert(r.Context(), accountID, "", "")
-				markHiveAuthReady(r.Context(), accountID, "cli-login", `{"provider":"agy"}`)
+				markHiveAuthReadyLocked(r.Context(), accountID, "cli-login", `{"provider":"agy"}`)
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "completed": true})
 				return
@@ -2650,21 +2693,8 @@ func main() {
 						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, cred.Email)
 					}
 				case provider.ProviderAgy:
-					if err := agybridge.ImportOAuthToken(volDir, rawCreds); err != nil {
-						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					if !installAgyCredential(w, r.Context(), *acc, rawCreds) {
 						return
-					}
-					if em := agybridge.ExtractEmailFromHome(volDir); em != "" {
-						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, em, accountID); derr == nil && dup != nil {
-							wipeHiveCredentials(acc.Provider, volDir)
-							writeJSON(w, http.StatusConflict, map[string]any{
-								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", em, dup.ID),
-								"code":                "duplicate_account",
-								"existing_account_id": dup.ID,
-							})
-							return
-						}
-						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, em)
 					}
 				default:
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credentials-import 仅适用于 codex / grok / agy 实例"})
@@ -3749,7 +3779,7 @@ func credentialsRecentlyUpdated(prov provider.ProviderName, volDir string, windo
 	case provider.ProviderCodex, provider.ProviderGrok:
 		paths = []string{filepath.Join(volDir, "auth.json")}
 	case provider.ProviderAgy:
-		paths = []string{filepath.Join(volDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")}
+		return agybridge.CredentialsRecentlyUpdated(volDir, window)
 	default:
 		return false
 	}

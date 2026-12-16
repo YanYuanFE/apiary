@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -143,6 +144,11 @@ func (gw *Gateway) matchWakeupPart(key, account, session string, ids, clientIDs 
 			inCalls = false
 			continue
 		}
+		var blocks []wakeItem
+		_ = json.Unmarshal(msg.Content, &blocks)
+		if strings.HasPrefix(session, "agysess_") && len(msg.ToolCalls) == 0 && !slices.ContainsFunc(blocks, func(b wakeItem) bool { return b.Type == "tool_use" }) {
+			continue
+		}
 		if !inCalls {
 			p.calls = nil
 		}
@@ -150,8 +156,6 @@ func (gw *Gateway) matchWakeupPart(key, account, session string, ids, clientIDs 
 		for _, call := range msg.ToolCalls {
 			p.calls = append(p.calls, call.ID)
 		}
-		var blocks []wakeItem
-		_ = json.Unmarshal(msg.Content, &blocks)
 		for _, part := range blocks {
 			if part.Type == "tool_use" {
 				p.calls = append(p.calls, rawMessagesCallID(part.ID))

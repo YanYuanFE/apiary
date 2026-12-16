@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
 	"github.com/apiary-dev/apiary/internal/provider"
 )
@@ -44,12 +45,29 @@ func (gw *Gateway) remapToolIDs(key, conversation, model, path string, body []by
 	}
 	// A renamed or partial result is proof for a live callback only.
 	// Cold conversion may synthesize missing siblings or escape IDs.
-	live := protocolTranslation{liveTools: true}
-	messages, _, err := live.request(provider.ProtocolForPath(path), provider.ProtocolMessages, body, model)
+	live := protocolTranslation{liveTools: true, agyTools: true}
+	var digest string
+	var names []string
+	protocol := provider.ProtocolForPath(path)
+	if gw.hasToolMatchPrefix(key, model, "agy-") {
+		if chat, _, err := live.request(protocol, provider.ProtocolChat, body, model); err == nil {
+			digest, names = agybridge.ToolResultMatch(chat, agybridge.ToolScope(key, conversation))
+		}
+		if digest != "" {
+			if matched := gw.matchDigest(key, model, digest, names, ids); len(matched) > 0 {
+				return matched
+			}
+		}
+	}
+	messages, _, err := live.request(protocol, provider.ProtocolMessages, body, model)
 	if err != nil {
 		return nil
 	}
-	digest, names := claudebridge.ToolResultMatch(messages, key, conversation)
+	digest, names = claudebridge.ToolResultMatch(messages, key, conversation)
+	return gw.matchDigest(key, model, digest, names, ids)
+}
+
+func (gw *Gateway) matchDigest(key, model, digest string, names, ids []string) []string {
 	if digest == "" {
 		return nil
 	}
@@ -64,7 +82,7 @@ func (gw *Gateway) remapToolIDs(key, conversation, model, path string, body []by
 		}
 	}
 	for id, r := range gw.parkedCalls {
-		if r.gatewayKeyID != key || r.match != digest || r.sessionID == "" || !r.expiresAt.After(now) {
+		if r.gatewayKeyID != key || r.match != digest || (r.model != "" && r.model != model && provider.BaseModelID(r.model) != provider.BaseModelID(model)) || r.sessionID == "" || !r.expiresAt.After(now) {
 			continue
 		}
 		if run.sessionID != "" && (run.sessionID != r.sessionID || run.accountID != r.accountID || run.round != r.round) {
@@ -94,13 +112,15 @@ func (gw *Gateway) remapToolIDs(key, conversation, model, path string, body []by
 }
 
 // A client may send native tool outputs on every turn. Only pay for
-// translating them to Messages when a live Claude run could match.
-func (gw *Gateway) hasToolMatch(key, model string) bool {
+// translating them when a live native run could match.
+func (gw *Gateway) hasToolMatch(key, model string) bool { return gw.hasToolMatchPrefix(key, model, "") }
+
+func (gw *Gateway) hasToolMatchPrefix(key, model, prefix string) bool {
 	gw.parkedMu.Lock()
 	defer gw.parkedMu.Unlock()
 	now := time.Now()
 	for _, r := range gw.parkedCalls {
-		if r.gatewayKeyID == key && r.sessionID != "" && r.match != "" && now.Before(r.expiresAt) &&
+		if r.gatewayKeyID == key && r.sessionID != "" && r.match != "" && strings.HasPrefix(r.match, prefix) && now.Before(r.expiresAt) &&
 			(r.model == "" || r.model == model || provider.BaseModelID(r.model) == provider.BaseModelID(model)) {
 			return true
 		}

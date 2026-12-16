@@ -19,26 +19,25 @@ import (
 
 const (
 	maxAgySpares    = 3
-	agySpareIdleTTL = 5 * time.Minute
+	agySpareIdleTTL = 15 * time.Minute
 )
 
 // agyLiveTerminal owns a running `agy` PTY process, its temp workspace, and optional MCP server.
 // It can be pre-warmed or retained in the spares pool across turns to eliminate cold-start latency
 // (matching Magpie agy-tui's launch + spares).
 type agyLiveTerminal struct {
-	workDir     string
-	ptmx        *os.File
-	cmd         *exec.Cmd
-	mcpSrv      *agyMCPServer
-	exitedCh    chan error
-	screenMu    *sync.Mutex
-	screenBuf   *strings.Builder
-	readyCh      chan struct{}
-	bootNoticeCh chan *agyScreenError
-	logsBefore   map[string]bool
-	convID      string
-	dbPath      string
-	knownDBs    map[string]bool
+	workDir    string
+	ptmx       *os.File
+	cmd        *exec.Cmd
+	mcpSrv     *agyMCPServer
+	exitedCh   chan error
+	screenMu   *sync.Mutex
+	screenBuf  *strings.Builder
+	redraw     chan struct{}
+	logsBefore *agyLogs
+	convID     string
+	dbPath     string
+	knownDBs   map[string]bool
 
 	bootDone    chan struct{}
 	bootErr     error
@@ -66,7 +65,7 @@ func (t *agyLiveTerminal) cleanup() {
 		}
 		if t.cmd != nil && t.cmd.Process != nil {
 			_ = t.cmd.Process.Kill()
-			_, _ = t.cmd.Process.Wait()
+			_ = t.cmd.Wait()
 		}
 		if t.workDir != "" {
 			_ = os.RemoveAll(t.workDir)
@@ -81,10 +80,12 @@ type agySpareEntry struct {
 }
 
 type agySparePool struct {
-	mu      sync.Mutex
-	closed  bool
-	entries map[string]*agySpareEntry
-	order   []string // FIFO eviction order
+	launches sync.WaitGroup
+	mu       sync.Mutex
+	closed   bool
+	entries  map[string]*agySpareEntry
+	retiring map[*agyLiveTerminal]bool
+	order    []string // FIFO eviction order
 }
 
 func agySparesDisabled() bool {
@@ -163,6 +164,7 @@ func (p *agySparePool) put(key string, term *agyLiveTerminal) bool {
 			if old.timer != nil {
 				old.timer.Stop()
 			}
+			p.markRetiring(old.term)
 			evicted = append(evicted, old.term)
 		}
 	}
@@ -175,7 +177,7 @@ func (p *agySparePool) put(key string, term *agyLiveTerminal) bool {
 	p.mu.Unlock()
 
 	for _, old := range evicted {
-		go old.cleanup()
+		go p.retire(old)
 	}
 	return true
 }
@@ -196,14 +198,18 @@ func (p *agySparePool) drop(key string, expected *agyLiveTerminal) {
 	if entry.timer != nil {
 		entry.timer.Stop()
 	}
+	p.markRetiring(entry.term)
 	p.mu.Unlock()
-	entry.term.cleanup()
+	p.retire(entry.term)
 }
 
 func (p *agySparePool) closeAll() {
 	p.mu.Lock()
 	p.closed = true
 	var toClose []*agyLiveTerminal
+	for term := range p.retiring {
+		toClose = append(toClose, term)
+	}
 	for _, entry := range p.entries {
 		if entry.timer != nil {
 			entry.timer.Stop()
@@ -217,6 +223,7 @@ func (p *agySparePool) closeAll() {
 	for _, term := range toClose {
 		term.cleanup()
 	}
+	p.launches.Wait()
 }
 
 func (p *agySparePool) removeOrderLocked(key string) {
@@ -330,9 +337,8 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		exitedCh:   make(chan error, 1),
 		screenMu:   &sync.Mutex{},
 		screenBuf:  &strings.Builder{},
-		readyCh:      make(chan struct{}, 1),
-		bootNoticeCh: make(chan *agyScreenError, 1),
-		logsBefore:   logsBefore,
+		redraw:     make(chan struct{}, 1),
+		logsBefore: logsBefore,
 		convID:     convID,
 		dbPath:     dbPath,
 		knownDBs:   knownDBs,
@@ -341,166 +347,8 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 	}
 	term.alive.Store(true)
 
-	// PTY reader goroutine: answers terminal capability queries, auto-accepts isolated folder trust,
-	// and signals readiness when ANSI-stripped output contains `? for shortcuts`.
-	go func() {
-		buf := make([]byte, 8192)
-		readySent := false
-		trustConfirmed := false
-		for {
-			n, rerr := ptmx.Read(buf)
-			if n > 0 {
-				chunk := string(buf[:n])
-				answerTerminalQueries(ptmx, chunk)
-				term.screenMu.Lock()
-				term.screenBuf.WriteString(chunk)
-				if term.screenBuf.Len() > 64<<10 {
-					s := term.screenBuf.String()
-					term.screenBuf.Reset()
-					term.screenBuf.WriteString(s[len(s)-(32<<10):])
-				}
-				cur := term.screenBuf.String()
-				term.screenMu.Unlock()
-				if !readySent {
-					clean := stripAgyANSI(cur)
-					if !trustConfirmed && detectAgyPromptKind(cur) == "trust" {
-						trustConfirmed = true
-						_, _ = ptmx.Write([]byte("\r"))
-					}
-					if strings.Contains(clean, readyMarker) {
-						readySent = true
-						select {
-						case term.readyCh <- struct{}{}:
-						default:
-						}
-					} else if se := detectAgyStartupRefusal(cur); se != nil {
-						readySent = true
-						select {
-						case term.bootNoticeCh <- se:
-						default:
-						}
-					}
-				}
-			}
-			if rerr != nil {
-				term.alive.Store(false)
-				term.exitedCh <- rerr
-				return
-			}
-		}
-	}()
-
-	// Boot watcher goroutine: waits for readyCh + bounded experiments settle, then closes bootDone.
-	go func() {
-		defer close(term.bootDone)
-		defer cancelBoot()
-		logPoll := time.NewTicker(500 * time.Millisecond)
-		defer logPoll.Stop()
-		for {
-			select {
-			case <-term.readyCh:
-				goto ready
-			case se := <-term.bootNoticeCh:
-				term.bootStatus = se.Status
-				term.bootErrCode = se.ErrCode
-				term.bootErr = fmt.Errorf("%s", se.Message)
-				term.cleanup()
-				return
-			case <-logPoll.C:
-				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-			case <-term.exitedCh:
-				term.screenMu.Lock()
-				raw := term.screenBuf.String()
-				term.screenMu.Unlock()
-				if se := detectAgyStartupRefusal(raw); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-				snippet := summarizePTYOutput(raw)
-				msg := "agy exited before showing prompt"
-				if snippet != "" {
-					msg += ": " + snippet
-				}
-				term.bootStatus = 502
-				term.bootErrCode = "agy_exited_early"
-				term.bootErr = fmt.Errorf("%s", msg)
-				term.cleanup()
-				return
-			case <-bootCtx.Done():
-				term.screenMu.Lock()
-				raw := term.screenBuf.String()
-				term.screenMu.Unlock()
-				if se := detectAgyStartupRefusal(raw); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-				snippet := summarizePTYOutput(raw)
-				msg := "timed out waiting for agy TUI prompt"
-				if snippet != "" {
-					msg += ": " + snippet
-				}
-				term.bootStatus = 504
-				term.bootErrCode = "agy_start_timeout"
-				term.bootErr = fmt.Errorf("%s", msg)
-				term.cleanup()
-				return
-			}
-		}
-	ready:
-		if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
-			term.bootStatus = se.Status
-			term.bootErrCode = se.ErrCode
-			term.bootErr = fmt.Errorf("%s", se.Message)
-			term.cleanup()
-			return
-		}
-		if len(term.logsBefore) > 0 {
-			settleDeadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(settleDeadline) {
-				if se := detectAgyLogRefusal(h.cfg.HomeDir, term.workDir, term.logsBefore); se != nil {
-					term.bootStatus = se.Status
-					term.bootErrCode = se.ErrCode
-					term.bootErr = fmt.Errorf("%s", se.Message)
-					term.cleanup()
-					return
-				}
-				if agyExperimentsReady(h.cfg.HomeDir, term.workDir, term.logsBefore) {
-					break
-				}
-				select {
-				case <-bootCtx.Done():
-					return
-				case <-time.After(100 * time.Millisecond):
-				}
-			}
-		}
-	}()
+	go term.readScreen()
+	go term.waitForPrompt(bootCtx, h.cfg.HomeDir)
 
 	return term, nil
 }
@@ -514,10 +362,13 @@ func (h *WorkerHandler) prewarmFreshSpare(agyModel string, parsedTools []agyMCPT
 	key := agySpareKey(agyModel, toolsHash, "", "")
 	h.spares.mu.Lock()
 	skip := h.spares.closed || (h.spares.entries != nil && h.spares.entries[key] != nil)
-	h.spares.mu.Unlock()
 	if skip {
+		h.spares.mu.Unlock()
 		return
 	}
+	h.spares.launches.Add(1)
+	h.spares.mu.Unlock()
+	defer h.spares.launches.Done()
 	term, err := h.launchAgyTerminal(agyModel, "", "", parsedTools)
 	if err != nil {
 		return
@@ -525,4 +376,45 @@ func (h *WorkerHandler) prewarmFreshSpare(agyModel string, parsedTools []agyMCPT
 	if !h.spares.put(key, term) {
 		term.cleanup()
 	}
+}
+
+// A checkpoint must not be restored beneath a live SQLite connection.
+func (p *agySparePool) dropConversation(id string) {
+	p.mu.Lock()
+	var old []*agyLiveTerminal
+	for term := range p.retiring {
+		if term.convID == id {
+			old = append(old, term)
+		}
+	}
+	for k, s := range p.entries {
+		if s.term.convID != id {
+			continue
+		}
+		delete(p.entries, k)
+		p.removeOrderLocked(k)
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		old = append(old, s.term)
+	}
+	p.mu.Unlock()
+	for _, term := range old {
+		term.cleanup()
+	}
+}
+
+// Caller holds p.mu. A checkpoint restore must be able to find a spare
+// until the old process has actually closed its SQLite connection.
+func (p *agySparePool) markRetiring(t *agyLiveTerminal) {
+	if p.retiring == nil {
+		p.retiring = map[*agyLiveTerminal]bool{}
+	}
+	p.retiring[t] = true
+}
+func (p *agySparePool) retire(t *agyLiveTerminal) {
+	t.cleanup()
+	p.mu.Lock()
+	delete(p.retiring, t)
+	p.mu.Unlock()
 }

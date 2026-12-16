@@ -17,6 +17,15 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--agy-tool-gate" {
+		RunToolGate(os.Stdin, os.Stdout)
+		return
+	}
+	_ = os.Setenv("AGY_TUI_EXPERIMENTS_MS", "1")
+	os.Exit(m.Run())
+}
+
 func TestDefaultAgentFilesAndToolShortName(t *testing.T) {
 	dir := t.TempDir()
 	home := t.TempDir()
@@ -24,7 +33,7 @@ func TestDefaultAgentFilesAndToolShortName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteDefaultAgentFiles: %v", err)
 	}
-	if !strings.Contains(settingsJSON, `"read_file(*)"`) || !strings.Contains(settingsJSON, `"mcp(magpie/*)"`) {
+	if !strings.Contains(settingsJSON, `"read_file(*)"`) || !strings.Contains(settingsJSON, `"mcp(tools/*)"`) {
 		t.Fatalf("unexpected inline settings JSON: %s", settingsJSON)
 	}
 	for _, p := range []string{
@@ -41,10 +50,10 @@ func TestDefaultAgentFilesAndToolShortName(t *testing.T) {
 	if !strings.Contains(string(skillsRaw), `"exclude":[`) {
 		t.Fatalf("skills.json must use {\"exclude\":[...]}, got %s", string(skillsRaw))
 	}
-	// Verify tool-gate.sh allows mcp_magpie_* and denies built-in tools with exit 0.
+	// Verify tool-gate.sh allows mcp_tools_* and denies built-in tools with exit 0.
 	gatePath := filepath.Join(dir, ".agents", "tool-gate.sh")
 	allowCmd := exec.Command(gatePath)
-	allowCmd.Stdin = strings.NewReader(`{"toolCall":{"name":"mcp_magpie_search"}}`)
+	allowCmd.Stdin = strings.NewReader(`{"toolCall":{"name":"mcp_tools_search"}}`)
 	allowOut, err := allowCmd.Output()
 	if err != nil || !strings.Contains(string(allowOut), `"decision":"allow"`) {
 		t.Fatalf("expected allow exit 0, got err=%v out=%s", err, string(allowOut))
@@ -56,7 +65,7 @@ func TestDefaultAgentFilesAndToolShortName(t *testing.T) {
 		t.Fatalf("expected deny exit 0, got err=%v out=%s", err, string(denyOut))
 	}
 
-	// ShortToolName keeps short clean names and hashes long MCP plugin names into <= 53 chars.
+	// ShortToolName keeps short clean names and hashes long MCP plugin names into <= 54 chars.
 	if got := ShortToolName("read_file"); got != "read_file" {
 		t.Fatalf("expected read_file unchanged, got %q", got)
 	}
@@ -127,6 +136,9 @@ func TestLiveSQLiteProtobufReadAndUsageParse(t *testing.T) {
 
 func TestWorkerHandlerInteractivePTYAndConcurrentIsolation(t *testing.T) {
 	home := t.TempDir()
+	if err := ImportOAuthToken(home, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
 	convDir := ConversationsDir(home)
 	if err := os.MkdirAll(convDir, 0o700); err != nil {
 		t.Fatal(err)

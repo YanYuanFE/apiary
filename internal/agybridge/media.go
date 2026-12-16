@@ -244,10 +244,18 @@ func extractMsgParts(content any, media *[]agyMedia) (string, error) {
 			}
 			typ, _ := item["type"].(string)
 			switch typ {
-			case "", "text", "input_text":
+			case "", "text", "input_text", "output_text":
 				if t, ok := item["text"].(string); ok {
 					parts = append(parts, t)
 				}
+			case "image":
+				mime, _ := item["mimeType"].(string)
+				data, _ := item["data"].(string)
+				img, err := decodeAgyMediaURL("data:"+mime+";base64,"+data, "")
+				if err != nil {
+					return "", err
+				}
+				addMedia(img)
 			case "image_url", "input_image":
 				var rawURL string
 				switch iv := item["image_url"].(type) {

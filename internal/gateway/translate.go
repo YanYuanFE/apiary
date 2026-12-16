@@ -41,6 +41,7 @@ func TranslateRequestBody(from, to provider.Protocol, body []byte, strippedModel
 }
 
 type protocolTranslation struct {
+	agyTools  bool
 	tools     responseTools
 	liveTools bool
 	carry     *reasoningAttempt
@@ -96,6 +97,7 @@ func (t *protocolTranslation) request(from, to provider.Protocol, body []byte, s
 	}
 	t.tools = ir.responseTools
 	ir.liveTools = t.liveTools
+	ir.agyTools = t.agyTools
 	clientStream := ir.Stream
 	if strippedModel != "" {
 		ir.Model = strippedModel

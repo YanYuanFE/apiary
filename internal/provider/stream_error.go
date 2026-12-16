@@ -10,14 +10,22 @@ import (
 
 // StreamError keeps the provider's machine-readable error across wire formats.
 type StreamError struct {
-	Type    string          `json:"type,omitempty"`
-	Code    string          `json:"code,omitempty"`
-	Message string          `json:"message"`
-	Param   json.RawMessage `json:"param,omitempty"`
-	Status  int             `json:"status,omitempty"`
+	ResetsInSeconds int             `json:"resets_in_seconds,omitempty"`
+	NoRetry         bool            `json:"noRetry,omitempty"`
+	Type            string          `json:"type,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	Message         string          `json:"message"`
+	Param           json.RawMessage `json:"param,omitempty"`
+	Status          int             `json:"status,omitempty"`
 }
 
 func (e StreamError) WriteHTTP(w http.ResponseWriter) {
+	if e.ResetsInSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(e.ResetsInSeconds))
+	}
+	if e.NoRetry {
+		w.Header().Set("X-Should-Retry", "false")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.Status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
@@ -46,6 +54,8 @@ func DecodeStreamError(data []byte) StreamError {
 			_ = json.Unmarshal(v, &obj)
 			continue
 		}
+		_ = json.Unmarshal(obj["resets_in_seconds"], &e.ResetsInSeconds)
+		_ = json.Unmarshal(obj["noRetry"], &e.NoRetry)
 		_ = json.Unmarshal(obj["code"], &e.Code)
 		_ = json.Unmarshal(obj["type"], &e.Type)
 		_ = json.Unmarshal(obj["message"], &e.Message)

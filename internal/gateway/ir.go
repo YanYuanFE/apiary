@@ -113,6 +113,7 @@ type IRFormat struct {
 // IRRequest is the canonical representation shared across /v1/messages,
 // /v1/chat/completions, and /v1/responses (modeled after Magpie's gateway/ir.go).
 type IRRequest struct {
+	agyTools          bool
 	messagesThinking  bool // enabled or adaptive, even if the client supplied no effort
 	includeSealed     bool
 	responseTools     responseTools
@@ -867,6 +868,9 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 				})
 			case IRPartToolResult:
 				toolResults = append(toolResults, p)
+				if req.agyTools {
+					continue
+				}
 				for _, img := range p.Images {
 					hasMedia = true
 					multiParts = append(multiParts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": img.imageURL()}})
@@ -875,11 +879,23 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 		}
 
 		for _, tr := range toolResults {
-			msgs = append(msgs, map[string]any{
-				"role":         "tool",
-				"tool_call_id": tr.CallID,
-				"content":      tr.Text,
-			})
+			result := map[string]any{"role": "tool", "tool_call_id": tr.CallID, "content": tr.Text}
+			if req.agyTools {
+				if tr.IsError {
+					result["is_error"] = true
+				}
+				if len(tr.Images) > 0 {
+					parts := []map[string]any{}
+					if tr.Text != "" {
+						parts = append(parts, map[string]any{"type": "text", "text": tr.Text})
+					}
+					for _, img := range tr.Images {
+						parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": img.imageURL()}})
+					}
+					result["content"] = parts
+				}
+			}
+			msgs = append(msgs, result)
 		}
 
 		if len(textParts) > 0 || hasMedia || len(toolCalls) > 0 || len(reasoningParts) > 0 {

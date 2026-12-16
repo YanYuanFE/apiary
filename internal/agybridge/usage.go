@@ -40,6 +40,9 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	if strings.TrimSpace(agyBin) == "" {
 		return nil, errors.New("agy binary not configured")
 	}
+	if signedOut(homeDir) {
+		return nil, &UsageRefusalError{Status: 401, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: "agy is signed out; sign in again"}
+	}
 	tmpDir, err := os.MkdirTemp("", "apiary-agy-usage-*")
 	if err != nil {
 		return nil, err
@@ -55,8 +58,6 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, agyBin, "usage", "--output-format", "json")
-	cmd.Dir = tmpDir
 	env := AgyEnv(homeDir, os.Environ())
 	env = append(env,
 		"PATH="+tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -65,17 +66,34 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 	}
-	cmd.Env = env
-
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-
+	run := func(args ...string) error {
+		stdout.Reset()
+		stderr.Reset()
+		cmd := exec.CommandContext(runCtx, agyBin, args...)
+		cmd.Dir = tmpDir
+		cmd.Env = env
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	}
+	args := []string{"usage", "--output-format", "json"}
+	var earlier string
+	if dir := usageOnlyDir(homeDir, tmpDir, time.Now()); dir != "" {
+		_ = run(append([]string{"--gemini_dir", dir}, args...)...)
+		if runCtx.Err() != nil {
+			return nil, runCtx.Err()
+		}
+		if report, err := ParseUsageJSON(stdout.Bytes()); err == nil && len(report.Windows) > 0 {
+			return report, nil
+		}
+		earlier = stderr.String()
+	}
+	runErr := run(args...)
 	rawOut := strings.TrimSpace(stdout.String())
 	if rawOut == "" {
 		if se := detectAgyStartupRefusal(stderr.String()); se != nil {
-			se = guardAgyAuthFailure(se, homeDir, readAgyTurnLogs(homeDir, tmpDir, logsBefore), stderr.String())
+			se = guardAgyAuthFailure(se, homeDir, readAgyTurnLogs(homeDir, tmpDir, logsBefore), earlier+"\n"+stderr.String())
 			return nil, &UsageRefusalError{Status: se.Status, ErrType: se.ErrType, ErrCode: se.ErrCode, Message: se.Message}
 		}
 		if se := detectAgyLogRefusal(homeDir, tmpDir, logsBefore); se != nil {
@@ -362,4 +380,51 @@ func ResolveAgyModel(model, effort string) string {
 		eff = "high"
 	}
 	return m + "-" + eff
+}
+
+// Quota reads need the sign-in, never a second backend scanning live conversations.
+// Leave renewal in the account directory so an atomic token replacement persists.
+func usageOnlyDir(home, work string, now time.Time) string {
+	raw, err := readToken(home)
+	if err != nil {
+		return ""
+	}
+	cred, err := parseCredential(raw)
+	if err != nil || cred.Token == nil {
+		return ""
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, cred.Token.Expiry)
+	if err != nil || expiry.Sub(now) < 15*time.Minute {
+		return ""
+	}
+	dir := filepath.Join(work, "usage")
+	if os.MkdirAll(filepath.Join(dir, "antigravity-cli"), 0700) != nil {
+		return ""
+	}
+	base, err := filepath.Abs(filepath.Join(home, ".gemini"))
+	if err != nil {
+		return ""
+	}
+	for _, name := range []string{"config", "antigravity-cli/antigravity-oauth-token", "antigravity-cli/antigravity-oauth-token-unified", "antigravity-cli/antigravity-oauth-token-unified-session", "antigravity-cli/settings.json", "antigravity-cli/installation_id", "antigravity-cli/jetski_state.pbtxt"} {
+		src := filepath.Join(base, name)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil || os.Symlink(src, filepath.Join(dir, name)) != nil {
+			return ""
+		}
+	}
+	return dir
+}
+
+// Only a confirmed quota notice can supply a missing pool reset.
+func QuotaReport(model, code string, secs int) *provider.UsageReport {
+	if code != "agy_quota_reached" || secs <= 0 {
+		return nil
+	}
+	pool := provider.ModelPool(provider.ProviderAgy, model)
+	if pool == "" {
+		return nil
+	}
+	until := time.Now().UTC().Add(time.Duration(min(secs, 7*24*3600)) * time.Second)
+	return &provider.UsageReport{UsageScope: "partial", Windows: []provider.UsageWindow{{Name: pool, Pool: pool, Utilization: 100, ResetsAt: until.Format(time.RFC3339)}}}
 }

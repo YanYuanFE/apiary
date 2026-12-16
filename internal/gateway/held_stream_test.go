@@ -45,9 +45,10 @@ func TestHeldPreludeLateFailure(t *testing.T) {
 		rec := httptest.NewRecorder()
 		lead := &heldStream{ResponseWriter: rec, protocol: proto}
 		lead.keepAlive()
+		lead.Header().Set("Retry-After", "91")
 		writeErr(lead, http.StatusTooManyRequests, "rate_limit_error", "limited", "try later")
 		lead.finish()
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), kind) || !strings.Contains(rec.Body.String(), "limited") || strings.Contains(rec.Body.String(), "\n\n{") {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), kind) || !strings.Contains(rec.Body.String(), `"resets_in_seconds":91`) || !strings.Contains(rec.Body.String(), "limited") || strings.Contains(rec.Body.String(), "\n\n{") {
 			t.Fatal(rec.Body.String())
 		}
 	}

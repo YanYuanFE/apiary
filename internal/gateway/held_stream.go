@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
@@ -69,6 +70,13 @@ func (w *heldStream) finish() {
 	}
 	e := provider.DecodeStreamError(w.failure.Bytes())
 	e.Status = w.status
+	// A keepalive already committed the HTTP headers. Carry the final
+	// attempt's numeric retry delay on the stream failure instead.
+	if w.status == http.StatusTooManyRequests && e.ResetsInSeconds == 0 {
+		if secs, err := strconv.Atoi(w.Header().Get("Retry-After")); err == nil && secs > 0 {
+			e.ResetsInSeconds = secs
+		}
+	}
 	c := newIRCollector(w.protocol, w.model, true, w.ResponseWriter)
 	c.failure = &e
 	c.writeFailure(e.Message)

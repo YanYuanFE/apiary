@@ -154,7 +154,7 @@ func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, fina
 		groups = append(groups, agySeedStep{Role: role, Text: text})
 	}
 
-	for _, m := range req.Messages {
+	for _, m := range replayToolHistory(req.Messages) {
 		partText, perr := extractMsgParts(m.Content, &media)
 		if perr != nil {
 			return nil, "", nil, perr
@@ -170,14 +170,6 @@ func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, fina
 		case "assistant":
 			if text != "" {
 				addGroup("model", text)
-			}
-		case "tool":
-			if text != "" {
-				label := "Tool result"
-				if strings.TrimSpace(m.ToolCallID) != "" {
-					label = fmt.Sprintf("Tool result (%s)", strings.TrimSpace(m.ToolCallID))
-				}
-				addGroup("user", label+": "+text)
 			}
 		default:
 			if text != "" {
@@ -378,154 +370,6 @@ func WriteSeededConversation(homeDir, workDir string, steps []agySeedStep) (stri
 	}
 	closed = true
 	return convID, nil
-}
-
-// agyExperimentsReady checks agy's new log files for experiment refresh completion
-// (matching Magpie seed.mjs experimented) so AGENTS.md/MCP/hooks are loaded before pasting.
-func agyExperimentsReady(homeDir, workDir string, logsBefore map[string]bool) bool {
-	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		return false
-	}
-	base := filepath.Base(workDir)
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(logDir, name))
-		if err != nil {
-			continue
-		}
-		text := string(data)
-		if !strings.Contains(text, base) {
-			continue
-		}
-		if strings.Contains(text, "Experiments refreshed after login") || strings.Contains(text, "Failed to refresh experiments") {
-			return true
-		}
-	}
-	return false
-}
-
-func readAgyTurnLogs(homeDir, workDir string, logsBefore map[string]bool) string {
-	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		return ""
-	}
-	base := filepath.Base(workDir)
-	var b strings.Builder
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(logDir, name))
-		if err != nil {
-			continue
-		}
-		text := string(data)
-		if base != "" && !strings.Contains(text, base) {
-			continue
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(text)
-	}
-	return b.String()
-}
-
-// detectAgyLogRefusal scans newly created agy log files for this turn's workDir to catch
-// fatal startup refusals (e.g. PERMISSION_DENIED #3501 / verification required / auth expired)
-// that agy writes to cli.log even when the TUI screen stays on a blank/loading frame.
-func detectAgyLogRefusal(homeDir, workDir string, logsBefore map[string]bool) *agyScreenError {
-	text := readAgyTurnLogs(homeDir, workDir, logsBefore)
-	if text == "" {
-		return nil
-	}
-	if se := detectAgyStartupRefusal(text); se != nil {
-		return guardAgyAuthFailure(se, homeDir, text, "")
-	}
-	return nil
-}
-
-func snapshotAgyLogs(homeDir string) map[string]bool {
-	out := make(map[string]bool)
-	entries, err := os.ReadDir(filepath.Join(homeDir, ".gemini", "antigravity-cli", "log"))
-	if err != nil {
-		return out
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".log") {
-			out[e.Name()] = true
-		}
-	}
-	return out
-}
-
-// snapshotAgyLogOffsets records the current file sizes of newly created agy log files
-// belonging to workDir right before a turn executes, so repeated-429 detection on reused
-// terminals only inspects bytes written by the current turn.
-func snapshotAgyLogOffsets(homeDir, workDir string, logsBefore map[string]bool) map[string]int64 {
-	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		return nil
-	}
-	base := filepath.Base(workDir)
-	offsets := make(map[string]int64)
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
-			continue
-		}
-		fullPath := filepath.Join(logDir, name)
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		if base != "" && !strings.Contains(string(data), base) {
-			continue
-		}
-		offsets[name] = int64(len(data))
-	}
-	return offsets
-}
-
-// detectAgyTurnLogRateLimit inspects bytes appended to this turn's agy cli.log since
-// startOffsets and returns a 429 error once agy enters multi-attempt 429 backoff.
-func detectAgyTurnLogRateLimit(homeDir, workDir string, logsBefore map[string]bool, startOffsets map[string]int64) *agyScreenError {
-	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		return nil
-	}
-	base := filepath.Base(workDir)
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".log") || logsBefore[name] {
-			continue
-		}
-		fullPath := filepath.Join(logDir, name)
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		if base != "" && !strings.Contains(string(data), base) {
-			continue
-		}
-		offset := startOffsets[name]
-		if offset < 0 || int(offset) >= len(data) {
-			continue
-		}
-		if se := detectAgyRetryRateLimit(string(data[offset:])); se != nil {
-			return se
-		}
-	}
-	return nil
 }
 
 // forgetAgyConversation removes a temporary/failed conversation's SQLite files and brain

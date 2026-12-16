@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,7 +15,7 @@ import (
 )
 
 func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
-	tools := parseOpenAITools([]any{
+	tools, err := parseOpenAIToolsWithChoice([]any{
 		map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -22,7 +24,10 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 				"parameters":  map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
 			},
 		},
-	})
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(tools) != 1 || tools[0].OrigName != "get_weather" {
 		t.Fatalf("unexpected parsed tools: %+v", tools)
 	}
@@ -92,12 +97,12 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 	}
 
 	// Late/mismatched callback ID must NOT hijack or evict the parked session.
-	if stale := h.claimParkedTurn(sessID, []agyIncomingToolResult{{CallID: "call_stale_from_prev_turn", Content: "old"}}); stale != nil {
+	if stale := h.claimParkedTurn(context.Background(), sessID, "", "", "", chatReq{}, []agyIncomingToolResult{{CallID: "call_stale_from_prev_turn", Content: "old"}}); stale != nil {
 		t.Fatal("stale tool_call_id should not claim active parked turn")
 	}
 
 	// Turn 2: caller resumes with tool result -> MCP tools/call unblocks with result.
-	claimed := h.claimParkedTurn(sessID, []agyIncomingToolResult{{CallID: callID, Content: "Sunny, 24C"}})
+	claimed := h.claimParkedTurn(context.Background(), sessID, "", "", "", chatReq{}, []agyIncomingToolResult{{CallID: callID, Content: "Sunny, 24C"}})
 	if claimed != turn {
 		t.Fatalf("expected to claim parked turn")
 	}
@@ -111,7 +116,15 @@ func TestAgyMCPToolParkAndResumeCycle(t *testing.T) {
 	}
 
 	// Simulate final reply text + process exit on resumed turn.
-	turn.sentText = "It is sunny and 24C in Tokyo."
+	turn.dbPath = liveTestDB(t, "It is sunny and 24C in Tokyo.", stepStatusCompleted)
+	turn.baseKnown = true
+	file := transcriptFile(h.cfg.HomeDir, turn.dbPath)
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`{"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"content":"It is sunny and 24C in Tokyo."}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	turn.exitedCh <- nil
 	rec2 := httptest.NewRecorder()
 	h.driveTurnLoop(context.Background(), rec2, "claude-opus-5-5", false, turn)

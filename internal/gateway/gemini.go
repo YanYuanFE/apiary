@@ -199,12 +199,16 @@ func geminiModelObject(m provider.ModelOption) map[string]any {
 	if desc == "" && m.Provider != "" {
 		desc = string(m.Provider)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"name":                       "models/" + m.ID,
 		"displayName":                display,
 		"description":                desc,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
 	}
+	if m.Provider == provider.ProviderAgy {
+		out["inputTokenLimit"] = provider.AgyContextLength(m.ID)
+	}
+	return out
 }
 
 func (gw *Gateway) listAuthorizedModels(r *http.Request) ([]provider.ModelOption, int, string, string) {
@@ -794,6 +798,7 @@ func geminiToOpenAIChat(camelBody []byte, model string, stream bool) ([]byte, bo
 				openByName[fr.Name] = slices.DeleteFunc(openByName[fr.Name], func(x string) bool { return x == id })
 
 				text := geminiFunctionResponseText(fr.Response)
+				var images []any
 				for _, sp := range fr.Parts {
 					switch {
 					case sp.Text != "" && !sp.Thought:
@@ -802,17 +807,32 @@ func geminiToOpenAIChat(camelBody []byte, model string, stream bool) ([]byte, bo
 						}
 						text += sp.Text
 					case sp.InlineData != nil && sp.InlineData.Data != "":
-						trailingUserParts = append(trailingUserParts, geminiInlineDataPart(sp.InlineData.MimeType, sp.InlineData.Data))
+						part := geminiInlineDataPart(sp.InlineData.MimeType, sp.InlineData.Data)
+						if part["type"] == "image_url" {
+							images = append(images, part)
+						} else {
+							trailingUserParts = append(trailingUserParts, part)
+						}
 					case sp.FileData != nil && sp.FileData.FileURI != "":
-						trailingUserParts = append(trailingUserParts, geminiFileDataPart(sp.FileData.MimeType, sp.FileData.FileURI))
+						part := geminiFileDataPart(sp.FileData.MimeType, sp.FileData.FileURI)
+						if part["type"] == "image_url" {
+							images = append(images, part)
+						} else {
+							trailingUserParts = append(trailingUserParts, part)
+						}
 					}
 				}
-				messages = append(messages, map[string]any{
-					"role":         "tool",
-					"tool_call_id": id,
-					"name":         fr.Name,
-					"content":      text,
-				})
+				var content any = text
+				// Bare models are resolved later. Preserve image ownership in
+				// Chat so both Agy and cross-protocol IR see the original call.
+				if len(images) > 0 {
+					var parts []any
+					if text != "" {
+						parts = append(parts, map[string]any{"type": "text", "text": text})
+					}
+					content = append(parts, images...)
+				}
+				messages = append(messages, map[string]any{"role": "tool", "tool_call_id": id, "name": fr.Name, "content": content})
 
 			case p.FunctionCall != nil:
 				if responseTurn {

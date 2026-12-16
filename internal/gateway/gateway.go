@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"io"
 	"math"
 	"net/http"
@@ -972,11 +973,11 @@ func (gw *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 		case provider.ProviderGemini:
 			owner = "google"
 		}
-		data = append(data, map[string]any{
-			"id":       m.ID,
-			"object":   "model",
-			"owned_by": owner,
-		})
+		entry := map[string]any{"id": m.ID, "object": "model", "owned_by": owner}
+		if prov == provider.ProviderAgy {
+			entry["context_length"] = provider.AgyContextLength(m.ID)
+		}
+		data = append(data, entry)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1091,10 +1092,26 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	incomingCallIDs := clientCallIDs
 	stickyPod, stickySession, isToolWakeup := gw.peekToolCallRoutes(keyRec.ID, meta.Model, incomingCallIDs)
 	affKey := hashSessionAffinityKey(keyRec.ID, extractClientSessionHint(r, inspectable))
-	if !isToolWakeup && len(clientCallIDs) > 0 && (!explicitProv || prov == provider.ProviderClaudeCode) {
+	if !isToolWakeup && len(clientCallIDs) > 0 && (!explicitProv || prov == provider.ProviderClaudeCode || prov == provider.ProviderAgy) {
 		if ids := gw.remapToolIDs(keyRec.ID, affKey, meta.Model, r.URL.Path, inspectable, clientCallIDs); len(ids) > 0 {
 			if pod, sid, live := gw.peekToolCallRoutes(keyRec.ID, meta.Model, ids); live {
 				incomingCallIDs, stickyPod, stickySession, isToolWakeup = ids, pod, sid, true
+			}
+		}
+	}
+	// Alma can append assistant and user notes after a tool result. Only a
+	// live Agy route can distinguish these from a completed historical turn.
+	if len(clientCallIDs) == 0 && (!explicitProv || prov == provider.ProviderAgy) && gw.hasToolMatchPrefix(keyRec.ID, meta.Model, "agy-") {
+		notes := extractToolUseIDs(inspectable, true)
+		if len(notes) > 0 {
+			ids := notes
+			pod, sid, live := gw.peekToolCallRoutes(keyRec.ID, meta.Model, ids)
+			if !live {
+				ids = gw.remapToolIDs(keyRec.ID, affKey, meta.Model, r.URL.Path, inspectable, notes)
+				pod, sid, live = gw.peekToolCallRoutes(keyRec.ID, meta.Model, ids)
+			}
+			if live && strings.HasPrefix(sid, "agysess_") {
+				clientCallIDs, incomingCallIDs, stickyPod, stickySession, isToolWakeup = notes, ids, pod, sid, true
 			}
 		}
 	}
@@ -1162,9 +1179,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	// a result-only cold turn. Check the declarations before any new seat
 	// can be claimed, even when the live route has disappeared.
 	var wake *wakeupPart
-	if len(incomingCallIDs) > 0 && (isToolWakeup || prov == provider.ProviderClaudeCode || gw.knownToolBatch(keyRec.ID, incomingCallIDs)) {
+	if len(incomingCallIDs) > 0 && (isToolWakeup || prov == provider.ProviderClaudeCode || prov == provider.ProviderAgy || gw.knownToolBatch(keyRec.ID, incomingCallIDs)) {
 		wake = gw.matchWakeupPart(keyRec.ID, stickyPod, stickySession, incomingCallIDs, clientCallIDs, inspectable)
-		if wake.invalid || !isToolWakeup && !wake.replayable {
+		if wake.invalid || !isToolWakeup && !wake.replayable || prov == provider.ProviderAgy && wake.partial {
 			writeErr(w, 400, "invalid_request_error", "incomplete_tool_results", "Resend the tool call history and all results together.")
 			return
 		}
@@ -1361,6 +1378,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		var turnErrCode, turnErrMsg, turnErrRaw string
 		var parkedViaCallback, keepParked bool
 		var nextRound string
+		parkTTL := 5 * time.Minute
+		if seat.Provider == provider.ProviderAgy {
+			parkTTL = agybridge.ParkTimeout()
+		}
 		position := 0
 		retryHeaders = nil
 		turnCtx := withParkedCallback(r.Context(), func(callID, sessionID string, match ...string) {
@@ -1368,7 +1389,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			if nextRound == "" {
 				nextRound = callID
 			}
-			gw.registerParkedCall(keyRec.ID, callID, seat.AccountID, sessionID, meta.Model, nextRound, 5*time.Minute, toolProof{firstNonEmpty(match...), position})
+			gw.registerParkedCall(keyRec.ID, callID, seat.AccountID, sessionID, meta.Model, nextRound, parkTTL, toolProof{firstNonEmpty(match...), position})
 			position++
 		})
 		if held != nil {
@@ -1533,7 +1554,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 						if nextRound == "" {
 							nextRound = cid
 						}
-						gw.registerParkedCall(keyRec.ID, cid, seat.AccountID, sid, meta.Model, nextRound, 5*time.Minute)
+						gw.registerParkedCall(keyRec.ID, cid, seat.AccountID, sid, meta.Model, nextRound, parkTTL)
 					}
 				}
 			}
@@ -1884,11 +1905,16 @@ func (gw *Gateway) waitForSeatAndAcquire(
 }
 
 func extractIncomingToolUseIDs(body []byte) []string {
+	return extractToolUseIDs(body, false)
+}
+
+func extractToolUseIDs(body []byte, allowAssistantNotes bool) []string {
 	var parsed struct {
 		Messages []struct {
-			Role       string `json:"role"`
-			Content    any    `json:"content"`
-			ToolCallID string `json:"tool_call_id"`
+			Role       string            `json:"role"`
+			Content    any               `json:"content"`
+			ToolCallID string            `json:"tool_call_id"`
+			ToolCalls  []json.RawMessage `json:"tool_calls"`
 		} `json:"messages"`
 		Input any `json:"input"`
 	}
@@ -1902,7 +1928,7 @@ func extractIncomingToolUseIDs(body []byte) []string {
 	for i := len(parsed.Messages) - 1; i >= 0; i-- {
 		m := parsed.Messages[i]
 		role := strings.ToLower(strings.TrimSpace(m.Role))
-		if role == "system" || role == "developer" {
+		if role == "system" || role == "developer" || allowAssistantNotes && role == "assistant" && len(m.ToolCalls) == 0 && len(ids) == 0 {
 			continue
 		}
 		if role == "tool" && strings.TrimSpace(m.ToolCallID) != "" {
@@ -1938,6 +1964,9 @@ func extractIncomingToolUseIDs(body []byte) []string {
 				em, ok := arr[i].(map[string]any)
 				if !ok {
 					break
+				}
+				if allowAssistantNotes && len(respIDs) == 0 && em["role"] == "assistant" && (em["type"] == nil || em["type"] == "message") {
+					continue
 				}
 				if em["role"] == "system" || em["role"] == "developer" || em["role"] == "user" || em["type"] == "input_text" || em["type"] == "input_image" || em["type"] == "input_file" {
 					continue

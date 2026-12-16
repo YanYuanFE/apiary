@@ -28,6 +28,10 @@ type workerRunner interface {
 // apiary-worker runs inside each unprivileged Hive Pod and dispatches to the configured
 // subscription provider driver (claude_code, codex, grok, agy) over the pod-isolated network.
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--agy-tool-gate" {
+		agybridge.RunToolGate(os.Stdin, os.Stdout)
+		return
+	}
 	sockPath := envOr("APIARY_WORKER_SOCK", "/run/apiary/worker.sock")
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		log.Fatalf("mkdir worker sock dir: %v", err)
