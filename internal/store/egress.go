@@ -145,6 +145,7 @@ func (s *Store) UpsertEgressNode(ctx context.Context, node EgressNode, actor str
 
 // UpdateEgressProbe stores the latest probe result (IP, geo, timezone, latency, status)
 // and synchronizes tz/lang onto the active identity of any Hive account bound to this egress node.
+// When ip is empty (failed/offline probe), previously detected last_ip/country/timezone/lang are preserved.
 func (s *Store) UpdateEgressProbe(ctx context.Context, id, ip, country, tz, lang, status string, latencyMs int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.writeDB.BeginTx(ctx, nil)
@@ -153,12 +154,22 @@ func (s *Store) UpdateEgressProbe(ctx context.Context, id, ip, country, tz, lang
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE egress_nodes
-		SET last_ip = ?, country = ?, timezone = ?, lang = ?, latency_ms = ?, status = ?, last_probe_at = ?, updated_at = ?
-		WHERE id = ?`,
-		ip, country, tz, lang, latencyMs, status, now, now, id,
-	)
+	var res sql.Result
+	if strings.TrimSpace(ip) != "" {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE egress_nodes
+			SET last_ip = ?, country = ?, timezone = ?, lang = ?, latency_ms = ?, status = ?, last_probe_at = ?, updated_at = ?
+			WHERE id = ?`,
+			ip, country, tz, lang, latencyMs, status, now, now, id,
+		)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE egress_nodes
+			SET latency_ms = ?, status = ?, last_probe_at = ?, updated_at = ?
+			WHERE id = ?`,
+			latencyMs, status, now, now, id,
+		)
+	}
 	if err != nil {
 		return err
 	}

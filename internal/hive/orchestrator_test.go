@@ -56,3 +56,26 @@ func TestOrchestratorBuildRunArgsStrictIsolation(t *testing.T) {
 		t.Fatalf("unexpected docker calls: %v", calls)
 	}
 }
+
+func TestNormalizeDockerHost(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"/run/user/1000/docker.sock", "unix:///run/user/1000/docker.sock"},
+		{"  /var/run/docker.sock  ", "unix:///var/run/docker.sock"},
+		{"unix:///run/user/1000/docker.sock", "unix:///run/user/1000/docker.sock"},
+		{"tcp://127.0.0.1:2375", "tcp://127.0.0.1:2375"},
+	}
+	for _, tc := range cases {
+		if got := normalizeDockerHost(tc.in); got != tc.want {
+			t.Errorf("normalizeDockerHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	o := NewOrchestrator(DockerConfig{Socket: "/run/user/1000/docker.sock"})
+	if o.cfg.Socket != "unix:///run/user/1000/docker.sock" {
+		t.Fatalf("NewOrchestrator did not normalize socket: %q", o.cfg.Socket)
+	}
+}

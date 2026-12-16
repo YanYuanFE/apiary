@@ -555,3 +555,48 @@ func TestSetAccountAlertAndClearLifecycle(t *testing.T) {
 		t.Fatalf("expected cross-provider allowed, got %+v err=%v", cross, err)
 	}
 }
+
+func TestUpdateEgressProbePreservesLastIPOnOffline(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "egress-probe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertEgressNode(ctx, EgressNode{
+		ID: "eg-keep", Name: "keep", ShardID: "shard-0", Protocol: "socks5", EncryptedConfig: "ct",
+	}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateEgressProbe(ctx, "eg-keep", "198.51.100.7", "US", "America/New_York", "en_US.UTF-8", "HEALTHY", 120); err != nil {
+		t.Fatalf("initial healthy probe: %v", err)
+	}
+
+	// Failed re-probe must mark OFFLINE and reset latency without wiping historical IP/geo metadata.
+	if err := st.UpdateEgressProbe(ctx, "eg-keep", "", "", "", "", "OFFLINE", 0); err != nil {
+		t.Fatalf("offline probe update: %v", err)
+	}
+	got, err := st.GetEgressNode(ctx, "eg-keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "OFFLINE" || got.LatencyMs != 0 {
+		t.Fatalf("expected OFFLINE with latency 0, got status=%s latency=%d", got.Status, got.LatencyMs)
+	}
+	if got.LastIP != "198.51.100.7" || got.Country != "US" || got.Timezone != "America/New_York" || got.Lang != "en_US.UTF-8" {
+		t.Fatalf("expected historical IP/geo preserved on OFFLINE, got %+v", got)
+	}
+
+	// Subsequent healthy probe with a new IP replaces IP/geo metadata cleanly.
+	if err := st.UpdateEgressProbe(ctx, "eg-keep", "203.0.113.9", "JP", "Asia/Tokyo", "ja_JP.UTF-8", "HEALTHY", 88); err != nil {
+		t.Fatalf("recovery healthy probe: %v", err)
+	}
+	got, err = st.GetEgressNode(ctx, "eg-keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "HEALTHY" || got.LastIP != "203.0.113.9" || got.Country != "JP" || got.Timezone != "Asia/Tokyo" || got.LatencyMs != 88 {
+		t.Fatalf("expected updated healthy metadata, got %+v", got)
+	}
+}

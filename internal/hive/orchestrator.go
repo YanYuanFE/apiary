@@ -68,12 +68,26 @@ func NewOrchestrator(cfg DockerConfig) *Orchestrator {
 	if cfg.Executable == "" {
 		cfg.Executable = "docker"
 	}
+	cfg.Socket = normalizeDockerHost(cfg.Socket)
 	if cfg.HiveImage == "" {
 		cfg.HiveImage = "apiary-hive:latest"
 	}
 	o := &Orchestrator{cfg: cfg}
 	o.runner = o.execDocker
 	return o
+}
+
+func normalizeDockerHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Docker CLI treats a bare filesystem path passed to --host as
+	// "tcp://localhost:2375/<path>" unless prefixed with "unix://".
+	if strings.HasPrefix(s, "/") {
+		return "unix://" + s
+	}
+	return s
 }
 
 // ContainerName returns the deterministic container name for an account.
@@ -324,8 +338,8 @@ func (o *Orchestrator) execDocker(ctx context.Context, args []string) ([]byte, e
 	if o.cfg.ClientConfig != "" {
 		prefix = append(prefix, "--config", o.cfg.ClientConfig)
 	}
-	if o.cfg.Socket != "" {
-		prefix = append(prefix, "--host", o.cfg.Socket)
+	if host := normalizeDockerHost(o.cfg.Socket); host != "" {
+		prefix = append(prefix, "--host", host)
 	}
 	prefix = append(prefix, args...)
 	cmd := exec.CommandContext(ctx, o.cfg.Executable, prefix...)
