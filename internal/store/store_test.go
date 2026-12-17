@@ -600,3 +600,68 @@ func TestUpdateEgressProbePreservesLastIPOnOffline(t *testing.T) {
 		t.Fatalf("expected updated healthy metadata, got %+v", got)
 	}
 }
+
+func TestMergeCodexExhaustedResetDrift(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	old := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
+	for _, prov := range []provider.ProviderName{provider.ProviderCodex, provider.ProviderClaudeCode} {
+		id, err := identity.Generate(1, "America/New_York", "en_US.UTF-8")
+		if err != nil {
+			t.Fatal(err)
+		}
+		account := string(prov) + "-quota"
+		if err := st.CreateHiveAccount(ctx, HiveAccount{ID: account, Provider: prov, Status: hive.StatusReady}, id, "admin"); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name          string
+			before        time.Time
+			pct, newPct   float64
+			shift         time.Duration
+			keep, partial bool
+		}{
+			{"later", old, 100, 100, time.Second, false, false},
+			{"earlier", old, 100, 100, -time.Second, true, true},
+			{"upper bound", old, 100, 100, 10 * time.Minute, false, true},
+			{"lower bound", old, 100, 100, -10 * time.Minute, true, false},
+			{"later cycle", old, 100, 100, 10*time.Minute + time.Second, false, false},
+			{"earlier cycle", old, 100, 100, -10*time.Minute - time.Second, false, false},
+			{"reported reset elapsed", old.Add(-3*time.Hour + 4*time.Minute), 100, 100, -5 * time.Minute, false, false},
+			{"expired", old.Add(-3*time.Hour - time.Minute), 100, 100, 2 * time.Minute, false, false},
+			{"usage down", old, 100, 10, time.Second, false, false},
+			{"newly spent", old, 90, 100, time.Second, false, false},
+		} {
+			before, after := tc.before.Format(time.RFC3339), tc.before.Add(tc.shift).Format(time.RFC3339)
+			if err := st.UpdateHiveQuotaSnapshot(ctx, account, tc.pct, tc.pct, before, before); err != nil {
+				t.Fatal(err)
+			}
+			rep := &provider.UsageReport{UsageScope: "full", Quota5hUsedPct: tc.newPct, Quota7dUsedPct: tc.newPct, Reset5hAt: after, Reset7dAt: after}
+			want5 := after
+			if tc.keep && prov == provider.ProviderCodex {
+				want5 = before
+			}
+			want7 := want5
+			if tc.partial {
+				rep.UsageScope = "partial"
+				rep.Quota7dUsedPct = 0
+				rep.Reset7dAt = ""
+				want7 = before
+			}
+			if err := st.MergeHiveQuotaReport(ctx, account, prov, rep); err != nil {
+				t.Fatal(err)
+			}
+			acc, err := st.GetHiveAccount(ctx, account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if acc.Reset5hAt != want5 || acc.Reset7dAt != want7 || acc.Quota5hUsedPct != tc.newPct {
+				t.Errorf("%s %s: got %s, %s, %v; want %s, %s, %v", prov, tc.name, acc.Reset5hAt, acc.Reset7dAt, acc.Quota5hUsedPct, want5, want7, tc.newPct)
+			}
+		}
+	}
+}

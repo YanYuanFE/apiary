@@ -59,7 +59,7 @@ func TestCodexUpstreamSocket(t *testing.T) {
 			if c.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"previous_response_id": q.Previous}}) != nil {
 				return
 			}
-			if c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_server","status":"completed","role":"assistant","annotations":[],"logprobs":null,"content":"hi"}}`)) != nil {
+			if c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_server","status":"completed","type":"message","role":"assistant","metadata":{"turn_id":"t1"},"annotations":[],"logprobs":null,"content":"hi"}}`)) != nil {
 				return
 			}
 			if c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_one","output":[]}}`)) != nil {
@@ -97,7 +97,7 @@ func TestCodexUpstreamSocket(t *testing.T) {
 		}
 	}
 	first := `[{"role":"user","content":"question"}]`
-	second := `[{"role":"user","content":"question"},{"role":"assistant","content":"hi"},{"role":"user","content":"more"}]`
+	second := `[{"role":"user","content":"question","internal_chat_message_metadata_passthrough":{"turn_id":"temp"}},{"type":"message","role":"assistant","phase":"final_answer","content":"hi"},{"role":"user","content":"more"}]`
 	if got := send("thread", "a", first); got.Type != "response.create" || got.Previous != "" || len(got.Input) != 1 {
 		t.Fatal(got)
 	}
@@ -107,7 +107,7 @@ func TestCodexUpstreamSocket(t *testing.T) {
 	if got := send("thread", "a", first); got.Previous != "" || len(got.Input) != 1 {
 		t.Fatal(got)
 	}
-	if got := send("thread", "b", second); got.Previous != "" || len(got.Input) != 3 || connections.Load() != 2 {
+	if got := send("thread", "b", second); got.Previous != "" || len(got.Input) != 3 || got.Input[0].(map[string]any)["internal_chat_message_metadata_passthrough"] == nil || connections.Load() != 2 {
 		t.Fatal(got, connections.Load())
 	}
 	send("disconnect", "c", first)
@@ -539,5 +539,73 @@ func TestSocketQuotaBeforeErrorAndCancellation(t *testing.T) {
 				t.Fatal(code, q, body)
 			}
 		})
+	}
+}
+
+func TestSocketReplayComparison(t *testing.T) {
+	const user = `{"role":"user","content":"question","metadata":{"session":"a"},"internal_chat_message_metadata_passthrough":{"id":"hop"}}`
+	const message = `{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"answer"}],"metadata":{"turn_id":"t"}}`
+	const call = `{"type":"function_call","name":"run","call_id":"c","arguments":"{\"input\":\"a&b\",\"n\":9007199254740993}"}`
+	const custom = `{"type":"custom_tool_call","name":"run","call_id":"c2","input":"a b","metadata":{"turn_id":"tc"}}`
+	const history = "[" + user + "," + message + "," + call + "," + custom + `,{"role":"user","content":"more"}]`
+	decode := func(raw string) []any {
+		t.Helper()
+		var items []any
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			t.Fatal(err)
+		}
+		return items
+	}
+	original := decode(history)
+	before, _ := json.Marshal(original)
+	var socket codexSocket
+	socket.remember("prev", original[:1], original[1:4])
+	if after, _ := json.Marshal(original); string(after) != string(before) {
+		t.Fatal("changed previous turn")
+	}
+	for _, tc := range []struct {
+		from, to string
+		match    bool
+	}{
+		{`"hop"`, `"other"`, true},
+		{`"phase":"final_answer",`, "", true},
+		{`"final_answer"`, `"commentary"`, true},
+		{`,"metadata":{"turn_id":"t"}`, "", true},
+		{`"metadata":{"turn_id":"tc"}`, `"metadata":null`, true},
+		{`{\"input\":\"a&b\",\"n\":9007199254740993}`, `{ \"n\":9007199254740993, \"input\":\"a\\u0026b\" }`, true},
+		{`"session":"a"`, `"session":"b"`, false},
+		{`"turn_id":"t"`, `"turn_id":"other"`, false},
+		{`"turn_id":"t"`, "", false},
+		{`"text":"answer"`, `"text":"answer","internal_chat_message_metadata_passthrough":true`, false},
+		{`"text":"answer"`, `"text":"edited"`, false},
+		{`"call_id":"c"`, `"call_id":"d"`, false},
+		{`"name":"run"`, `"name":"other"`, false},
+		{`9007199254740993`, `9007199254740992`, false},
+		{`9007199254740993}`, `9007199254740993} 1`, false},
+		{`"a b"`, `"a  b"`, false},
+	} {
+		replay := decode(strings.Replace(history, tc.from, tc.to, 1))
+		before, _ := json.Marshal(replay)
+		delta := socket.delta(replay)
+		if (delta != nil) != tc.match || tc.match && len(delta) != 1 {
+			t.Errorf("%s -> %s: delta size %d", tc.from, tc.to, len(delta))
+		}
+		if after, _ := json.Marshal(replay); string(after) != string(before) {
+			t.Fatal("changed replay")
+		}
+	}
+	for _, raw := range []string{
+		`{"type":"message","metadata":{"turn_id":"t","other":null}}`,
+		`{"type":"message","metadata":{"turn_id":""}}`,
+		`{"type":"message","metadata":{"turn_id":42}}`,
+	} {
+		socket.remember("prev", original[:1], decode("["+raw+"]"))
+		if socket.delta(decode("["+user+`,{"type":"message"},{"role":"user"}]`)) != nil {
+			t.Errorf("accepted removed metadata: %s", raw)
+		}
+	}
+	socket.remember("prev", original[:2], original[2:4])
+	if socket.delta(decode(strings.Replace(history, `"phase":"final_answer",`, "", 1))) != nil {
+		t.Error("accepted an edit in the previous input")
 	}
 }

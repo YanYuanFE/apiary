@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/gateway"
+	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/store"
+)
+
+// Slow accounts share a bounded number of slots. If the batch budget
+// expires, the next round starts at the first unfinished account.
+type usagePoller struct {
+	mu   sync.Mutex
+	next int
+}
+
+func (p *usagePoller) poll(ctx context.Context, accounts []store.HiveAccount, read func(store.HiveAccount) bool) bool {
+	if !p.mu.TryLock() {
+		return false
+	}
+	defer p.mu.Unlock()
+	const parallel = 4
+	var wg sync.WaitGroup
+	var updated atomic.Bool
+	slots := make(chan struct{}, parallel)
+	done := make([]bool, len(accounts))
+	start := p.next
+	for i := range accounts {
+		a := accounts[(start+i)%len(accounts)]
+		if a.Status != hive.StatusReady || provider.UsesContainer(a.Provider) {
+			done[i] = true
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if read(a) {
+				updated.Store(true)
+			}
+			done[i] = ctx.Err() == nil
+		})
+	}
+	wg.Wait()
+	p.next = 0
+	for i, finished := range done {
+		if !finished {
+			p.next = (start + i) % len(accounts)
+			break
+		}
+	}
+	return updated.Load()
+}
+
+// Give each provider enough budget for its actual usage read (Codex two 8s
+// header waits + retry, Agy CLI subprocess, Grok proxied billing + refresh),
+// while keeping the local Unix /healthz dial wait short.
+func usagePollTimeout(prov provider.ProviderName) time.Duration {
+	switch prov {
+	case provider.ProviderCodex:
+		return 20 * time.Second
+	case provider.ProviderAgy:
+		return 45 * time.Second
+	default:
+		return 15 * time.Second
+	}
+}
+
+func refreshWorkerUsage(rctx context.Context, dataDir string, st *store.Store, cooldownTracker *accountCooldownTracker, a store.HiveAccount) bool {
+	sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
+	timeout := usagePollTimeout(a.Provider)
+	wClient, cerr := waitForWorkerUnixClientWithWait(rctx, sockPath, timeout, 2*time.Second)
+	if cerr != nil {
+		return false
+	}
+	uCtx, uCancel := context.WithTimeout(rctx, timeout)
+	uReq, _ := http.NewRequestWithContext(uCtx, http.MethodGet, "http://worker/_internal/usage", nil)
+	uResp, uErr := wClient.Do(uReq)
+	if uErr != nil {
+		uCancel()
+		return false
+	}
+	uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
+	uResp.Body.Close()
+	uCancel()
+	if uResp.StatusCode == http.StatusUnauthorized {
+		cooldownTracker.ClearAccount(a.ID)
+		_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusAuthExpired, "usage_poller", `{"reason":"usage_401"}`)
+		return true
+	}
+	if uResp.StatusCode == http.StatusForbidden {
+		var errEnv struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(uBody, &errEnv)
+		cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
+		if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
+			alertCode := strings.TrimSpace(errEnv.Error.Code)
+			if alertCode == "" {
+				if cls == gateway.ForbiddenVerify {
+					alertCode = "agy_verification_required"
+				} else {
+					alertCode = "account_restricted"
+				}
+			}
+			_ = st.SetAccountAlert(rctx, a.ID, alertCode, errEnv.Error.Message)
+			return true
+		}
+		return false
+	}
+	if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
+		return false
+	}
+	_ = st.SetAccountAlert(rctx, a.ID, "", "")
+	var rep provider.UsageReport
+	if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
+		if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
+			return true
+		}
+	}
+	return false
+}

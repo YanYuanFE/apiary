@@ -276,9 +276,19 @@ func (c *agySessionCache) sweepSnapshotsLocked() {
 	}
 	root := snapshotRoot(c.home)
 	dirs, _ := os.ReadDir(root)
+	staleCutoff := time.Now().Add(-10 * time.Minute)
 	for _, dir := range dirs {
 		id := dir.Name()
-		if !dir.IsDir() || keep[id] || c.busy[id] || len(id) != 36 {
+		if !dir.IsDir() || keep[id] || c.busy[id] {
+			continue
+		}
+		if strings.HasPrefix(id, ".take-") || strings.HasPrefix(id, ".stage-") {
+			if info, err := dir.Info(); err == nil && info.ModTime().Before(staleCutoff) {
+				_ = os.RemoveAll(filepath.Join(root, id))
+			}
+			continue
+		}
+		if len(id) != 36 {
 			continue
 		}
 		if _, err := uuid.Parse(id); err == nil {

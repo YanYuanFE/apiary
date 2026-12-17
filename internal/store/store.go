@@ -653,25 +653,32 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 			}
 		}
 		isFull := strings.EqualFold(strings.TrimSpace(rep.UsageScope), "full")
-		if has5h {
-			newReset := strings.TrimSpace(rep.Reset5hAt)
-			keepExisting := !isFull && rep.Quota5hUsedPct <= 0 && newReset == "" && cur5h > 0 && isFutureRFC3339(curReset5h, now)
-			if !keepExisting {
-				cur5h = rep.Quota5hUsedPct
-				if newReset != "" || isFull {
-					curReset5h = newReset
+		mergeWindow := func(used float64, reset string, next float64, reported string) (float64, string) {
+			reported = strings.TrimSpace(reported)
+			if !isFull && reported == "" {
+				if next <= 0 && used > 0 && isFutureRFC3339(reset, now) {
+					return used, reset
+				}
+				return next, reset
+			}
+			// Codex also reports relative resets. The scheduler uses this
+			// timestamp as the hold: prefer the later deadline for small
+			// shifts while both readings are still full and in the future.
+			if prov == provider.ProviderCodex && used >= 100 && next >= 100 {
+				const resetDrift = 10 * time.Minute
+				old, _ := time.Parse(time.RFC3339, reset)
+				at, err := time.Parse(time.RFC3339, reported)
+				if err == nil && at.After(now) && at.Before(old) && old.Sub(at) <= resetDrift {
+					return next, reset
 				}
 			}
+			return next, reported
+		}
+		if has5h {
+			cur5h, curReset5h = mergeWindow(cur5h, curReset5h, rep.Quota5hUsedPct, rep.Reset5hAt)
 		}
 		if has7d {
-			newReset := strings.TrimSpace(rep.Reset7dAt)
-			keepExisting := !isFull && rep.Quota7dUsedPct <= 0 && newReset == "" && cur7d > 0 && isFutureRFC3339(curReset7d, now)
-			if !keepExisting {
-				cur7d = rep.Quota7dUsedPct
-				if newReset != "" || isFull {
-					curReset7d = newReset
-				}
-			}
+			cur7d, curReset7d = mergeWindow(cur7d, curReset7d, rep.Quota7dUsedPct, rep.Reset7dAt)
 		}
 		if prov == provider.ProviderCodex || prov == provider.ProviderClaudeCode {
 			hasPositiveCredits := rep.Unlimited || (rep.HasCredits && (prov == provider.ProviderClaudeCode || hasPositiveCreditsBalance(rep.CreditsBalance)))

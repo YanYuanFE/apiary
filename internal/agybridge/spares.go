@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -39,10 +40,11 @@ type agyLiveTerminal struct {
 	dbPath     string
 	knownDBs   map[string]bool
 
-	bootDone    chan struct{}
-	bootErr     error
-	bootErrCode string
-	bootStatus  int
+	bootDone      chan struct{}
+	bootScreenErr *agyScreenError
+	bootErr       error
+	bootErrCode   string
+	bootStatus    int
 	alive       atomic.Bool
 	cleanupOnce sync.Once
 	cancelBoot  context.CancelFunc
@@ -64,6 +66,10 @@ func (t *agyLiveTerminal) cleanup() {
 			_ = t.ptmx.Close()
 		}
 		if t.cmd != nil && t.cmd.Process != nil {
+			// Kill the PTY session process group so helper subprocesses exit too.
+			if pid := t.cmd.Process.Pid; pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
 			_ = t.cmd.Process.Kill()
 			_ = t.cmd.Wait()
 		}

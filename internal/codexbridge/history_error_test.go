@@ -24,6 +24,10 @@ func TestCodexRejectedHistoryMessages(t *testing.T) {
 	}{
 		{"http", verify, "invalid_request_error", "", false, true},
 		{"sse", decrypt, "", "invalid_request_error", true, true},
+		{"invalid reasoning", "Invalid encrypted reasoning", "invalid_request_error", "", false, true},
+		{"foreign reasoning", "Encrypted reasoning was created for a different account or provider", "", "invalid_request_error", true, true},
+		{"foreign policy", "invalid encrypted reasoning", "content_policy_violation", "", false, false},
+		{"different user", "encrypted reasoning was created for a different user", "invalid_request_error", "", true, false},
 		{"http policy", verify, "content_policy_violation", "", false, false},
 		{"sse policy", decrypt, "invalid_request_error", "safety_violation", true, false},
 		{"unrelated validation", "The encrypted content field is required.", "invalid_request_error", "", false, false},
@@ -73,6 +77,9 @@ func TestCodexRejectedHistoryMessages(t *testing.T) {
 func TestCodexRejectedHistoryVariants(t *testing.T) {
 	for _, msg := range []string{
 		"invalid encrypted summary",
+		"invalid_encrypted_reasoning",
+		"Encrypted reasoning item rs_1 was created for a different provider.",
+		"encrypted_reasoning_created_for_a_different_organization",
 		"INVALID ENCRYPTED CONTENT",
 		"Could not decrypt the provided encrypted_content.",
 		"Could not decode the compaction blob.",

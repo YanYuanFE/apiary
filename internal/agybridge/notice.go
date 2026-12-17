@@ -373,11 +373,30 @@ func (se *agyScreenError) accountRefused() bool {
 }
 
 func (se *agyScreenError) write(w http.ResponseWriter) {
+	status := se.Status
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	errType := se.ErrType
+	if errType == "" {
+		switch status {
+		case http.StatusForbidden:
+			errType = "permission_error"
+		case http.StatusUnauthorized:
+			errType = "authentication_error"
+		case http.StatusTooManyRequests:
+			errType = "rate_limit_error"
+		case http.StatusBadRequest:
+			errType = "invalid_request_error"
+		default:
+			errType = "api_error"
+		}
+	}
 	if se.RetryAfterSeconds > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(se.RetryAfterSeconds))
 	}
 	if se.accountRefused() {
 		w.Header().Set("X-Should-Retry", "false")
 	}
-	writeErr(w, se.Status, se.ErrType, se.ErrCode, se.Message)
+	writeErr(w, status, errType, se.ErrCode, se.Message)
 }

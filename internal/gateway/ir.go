@@ -131,8 +131,34 @@ type IRRequest struct {
 	MaxTokens         int
 	Temperature       *float64
 	TopP              *float64
-	ReasoningEffort   string // "low" | "medium" | "high" | "xhigh" | "max"
+	ReasoningEffort   string // "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | "minimal"
+	ThinkOff          bool   // explicit reasoning_effort="none" / reasoning.effort="none"
 	PromptCacheKey    string
+}
+
+// Only the Codex Responses wire calls Persistent "disabled". Other
+// protocols use their strongest level when translating such a turn.
+// ThinkOff maps to "none" on OpenAI wire protocols and omits thinking effort on Messages.
+func (req *IRRequest) effortFor(proto provider.Protocol) string {
+	if req.ThinkOff {
+		if proto == provider.ProtocolMessages {
+			return ""
+		}
+		return "none"
+	}
+	if req.ReasoningEffort == "minimal" {
+		if proto == provider.ProtocolMessages {
+			return "low"
+		}
+		return "minimal"
+	}
+	if req.ReasoningEffort != "persistent" && req.ReasoningEffort != "disabled" {
+		return req.ReasoningEffort
+	}
+	if prov, _ := provider.InferProvider(req.Model); proto == provider.ProtocolResponses && prov == provider.ProviderCodex {
+		return "disabled"
+	}
+	return "max"
 }
 
 // IRUsage holds token counters reported by any upstream protocol.
@@ -238,12 +264,12 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 	if th := raw.Thinking; th != nil && (th.Type == "enabled" || th.Type == "adaptive") {
 		req.messagesThinking = true
 		if raw.OutputConfig != nil {
-			req.ReasoningEffort = messagesEffort(raw.OutputConfig.Effort)
+			req.ReasoningEffort = translatedEffort(raw.OutputConfig.Effort)
 		}
 		// A turn can carry its own selected effort alongside an approximate budget.
 		for i := len(raw.Messages) - 1; req.ReasoningEffort == "" && i >= 0; i-- {
 			if config := raw.Messages[i].OutputConfig; config != nil {
-				req.ReasoningEffort = messagesEffort(config.Effort)
+				req.ReasoningEffort = translatedEffort(config.Effort)
 			}
 		}
 		if req.ReasoningEffort == "" && th.BudgetTokens > 0 {
@@ -300,9 +326,9 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 	return req, nil
 }
 
-func messagesEffort(v string) string {
+func translatedEffort(v string) string {
 	switch e := strings.ToLower(strings.TrimSpace(v)); e {
-	case "low", "medium", "high", "xhigh", "max":
+	case "low", "medium", "high", "xhigh", "max", "persistent":
 		return e
 	case "minimal", "none", "light":
 		return "low"
@@ -423,10 +449,15 @@ func encodeMessagesRequest(req *IRRequest) ([]byte, error) {
 	if req.TopP != nil {
 		payload["top_p"] = *req.TopP
 	}
-	if req.ReasoningEffort != "" || req.Format != nil {
+	if req.ThinkOff {
+		// Match Magpie anthropic.go:1161: explicit reasoning_effort="none" turns Claude thinking off.
+		payload["thinking"] = map[string]any{"type": "disabled"}
+	}
+	eff := req.effortFor(provider.ProtocolMessages)
+	if eff != "" || req.Format != nil {
 		oc := map[string]any{}
-		if req.ReasoningEffort != "" {
-			oc["effort"] = req.ReasoningEffort
+		if eff != "" {
+			oc["effort"] = eff
 		}
 		if req.Format != nil {
 			schema := req.Format.Schema
@@ -593,12 +624,45 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 		Temperature         *float64        `json:"temperature"`
 		TopP                *float64        `json:"top_p"`
 		ReasoningEffort     string          `json:"reasoning_effort"`
+		Reasoning           json.RawMessage `json:"reasoning"`
+		OutputConfig        json.RawMessage `json:"output_config"`
 		PromptCacheKey      string          `json:"prompt_cache_key"`
 	}
 	if err := decodeWire(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse chat request: %w", err)
 	}
 
+	// A non-empty top-level choice wins, even if it names no known
+	// level. Nested settings fall through to the next recognized level.
+	rawEffort := strings.ToLower(strings.TrimSpace(raw.ReasoningEffort))
+	var effort string
+	var thinkOff bool
+	switch rawEffort {
+	case "none":
+		thinkOff = true
+	case "minimal":
+		effort = "minimal"
+	case "":
+		for _, field := range []json.RawMessage{raw.Reasoning, raw.OutputConfig} {
+			var nested struct{ Effort string }
+			if len(field) > 0 && json.Unmarshal(field, &nested) == nil {
+				ne := strings.ToLower(strings.TrimSpace(nested.Effort))
+				if ne == "none" {
+					thinkOff = true
+					break
+				}
+				if ne == "minimal" {
+					effort = "minimal"
+					break
+				}
+				if effort = translatedEffort(nested.Effort); effort != "" {
+					break
+				}
+			}
+		}
+	default:
+		effort = translatedEffort(raw.ReasoningEffort)
+	}
 	maxTok := raw.MaxCompletionTokens
 	if maxTok <= 0 {
 		maxTok = raw.MaxTokens
@@ -609,7 +673,8 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 		MaxTokens:       maxTok,
 		Temperature:     raw.Temperature,
 		TopP:            raw.TopP,
-		ReasoningEffort: strings.ToLower(strings.TrimSpace(raw.ReasoningEffort)),
+		ReasoningEffort: effort,
+		ThinkOff:        thinkOff,
 		PromptCacheKey:  strings.TrimSpace(raw.PromptCacheKey),
 	}
 
@@ -807,8 +872,8 @@ func encodeChatRequest(req *IRRequest) ([]byte, error) {
 	if req.TopP != nil {
 		payload["top_p"] = *req.TopP
 	}
-	if req.ReasoningEffort != "" {
-		payload["reasoning_effort"] = req.ReasoningEffort
+	if eff := req.effortFor(provider.ProtocolChat); eff != "" {
+		payload["reasoning_effort"] = eff
 	}
 	if req.PromptCacheKey != "" {
 		payload["prompt_cache_key"] = req.PromptCacheKey
@@ -988,7 +1053,15 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		PromptCacheKey: strings.TrimSpace(raw.PromptCacheKey),
 	}
 	if raw.Reasoning != nil {
-		req.ReasoningEffort = strings.ToLower(strings.TrimSpace(raw.Reasoning.Effort))
+		eff := strings.ToLower(strings.TrimSpace(raw.Reasoning.Effort))
+		if eff == "ultra" {
+			eff = "max"
+		}
+		if eff == "none" {
+			req.ThinkOff = true
+		} else {
+			req.ReasoningEffort = eff
+		}
 	}
 	if raw.Text != nil && len(bytes.TrimSpace(raw.Text.Format)) > 0 {
 		req.Format = parseOpenAIFormat(raw.Text.Format)
@@ -1033,7 +1106,17 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 				// and changes it in-band after a model or effort switch.
 				reasoning, _ := m["reasoning"].(map[string]any)
 				if effort, _ := reasoning["effort"].(string); raw.Reasoning != nil && strings.TrimSpace(effort) != "" {
-					req.ReasoningEffort = strings.ToLower(strings.TrimSpace(effort))
+					eff := strings.ToLower(strings.TrimSpace(effort))
+					if eff == "ultra" {
+						eff = "max"
+					}
+					if eff == "none" {
+						req.ReasoningEffort = ""
+						req.ThinkOff = true
+					} else {
+						req.ReasoningEffort = eff
+						req.ThinkOff = false
+					}
 				}
 				continue
 			case "function_call", "custom_tool_call", "tool_search_call":
@@ -1234,9 +1317,13 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 	if req.TopP != nil {
 		payload["top_p"] = *req.TopP
 	}
-	if req.ReasoningEffort != "" {
-		payload["reasoning"] = map[string]any{"effort": req.ReasoningEffort, "summary": "auto"}
-	} else if req.messagesThinking {
+	if eff := req.effortFor(provider.ProtocolResponses); eff != "" {
+		if eff == "none" {
+			payload["reasoning"] = map[string]any{"effort": "none"}
+		} else {
+			payload["reasoning"] = map[string]any{"effort": eff, "summary": "auto"}
+		}
+	} else if req.messagesThinking && !req.ThinkOff {
 		payload["reasoning"] = map[string]any{"summary": "auto"}
 	}
 	if req.includeSealed {
@@ -1306,6 +1393,9 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 	}
 	payload["input"] = input
 
+	if req.ToolChoice.Mode == "none" {
+		payload["tool_choice"] = "none"
+	}
 	if len(req.Tools) > 0 || req.WebSearch {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
@@ -1326,7 +1416,7 @@ func encodeResponsesRequest(req *IRRequest) ([]byte, error) {
 			payload["parallel_tool_calls"] = *req.ParallelToolCalls
 		}
 		switch req.ToolChoice.Mode {
-		case "none", "auto", "required":
+		case "auto", "required":
 			payload["tool_choice"] = req.ToolChoice.Mode
 		case "tool":
 			payload["tool_choice"] = map[string]any{"type": "function", "name": req.ToolChoice.Name}

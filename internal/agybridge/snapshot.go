@@ -74,7 +74,7 @@ func copyTree(ctx context.Context, src, dst string, budget int64) error {
 
 func copyStore(ctx context.Context, src, dst string) bool {
 	// VACUUM INTO reads a single committed view, including uncheckpointed WAL.
-	u := url.URL{Scheme: "file", Path: src, RawQuery: "mode=ro"}
+	u := url.URL{Scheme: "file", Path: src, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return false

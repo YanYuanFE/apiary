@@ -166,6 +166,7 @@ func ImportOAuthToken(home string, raw []byte) error {
 		}
 	}
 	// Keep opaque legacy imports compatible, including keyring wrapping.
+	// Remove the opposite credential slot so a Hive never falls back to a stale identity.
 	cred, err := parseCredential(raw)
 	marker := path + "-unified-session"
 	if err == nil && cred.Unified {
@@ -175,12 +176,17 @@ func ImportOAuthToken(home string, raw []byte) error {
 		if err := writePrivateFile(marker, nil); err != nil {
 			return err
 		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	} else {
 		if err := writePrivateFile(path, raw); err != nil {
 			return err
 		}
-		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		for _, stale := range []string{marker, path + "-unified"} {
+			if err := os.Remove(stale); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 	}
 	return SettleHome(home)

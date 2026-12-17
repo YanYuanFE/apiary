@@ -197,6 +197,11 @@ func TestBufferedProgressSurvivesFailureOrCut(t *testing.T) {
 		{"text", `{"type":"response.output_text.delta","delta":"started"}`, true},
 		{"part", `{"type":"response.content_part.added","part":{"type":"output_text","text":"started"}}`, true},
 		{"tool", `{"type":"response.function_call_arguments.delta","delta":"{\"k\":"}`, true},
+		{"blank", `{"type":"response.output_text.delta","delta":" \t"}`, false},
+		{"blank item", `{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":" "}]}}`, false},
+		{"hosted", `{"type":"response.output_item.done","item":{"type":"web_search_call"}}`, true},
+		{"mcp", `{"type":"response.output_item.added","item":{"type":"mcp_call"}}`, true},
+		{"refusal", `{"type":"response.content_part.done","part":{"type":"refusal","refusal":" "}}`, true},
 		{"framing", `{"type":"response.created","response":{"output":[],"usage":{"input_tokens":0}}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

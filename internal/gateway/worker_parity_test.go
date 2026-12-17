@@ -174,6 +174,11 @@ data: [DONE]
 
 func TestPolicyAndEmptyStreamFailover(t *testing.T) {
 	for _, tc := range []struct{ name, wire string }{
+		{"blank", `data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":" "}]}}
+
+data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"retry a","status":503}}}
+
+`},
 		{"charged", `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":99}}}
 
 data: {"type":"response.failed","response":{"error":{"code":"server_error","status":503}}}
@@ -216,6 +221,12 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","stat
 					} else {
 						w.Header().Set("Content-Type", "text/event-stream")
 					}
+					if id == "b" && tc.name == "blank" {
+						fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"ok","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"from b"}]}]}}
+
+`)
+						return
+					}
 					fmt.Fprint(w, tc.wire)
 				})}
 				go server.Serve(ln)
@@ -233,6 +244,12 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","stat
 			all := ""
 			for id := range tried {
 				all += id
+			}
+			if tc.name == "blank" {
+				if all != "ab" || r.Code != 200 || !strings.Contains(r.Body.String(), "from b") || strings.Contains(r.Body.String(), "retry a") {
+					t.Fatal(all, r.Code, r.Body.String())
+				}
+				return
 			}
 			if strings.HasPrefix(tc.name, "charged") && (all != "a" || r.Code != 503 || r.Header().Get("X-Apiary-No-Retry") != "") {
 				t.Fatal(all, r.Code, r.Header(), r.Body.String())
@@ -661,6 +678,170 @@ func TestResponsesFilterHandlesSplitFramesAndCut(t *testing.T) {
 	for _, part := range []string{`"sequence_number":10`, `"id":"resp_orig"`, `"model":"wire-model"`, `"created_at":1234`, `"output":[]`} {
 		if !strings.Contains(tail, part) {
 			t.Fatal(part, got)
+		}
+	}
+}
+
+func TestChatNestedEffort(t *testing.T) {
+	for _, tc := range []struct{ fields, want string }{
+		{`"reasoning_effort":"high","reasoning":{"effort":"low"}`, "high"},
+		{`"reasoning_effort":" ","reasoning":{"effort":" Persistent "},"output_config":{"effort":"low"}`, "disabled"},
+		{`"reasoning":{"effort":"disabled"}`, ""},
+		{`"reasoning_effort":"disabled","reasoning":{"effort":"high"}`, ""},
+		{`"reasoning":{"effort":"unknown"},"output_config":{"effort":"high"}`, "high"},
+		{`"reasoning":true,"output_config":{"effort":"xhigh"}`, "xhigh"},
+		{`"reasoning":{"effort":1},"output_config":{"effort":"medium"}`, "medium"},
+		{`"reasoning":{},"output_config":[]`, ""},
+	} {
+		body := []byte(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"run"}],` + tc.fields + "}")
+		b, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, body, "gpt-6.3-astra")
+		var got struct{ Reasoning struct{ Effort string } }
+		if err != nil || json.Unmarshal(b, &got) != nil || got.Reasoning.Effort != tc.want {
+			t.Errorf("%s: want effort %q, got %s (%v)", tc.fields, tc.want, b, err)
+		}
+	}
+}
+
+func TestPersistentTranslation(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	const msg = `{"messages":[{"role":"user","content":"go"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"persistent"},"tool_choice":{"type":"none"}}`
+	b, _, err := TranslateRequestBody(provider.ProtocolMessages, provider.ProtocolResponses, []byte(msg), model)
+	if err != nil || !strings.Contains(string(b), `"effort":"disabled"`) || !strings.Contains(string(b), `"tool_choice":"none"`) {
+		t.Fatal(string(b), err)
+	}
+	for _, to := range []provider.Protocol{provider.ProtocolChat, provider.ProtocolMessages} {
+		body, _, err := TranslateRequestBody(provider.ProtocolResponses, to, []byte(`{"input":"go","reasoning":{"effort":"disabled"}}`), model)
+		if err != nil || !strings.Contains(string(body), `"max"`) {
+			t.Fatal(to, string(body), err)
+		}
+	}
+}
+
+func TestBlankStreamPrelude(t *testing.T) {
+	const failure = "data: " + `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"failed"}}}` + "\n\n"
+	for _, tc := range []struct {
+		event           string
+		failed, started bool
+	}{
+		{`{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":" "}]}}`, true, false},
+		{`{"type":"response.content_part.added","part":{"type":"output_text","text":"\t"}}`, true, false},
+		{`{"type":"response.output_text.delta","delta":"\n "}`, true, false},
+		{`{"type":"response.output_text.done","text":"　"}`, true, false},
+		{`{"type":"response.output_item.done","item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"thinking"}]}}`, true, false},
+		{`{"type":"response.output_item.done","item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"thinking"}]},"usage":{"input_tokens":1}}`, true, true},
+		{`{"type":"content_block_start","content_block":{"type":"text","text":" "}}`, true, false},
+		{`{"type":"content_block_delta","delta":{"type":"text_delta","text":" "}}`, true, false},
+		{`{"choices":[{"delta":{"content":" "}}]}`, true, false},
+		{`{"type":"response.output_text.delta","delta":" ","usage":{"input_tokens":3}}`, true, true},
+		{`{"type":"response.output_text.delta","delta":" x"}`, false, false},
+		{`{"type":"response.output_item.added","item":{"type":"function_call"}}`, false, false},
+		{`{"type":"response.output_item.done","item":{"type":"web_search_call"}}`, false, false},
+		{`{"type":"response.output_item.done","item":{"type":"mcp_call"}}`, false, false},
+		{`{"type":"response.output_item.done","item":{"content":[{"text":"real answer"}]}}`, false, false},
+		{`{"choices":[{"delta":{"content":" ","refusal":"no"}}]}`, false, false},
+		{`{"choices":[{"delta":{"content":" "},"finish_reason":"stop"}]}`, false, false},
+	} {
+		p := peekSSEBeforeCommit(strings.NewReader("data: " + tc.event + "\n\n" + failure))
+		if p.rest != nil {
+			p.rest.Close()
+		}
+		if p.failed != tc.failed || p.started != tc.started {
+			t.Errorf("%s: failed=%t, started=%t", tc.event, p.failed, p.started)
+		}
+	}
+}
+
+func TestBlankChatDone(t *testing.T) {
+	for _, content := range []string{"", "  "} {
+		wire := "data: " + `{"choices":[{"delta":{"content":"` + content + `"}}]}` + "\n\ndata: [DONE]\n\n"
+		p := peekSSEBeforeCommit(strings.NewReader(wire))
+		if p.rest != nil {
+			p.rest.Close()
+		}
+		if p.failed != (content == "") || string(p.buffered) != wire {
+			t.Errorf("%q: failed=%v, buffered=%q", content, p.failed, p.buffered)
+		}
+	}
+}
+
+func TestChatReasoningNoneAndMinimalPreserved(t *testing.T) {
+	// Chat reasoning_effort:"none" -> Responses effort:"none" (no summary), Chat "none", Messages omits effort.
+	noneChat := []byte(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"}`)
+	respWire, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, noneChat, "gpt-6.3-astra")
+	if err != nil || !strings.Contains(string(respWire), `"effort":"none"`) || strings.Contains(string(respWire), `"summary"`) {
+		t.Fatalf("Chat->Responses none: %s (%v)", respWire, err)
+	}
+	msgWire, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolMessages, noneChat, "claude-sonnet-4-6")
+	if err != nil || strings.Contains(string(msgWire), `"effort"`) || !strings.Contains(string(msgWire), `"thinking":{"type":"disabled"}`) {
+		t.Fatalf("Chat->Messages none should disable thinking and omit effort: %s (%v)", msgWire, err)
+	}
+
+	// Chat reasoning_effort:"minimal" -> Responses keeps "minimal", Messages downgrades to "low".
+	minChat := []byte(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"minimal"}`)
+	minResp, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, minChat, "gpt-6.3-astra")
+	if err != nil || !strings.Contains(string(minResp), `"effort":"minimal"`) {
+		t.Fatalf("Chat->Responses minimal: %s (%v)", minResp, err)
+	}
+	minMsg, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolMessages, minChat, "claude-sonnet-4-6")
+	if err != nil || !strings.Contains(string(minMsg), `"effort":"low"`) {
+		t.Fatalf("Chat->Messages minimal should map to low: %s (%v)", minMsg, err)
+	}
+}
+
+func TestReasoningItemWithPlainTextNotSubstantiveOutput(t *testing.T) {
+	const failure = "data: " + `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"failed"}}}` + "\n\n"
+	ev := `data: {"type":"response.output_item.done","item":{"type":"reasoning","content":[{"type":"text","text":"internal thoughts"}]}}` + "\n\n"
+	p := peekSSEBeforeCommit(strings.NewReader(ev + failure))
+	if p.rest != nil {
+		p.rest.Close()
+	}
+	if !p.failed || p.started {
+		t.Fatalf("reasoning item with type:text must remain retryable: failed=%v started=%v", p.failed, p.started)
+	}
+}
+
+func TestExtractToolUseIDsStopsAtAnthropicToolUse(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"old_call","content":"ok"}]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"new_call","name":"run","input":{}}]},
+		{"role":"user","content":[{"type":"text","text":"follow up"}]}
+	]}`)
+	if ids := extractToolUseIDs(body, true); len(ids) != 0 {
+		t.Fatalf("expected stop at assistant tool_use block, got %v", ids)
+	}
+}
+
+func TestTLSRecordErrorFailsOverWithoutRestingAccount(t *testing.T) {
+	var upstreamStatusCalls []string
+	var attempt int
+	gw, key, _ := parityGateway(t, provider.ProviderCodex, func(ctx context.Context, seat scheduler.Seat, _ *http.Request, _ []byte, w http.ResponseWriter) (int, bool) {
+		attempt++
+		if attempt == 1 {
+			if onErr := getErrorCallback(ctx); onErr != nil {
+				onErr("codex_upstream_error", "remote error: tls: bad record MAC", "remote error: tls: bad record MAC")
+			}
+			return http.StatusBadGateway, true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"resp_ok","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
+		return http.StatusOK, false
+	})
+	gw.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) {
+		return []scheduler.Seat{
+			{AccountID: "acc-1", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 2},
+			{AccountID: "acc-2", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 2},
+		}, nil
+	}
+	gw.OnUpstreamStatus = func(_ context.Context, accID, _ string, status int) {
+		upstreamStatusCalls = append(upstreamStatusCalls, fmt.Sprintf("%s:%d", accID, status))
+	}
+	rec := parityPost(gw, key, "/v1/responses", `{"model":"gpt-5","input":"hi","stream":false}`)
+	if rec.Code != http.StatusOK || attempt != 2 {
+		t.Fatalf("expected failover to second account: code=%d attempt=%d body=%s", rec.Code, attempt, rec.Body.String())
+	}
+	for _, call := range upstreamStatusCalls {
+		if strings.HasPrefix(call, "acc-1:502") {
+			t.Fatalf("TLS record error must not rest acc-1, got status calls: %v", upstreamStatusCalls)
 		}
 	}
 }

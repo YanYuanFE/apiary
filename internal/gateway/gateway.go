@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1680,8 +1681,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				ErrorMessage:        errMsg,
 			})
 		}
-		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499).
-		if code != 499 && r.Context().Err() == nil {
+		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499)
+		// or when an intermediate proxy mangled the TLS stream before the upstream ever read the request.
+		if code != 499 && r.Context().Err() == nil && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
 			if plainForbiddenAlike {
 				if gw.OnUnforbid != nil {
 					for _, prevAccID := range plainForbiddenSeats {
@@ -1904,8 +1906,32 @@ func (gw *Gateway) waitForSeatAndAcquire(
 	}
 }
 
+var tlsRecordErrorRE = regexp.MustCompile(`bad record MAC|received record with version|oversized record received`)
+
+// isTLSRecordError matches Magpie routing.go (recordWords, #7567): a 502 carrying Go's
+// TLS record decryption errors means an intermediate proxy mangled the stream before the
+// upstream read the request. Fail over to the next candidate without resting the account.
+func isTLSRecordError(status int, errMsg, raw string) bool {
+	return status == http.StatusBadGateway && (tlsRecordErrorRE.MatchString(errMsg) || tlsRecordErrorRE.MatchString(raw))
+}
+
 func extractIncomingToolUseIDs(body []byte) []string {
 	return extractToolUseIDs(body, false)
+}
+
+func messageHasToolUse(content any) bool {
+	arr, ok := content.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		if em, ok := item.(map[string]any); ok {
+			if typ, _ := em["type"].(string); strings.EqualFold(typ, "tool_use") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractToolUseIDs(body []byte, allowAssistantNotes bool) []string {
@@ -1928,7 +1954,7 @@ func extractToolUseIDs(body []byte, allowAssistantNotes bool) []string {
 	for i := len(parsed.Messages) - 1; i >= 0; i-- {
 		m := parsed.Messages[i]
 		role := strings.ToLower(strings.TrimSpace(m.Role))
-		if role == "system" || role == "developer" || allowAssistantNotes && role == "assistant" && len(m.ToolCalls) == 0 && len(ids) == 0 {
+		if role == "system" || role == "developer" || allowAssistantNotes && role == "assistant" && len(m.ToolCalls) == 0 && !messageHasToolUse(m.Content) && len(ids) == 0 {
 			continue
 		}
 		if role == "tool" && strings.TrimSpace(m.ToolCallID) != "" {

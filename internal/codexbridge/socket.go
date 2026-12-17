@@ -3,7 +3,6 @@ package codexbridge
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,7 +24,8 @@ type codexSocket struct {
 	timer    *time.Timer
 	previous string
 	prefix   [32]byte
-	count    int
+	inputLen int
+	output   []socketOutputDigest
 }
 type socketPool struct {
 	limits socketLimits
@@ -79,48 +79,6 @@ func (p *socketPool) close() {
 	}
 }
 
-// Hash canonical JSON, preserving numeric literals exactly. Only a complete
-// input + output prefix permits sending a delta. Edits always send full input.
-func inputDigest(input []any) [32]byte {
-	b, _ := json.Marshal(input)
-	return sha256.Sum256(b)
-}
-
-// The client omits server-assigned metadata when replaying prior output.
-// Work on copies so a failed match still sends the original, exact input.
-func prefixDigest(input []any) [32]byte {
-	items := make([]any, len(input))
-	for i, v := range input {
-		items[i] = canonicalItem(v, true)
-	}
-	return inputDigest(items)
-}
-
-func canonicalItem(v any, top bool) any {
-	switch x := v.(type) {
-	case map[string]any:
-		m := make(map[string]any, len(x))
-		for k, e := range x {
-			if top && (k == "id" || k == "status") || k == "annotations" || k == "logprobs" || e == nil {
-				continue
-			}
-			if a, ok := e.([]any); ok && len(a) == 0 {
-				continue
-			}
-			m[k] = canonicalItem(e, false)
-		}
-		return m
-	case []any:
-		a := make([]any, len(x))
-		for i, e := range x {
-			a[i] = canonicalItem(e, false)
-		}
-		return a
-	default:
-		return v
-	}
-}
-
 // A nil response and nil error leaves the original request to HTTP. Retry a
 // stale connection once with the complete input, before exposing any reply.
 func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope string) (*http.Response, error) {
@@ -157,7 +115,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	header.Del("Content-Type")
 	header.Del("Accept")
 	header.Set("OpenAI-Beta", "responses_websockets=2026-02-06")
-	key := socketKey(inputDigest([]any{
+	key := socketKey(socketDigest([]any{
 		req.URL.String(), scope, header.Get("Session-Id"), header.Get("Chatgpt-Account-Id"),
 		header.Get("Authorization"), header.Get("version"), header.Get("X-OpenAI-Subagent"),
 		header.Get("X-Codex-Parent-Thread-Id"), obj,
@@ -187,10 +145,10 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	turn := socketTurn{model: model, pool: &h.sockets, host: host, key: key, input: input, keep: header.Get("Session-Id") != ""}
 	if s := h.sockets.take(key); s != nil {
 		after := ""
-		if s.previous != "" && s.count > 0 && len(input) > s.count && prefixDigest(input[:s.count]) == s.prefix {
+		if delta := s.delta(input); delta != nil {
 			after = s.previous
 			obj["previous_response_id"] = after
-			obj["input"] = input[s.count:]
+			obj["input"] = delta
 		}
 		msg, err := json.Marshal(obj)
 		if err != nil || h.sockets.limits.skip(host, len(msg), time.Now()) {
@@ -384,10 +342,7 @@ func (r *socketStream) enqueue(frame []byte, ev socketEvent) {
 				r.s.conn.Close()
 				return
 			}
-			combined := append(r.turn.input, ev.Response.Output...)
-			r.s.previous = ev.Response.ID
-			r.s.count = len(combined)
-			r.s.prefix = prefixDigest(combined)
+			r.s.remember(ev.Response.ID, r.turn.input, ev.Response.Output)
 			r.turn.pool.put(r.turn.key, r.s)
 		})
 	default:

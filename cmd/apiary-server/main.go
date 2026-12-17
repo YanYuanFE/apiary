@@ -541,6 +541,7 @@ func main() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		var ticks int
+		var usage usagePoller
 		for {
 			select {
 			case <-bgCtx.Done():
@@ -568,69 +569,9 @@ func main() {
 						if aerr != nil {
 							return
 						}
-						updated := false
-						for _, a := range accs {
-							if rctx.Err() != nil {
-								break
-							}
-							if a.Status != hive.StatusReady || provider.UsesContainer(a.Provider) {
-								continue
-							}
-							sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
-							wClient, cerr := waitForWorkerUnixClient(rctx, sockPath, 3*time.Second)
-							if cerr != nil {
-								continue
-							}
-							uCtx, uCancel := context.WithTimeout(rctx, 20*time.Second)
-							uReq, _ := http.NewRequestWithContext(uCtx, http.MethodGet, "http://worker/_internal/usage", nil)
-							uResp, uErr := wClient.Do(uReq)
-							if uErr != nil {
-								uCancel()
-								continue
-							}
-							uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
-							uResp.Body.Close()
-							uCancel()
-							if uResp.StatusCode == http.StatusUnauthorized {
-								cooldownTracker.ClearAccount(a.ID)
-								_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusAuthExpired, "usage_poller", `{"reason":"usage_401"}`)
-								updated = true
-								continue
-							}
-							if uResp.StatusCode == http.StatusForbidden {
-								var errEnv struct {
-									Error struct {
-										Code    string `json:"code"`
-										Message string `json:"message"`
-									} `json:"error"`
-								}
-								_ = json.Unmarshal(uBody, &errEnv)
-								cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
-								if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
-									alertCode := strings.TrimSpace(errEnv.Error.Code)
-									if alertCode == "" {
-										if cls == gateway.ForbiddenVerify {
-											alertCode = "agy_verification_required"
-										} else {
-											alertCode = "account_restricted"
-										}
-									}
-									_ = st.SetAccountAlert(rctx, a.ID, alertCode, errEnv.Error.Message)
-									updated = true
-								}
-								continue
-							}
-							if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
-								continue
-							}
-							_ = st.SetAccountAlert(rctx, a.ID, "", "")
-							var rep provider.UsageReport
-							if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
-								if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
-									updated = true
-								}
-							}
-						}
+						updated := usage.poll(rctx, accs, func(a store.HiveAccount) bool {
+							return refreshWorkerUsage(rctx, dataDir, st, cooldownTracker, a)
+						})
 						if updated {
 							eventBus.Broadcast("refresh")
 						}
@@ -2555,7 +2496,11 @@ func main() {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 						return
 					}
-					agyLoginSessions.Store(accountID, sess)
+					if prev, loaded := agyLoginSessions.Swap(accountID, sess); loaded {
+						if ps, ok := prev.(*agybridge.LoginSession); ok {
+							ps.Cancel()
+						}
+					}
 					go func() {
 						defer loginCancel()
 						<-loginCtx.Done()
@@ -3621,6 +3566,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func waitForWorkerUnixClient(ctx context.Context, workerSock string, reqTimeout time.Duration) (*http.Client, error) {
+	return waitForWorkerUnixClientWithWait(ctx, workerSock, reqTimeout, 10*time.Second)
+}
+
+func waitForWorkerUnixClientWithWait(ctx context.Context, workerSock string, reqTimeout, waitLimit time.Duration) (*http.Client, error) {
+	if waitLimit <= 0 {
+		waitLimit = 10 * time.Second
+	}
 	client := &http.Client{
 		Timeout: reqTimeout,
 		Transport: &http.Transport{
@@ -3630,7 +3582,7 @@ func waitForWorkerUnixClient(ctx context.Context, workerSock string, reqTimeout 
 			DisableKeepAlives: true,
 		},
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(waitLimit)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		hctx, cancel := context.WithTimeout(ctx, 2*time.Second)

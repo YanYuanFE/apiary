@@ -301,7 +301,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		client.Set(liteHeader, "true")
 	}
 	protectedCheckpoint := r.Header.Get("X-Apiary-Checkpoint") == "1"
-	var refreshed, forceRefresh bool
+	var refreshed, forceRefresh, agentMsgRetried bool
 	// At most one retry without stale reasoning, then one without a
 	// foreign compaction if that too was explicitly refused.
 	contentRetries := 0
@@ -344,6 +344,11 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		} else if resp.StatusCode == http.StatusUnauthorized && !refreshed && !progress.started {
 			refreshed, forceRefresh = true, true
 			continue
+		} else if resp.StatusCode == http.StatusBadRequest && !agentMsgRetried && !progress.started && isUnsupportedAgentMessageError(failure.Message, errBody) {
+			if rewritten, changed := withoutCodexAgentMessages(body); changed {
+				body, agentMsgRetried = rewritten, true
+				continue
+			}
 		} else if contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
 			if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
 				body, contentRetries = stripped, contentRetries+1
@@ -380,6 +385,17 @@ func filterCodexTools(tools []any) []any {
 		typ, _ := tm["type"].(string)
 		return slices.Contains(codexHostedTools, typ) && !(typ == "tool_search" && tm["execution"] == "client")
 	})
+}
+
+func codexToolsContainType(tools []any, typ string) bool {
+	for _, t := range tools {
+		if tm, ok := t.(map[string]any); ok {
+			if got, _ := tm["type"].(string); got == typ {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var (
@@ -490,10 +506,13 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		inputSlice = combined
 	}
 	inputSlice = sanitizeCodexInputCalls(inputSlice)
+	var extraTools bool
 	for _, it := range inputSlice {
 		item, _ := it.(map[string]any)
 		if tools, ok := item["tools"].([]any); ok && (item["type"] == "additional_tools" || item["type"] == "tool_search_output") {
-			item["tools"] = sanitizeCodexTools(tools)
+			filtered := sanitizeCodexTools(tools)
+			item["tools"] = filtered
+			extraTools = extraTools || len(filtered) > 0
 		}
 	}
 	savedInputItems := inputSlice
@@ -502,8 +521,19 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	if tools, ok := m["tools"].([]any); ok {
 		if filtered := sanitizeCodexTools(tools); len(filtered) == 0 {
 			delete(m, "tools")
-			delete(m, "tool_choice")
+			// A removed hosted tool cannot satisfy a required choice.
+			// Lite requests may still declare tools in the input.
+			if len(tools) > 0 && !extraTools && m["tool_choice"] != "none" {
+				delete(m, "tool_choice")
+			}
 		} else {
+			if len(filtered) < len(tools) {
+				if tc, ok := m["tool_choice"].(map[string]any); ok {
+					if typ, _ := tc["type"].(string); slices.Contains(codexHostedTools, typ) && !codexToolsContainType(filtered, typ) {
+						delete(m, "tool_choice")
+					}
+				}
+			}
 			m["tools"] = filtered
 		}
 	}

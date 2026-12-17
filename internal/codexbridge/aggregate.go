@@ -36,7 +36,7 @@ type responseEvent struct {
 	Delta              string
 	Text               string
 	Refusal            string
-	Part               struct{ Text, Refusal string }
+	Part               provider.ResponsePart
 }
 
 // Errors and EOF can arrive after progress, with no usage of their own.
@@ -68,26 +68,22 @@ func (p *responseProgress) observe(e responseEvent) {
 		return
 	}
 	switch e.Type {
-	case "response.output_text.delta", "response.refusal.delta":
+	case "response.output_text.delta":
+		p.started = strings.TrimSpace(e.Delta) != ""
+	case "response.refusal.delta":
 		p.started = e.Delta != ""
-	case "response.output_text.done", "response.refusal.done":
+	case "response.output_text.done":
+		p.started = strings.TrimSpace(e.Text) != "" || e.Refusal != ""
+	case "response.refusal.done":
 		p.started = e.Text != "" || e.Refusal != ""
 	case "response.content_part.added", "response.content_part.done":
-		p.started = e.Part.Text != "" || e.Part.Refusal != ""
+		p.started = e.Part.HasOutput()
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
 		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
 		p.started = true
 	case "response.output_item.added", "response.output_item.done":
-		var item struct {
-			Type    string
-			Content []struct{ Text, Refusal string }
-		}
-		if json.Unmarshal(e.Item, &item) == nil {
-			p.started = item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "tool_search_call"
-			for _, part := range item.Content {
-				p.started = p.started || part.Text != "" || part.Refusal != ""
-			}
-		}
+		var item provider.ResponseOutputItem
+		p.started = json.Unmarshal(e.Item, &item) != nil || item.HasOutput()
 	}
 }
 
@@ -147,8 +143,18 @@ func rejectedHistoryPrelude(ctx context.Context, resp *http.Response) bool {
 			return false
 		}
 		switch e.Type {
-		case "codex.response.metadata", "codex.rate_limits", "response.metadata", "keepalive", "response.created", "response.in_progress":
+		case "codex.response.metadata", "codex.rate_limits", "response.metadata", "keepalive", "response.created", "response.in_progress", "response.queued":
 			return true
+		case "response.output_item.added", "response.output_item.done":
+			var item provider.ResponseOutputItem
+			return json.Unmarshal(e.Item, &item) == nil && item.BlankMessage() &&
+				(e.Type == "response.output_item.added" || len(item.Content) > 0)
+		case "response.output_text.delta":
+			return strings.TrimSpace(e.Delta) == ""
+		case "response.output_text.done":
+			return strings.TrimSpace(e.Text) == "" && e.Refusal == ""
+		case "response.content_part.added", "response.content_part.done":
+			return (e.Part.Type == "output_text" || e.Part.Type == "text") && !e.Part.HasOutput()
 		default:
 			return false
 		}

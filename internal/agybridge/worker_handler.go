@@ -734,6 +734,12 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			h.driveTurnLoop(turnCtx, w, req.Model, req.Stream, parked)
 			return
 		}
+		if turnCtx.Err() != nil {
+			if turnCtx.Err() == context.DeadlineExceeded {
+				turnTimeoutError().write(w)
+			}
+			return
+		}
 	}
 	if r.Header.Get("X-Apiary-Live-Only") == "1" || len(toolResults) > 0 && !completeExchange(req, toolResults) {
 		rejectIncomplete(w)
@@ -912,6 +918,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 		if term != nil {
 			term.cleanup()
 		}
+		if seededConv {
+			forgetAgyConversation(h.cfg.HomeDir, convID)
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			turnTimeoutError().write(w)
 		}
@@ -941,6 +950,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 			return true
 		}
 		if term.bootErr != nil {
+			bootSE := term.bootScreenErr
 			status := term.bootStatus
 			if status == 0 {
 				status = http.StatusBadGateway
@@ -956,6 +966,10 @@ func (h *WorkerHandler) runInteractiveTurn(
 			}
 			if allowResumeFallback && status >= 500 {
 				return false
+			}
+			if bootSE != nil {
+				bootSE.write(w)
+				return true
 			}
 			errType := "api_error"
 			switch status {
@@ -980,6 +994,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	if se := term.beforePaste(ctx); se != nil {
 		term.cleanup()
+		if seededConv {
+			forgetAgyConversation(h.cfg.HomeDir, convID)
+		}
 		if ctx.Err() != context.Canceled {
 			se.write(w)
 		}
@@ -1049,6 +1066,9 @@ func (h *WorkerHandler) runInteractiveTurn(
 	pasted := sanitizePaste(prompt)
 	if !turn.attach(ctx, media) || pasted != "" && (!turn.writeInput(ctx, "\x1b[200~"+pasted+"\x1b[201~") || !waitAgy(ctx, 300*time.Millisecond)) || !turn.writeInput(ctx, "\r") {
 		turn.cleanup()
+		if seededConv {
+			forgetAgyConversation(h.cfg.HomeDir, convID)
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			turnTimeoutError().write(w)
 		} else if ctx.Err() == nil {
@@ -1200,8 +1220,7 @@ func (h *WorkerHandler) driveTurnLoop(
 			// Capture and settle pre-park token usage, then advance stepBase & reset per-turn
 			// accumulators so parked usage is neither lost nor double-counted on resume.
 			if p := resolveOwnDB(); p != "" {
-				if step, _ := ReadLiveReplyWithCursors(p, turn.stepBase, turn.genMetaBase); step != nil {
-					turn.awaitPlanner = false
+				if step, _ := turn.currentReply(h.cfg.HomeDir); step != nil {
 					if len(step.Text) > len(turn.sentText) && strings.HasPrefix(step.Text, turn.sentText) {
 						emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):]}, nil)
 						turn.sentText = step.Text
@@ -1384,7 +1403,9 @@ func (h *WorkerHandler) driveTurnLoop(
 				if detectAgyPromptKind(rawScreen) == "question" {
 					// agy triggered its built-in ask_question prompt; return the question text
 					// cleanly as the assistant reply instead of hanging until timeout.
+					// Never pool or cache a terminal stuck on an interactive question modal.
 					if qText := strings.TrimSpace(summarizePTYOutput(rawScreen)); qText != "" {
+						turn.onCompleted = nil
 						turn.rawText = qText
 						emitChunk(map[string]any{"role": "assistant", "content": qText}, nil)
 						turn.sentText = qText
@@ -1550,14 +1571,22 @@ done:
 	if turn.onCompleted != nil && turn.dbPath != "" && strings.TrimSpace(turn.sentText) != "" {
 		if convUUID := agyConversationUUIDFromDB(turn.dbPath); convUUID != "" {
 
-			// Retain the live agy terminal in the spares pool so the next turn of this conversation
-			// skips cold-start latency (matching Magpie agy-tui leaveSpare).
-			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil {
-				turn.term.convID = convUUID
-				turn.term.dbPath = turn.dbPath
-				sKey := agySpareKey(turn.spareMeta.agyModel, turn.spareMeta.toolsHash, convUUID, turn.spareMeta.scopeKey)
-				if h.spares.put(sKey, turn.term) {
-					keptParked = true
+			// Retain the live agy terminal in the spares pool only once the TUI has returned to its idle prompt
+			// so the next turn skips cold-start latency without pasting into a busy turn or modal.
+			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil && !agySparesDisabled() {
+				screenReady := func(raw string) bool {
+					clean := stripAgyANSI(raw)
+					lastBusy := strings.LastIndex(clean, busyMarker)
+					lastReady := strings.LastIndex(clean, readyMarker)
+					return lastReady >= 0 && lastReady > lastBusy && detectAgyPromptKind(raw) == ""
+				}
+				if turn.waitScreen(ctx, 2*time.Second, screenReady) {
+					turn.term.convID = convUUID
+					turn.term.dbPath = turn.dbPath
+					sKey := agySpareKey(turn.spareMeta.agyModel, turn.spareMeta.toolsHash, convUUID, turn.spareMeta.scopeKey)
+					if h.spares.put(sKey, turn.term) {
+						keptParked = true
+					}
 				}
 			}
 			if !keptParked && turn.term != nil {
@@ -1615,10 +1644,19 @@ func answerTerminalQueries(ptmx io.Writer, chunk string) {
 
 // sanitizePaste strips control bytes and neutralizes leading TUI command prefixes (/, !, #, &).
 func sanitizePaste(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if r == '\n' || r == '\t' || r >= 0x20 {
+		switch {
+		case r == '\r':
+			b.WriteByte('\n')
+		case r == '\n', r == '\t':
+			b.WriteRune(r)
+		case r < 0x20, r == 0x7f, r >= 0x80 && r <= 0x9f:
+			// Strip C0, DEL, and C1 (including 0x9b CSI) control runes so untrusted text
+			// can never escape bracketed paste or inject keystrokes into the agy PTY.
+		default:
 			b.WriteRune(r)
 		}
 	}

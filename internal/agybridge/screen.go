@@ -87,6 +87,7 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string) {
 	dismissed := 0
 	trusted := false
 	fail := func(se *agyScreenError) {
+		term.bootScreenErr = se
 		term.bootStatus = se.Status
 		term.bootErrCode = se.ErrCode
 		term.bootErr = fmt.Errorf("%s", se.Message)
@@ -124,9 +125,9 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string) {
 			}
 		}
 		if exited || deadline {
-			se := &agyScreenError{Status: 502, ErrCode: "agy_exited_early", Message: "agy exited before showing prompt"}
+			se := &agyScreenError{Status: 502, ErrType: "api_error", ErrCode: "agy_exited_early", Message: "agy exited before showing prompt"}
 			if deadline {
-				se = &agyScreenError{Status: 504, ErrCode: "agy_start_timeout", Message: "timed out waiting for agy TUI prompt"}
+				se = &agyScreenError{Status: 504, ErrType: "api_error", ErrCode: "agy_start_timeout", Message: "timed out waiting for agy TUI prompt"}
 			}
 			if snippet := summarizePTYOutput(raw); snippet != "" {
 				se.Message += ": " + snippet

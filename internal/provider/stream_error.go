@@ -188,7 +188,12 @@ func ResponseErrorHeaders(h http.Header) map[string]string {
 
 // A provider can return a generic invalid_request_error and identify an
 // unreadable item only in the message. Keep the match local to that item.
-var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](content|summary)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (verify|decrypt).{0,40}encrypted[ _]content|could not (decode|decrypt).{0,20}compaction[ _]blob`)
+var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](content|summary|reasoning)` +
+	`|encrypted[ _]content.{0,80}could not be (verified|decrypted)` +
+	`|could not (verify|decrypt).{0,40}encrypted[ _]content` +
+	`|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)` +
+	`|could not (decode|decrypt).{0,20}compaction[ _]blob` +
+	`|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
 
 // RejectedHistory reports an explicit refusal of a sealed input item.
 func RejectedHistory(e StreamError) bool {
@@ -216,11 +221,70 @@ func ResponseStarted(data []byte) bool {
 		return true
 	}
 	for _, p := range [...]progress{event.progress, event.Response} {
-		if len(p.Output) > 0 || p.Text != "" || reportedUsage(p.Usage) {
+		if strings.TrimSpace(p.Text) != "" || reportedUsage(p.Usage) {
+			return true
+		}
+		for _, item := range p.Output {
+			var out ResponseOutputItem
+			if json.Unmarshal(item, &out) != nil || len(out.Content) == 0 || !out.BlankMessage() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ResponsePart classifies progress identically in the streaming gateway
+// and the buffering worker. A refusal or tool action always ends replay.
+type ResponsePart struct {
+	Type, Text, Refusal string
+}
+
+func (p ResponsePart) HasOutput() bool {
+	if p.Refusal != "" || p.Type == "refusal" {
+		return true
+	}
+	switch p.Type {
+	case "reasoning", "reasoning_text", "summary_text", "thinking", "redacted_thinking":
+		return false
+	}
+	return strings.TrimSpace(p.Text) != "" || strings.Contains(p.Type, "call") ||
+		strings.Contains(p.Type, "tool") || strings.HasPrefix(p.Type, "mcp_")
+}
+
+type ResponseOutputItem struct {
+	ResponsePart
+	Content []ResponsePart
+}
+
+func (item ResponseOutputItem) HasOutput() bool {
+	switch item.Type {
+	case "reasoning", "reasoning_text", "summary_text", "thinking", "redacted_thinking":
+		return false
+	}
+	if item.ResponsePart.HasOutput() {
+		return true
+	}
+	for _, part := range item.Content {
+		if part.HasOutput() {
 			return true
 		}
 	}
 	return false
+}
+
+// BlankMessage is deliberately narrower than !HasOutput. Unknown items
+// in a failed envelope are not proof that a replay is safe.
+func (item ResponseOutputItem) BlankMessage() bool {
+	if item.Type != "message" || item.Content == nil || item.HasOutput() {
+		return false
+	}
+	for _, part := range item.Content {
+		if part.Type != "output_text" && part.Type != "text" {
+			return false
+		}
+	}
+	return true
 }
 
 func reportedUsage(usage map[string]any) bool {

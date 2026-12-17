@@ -311,7 +311,10 @@ func (p *parkedAgyTurn) steer(ctx context.Context, part steerPart) bool {
 		return false
 	}
 	for i, piece := range steerMessages(part.text) {
-		safe := strings.ReplaceAll(piece, "\x1b[201~", "")
+		safe := sanitizePaste(piece)
+		if safe == "" {
+			safe = "."
+		}
 		if !p.writeInput(ctx, "\x1b[200~"+safe+"\x1b[201~") {
 			return false
 		}

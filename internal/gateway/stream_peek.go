@@ -144,7 +144,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 	var eventName string
 	var dataBuf bytes.Buffer
 	var failure *provider.StreamError
-	var started bool
+	var started, sawChatText bool
 
 	flushEvent := func() (done bool, failed bool, code, msg string) {
 		ev := strings.TrimSpace(eventName)
@@ -159,6 +159,9 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			return false, false, "", ""
 		}
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			if sawChatText {
+				return true, false, "", ""
+			}
 			return true, true, "empty_response", "Upstream returned an empty reply"
 		}
 
@@ -169,7 +172,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			Error    json.RawMessage
 			Response json.RawMessage
 			Text     string
-			Part     struct{ Text, Refusal string }
+			Part     provider.ResponsePart
 			Choices  []struct {
 				Finish string `json:"finish_reason"`
 				Delta  struct {
@@ -178,10 +181,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 					Call             *json.RawMessage  `json:"function_call"`
 				}
 			}
-			Item *struct {
-				Type    string
-				Content []struct{ Text, Refusal string }
-			} `json:"item"`
+			Item         *provider.ResponseOutputItem `json:"item"`
 			ContentBlock *struct {
 				Type, Text string
 			} `json:"content_block"`
@@ -228,9 +228,9 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			}
 			return true, false, "", ""
 		case "response.content_part.added", "response.content_part.done":
-			return env.Part.Text != "" || env.Part.Refusal != "", false, "", ""
+			return env.Part.HasOutput(), false, "", ""
 		case "response.output_text.done":
-			return env.Text != "", false, "", ""
+			return strings.TrimSpace(env.Text) != "", false, "", ""
 		case "response.created", "response.in_progress", "response.queued",
 			"message_start", "ping", "content_block_stop",
 			"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
@@ -238,30 +238,21 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			"response.reasoning_text.delta", "response.reasoning_text.done":
 			return false, false, "", ""
 		case "response.output_item.added", "response.output_item.done":
-			if env.Item != nil && (env.Item.Type == "function_call" || env.Item.Type == "custom_tool_call" || env.Item.Type == "tool_search_call") {
-				return true, false, "", ""
-			}
-			if env.Item != nil && env.Item.Type == "message" {
-				for _, p := range env.Item.Content {
-					if p.Text != "" || p.Refusal != "" {
-						return true, false, "", ""
-					}
-				}
-			}
-			return false, false, "", ""
+			return env.Item != nil && env.Item.HasOutput(), false, "", ""
 		case "response.output_text.delta":
-			if s, ok := env.Delta.(string); ok && s == "" {
+			if s, ok := env.Delta.(string); ok && strings.TrimSpace(s) == "" {
 				return false, false, "", ""
 			}
 			return true, false, "", ""
 		case "content_block_start":
-			if env.ContentBlock != nil && (env.ContentBlock.Type == "thinking" || env.ContentBlock.Type == "redacted_thinking" || env.ContentBlock.Type == "text" && env.ContentBlock.Text == "") {
+			if env.ContentBlock != nil && (env.ContentBlock.Type == "thinking" || env.ContentBlock.Type == "redacted_thinking" || env.ContentBlock.Type == "text" && strings.TrimSpace(env.ContentBlock.Text) == "") {
 				return false, false, "", ""
 			}
 			return true, false, "", ""
 		case "content_block_delta":
 			if dm, ok := env.Delta.(map[string]any); ok {
-				if dt, _ := dm["type"].(string); dt == "thinking_delta" || dt == "signature_delta" || dt == "text_delta" && dm["text"] == "" {
+				text, isText := dm["text"].(string)
+				if dt, _ := dm["type"].(string); dt == "thinking_delta" || dt == "signature_delta" || dt == "text_delta" && isText && strings.TrimSpace(text) == "" {
 					return false, false, "", ""
 				}
 			}
@@ -273,7 +264,8 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 						return true, true, "upstream_stream_failed", "Upstream chat ended with an error"
 					}
 					d := ch.Delta
-					if ch.Finish != "" || d.Content != "" || d.Refusal != "" || len(d.Tools) > 0 || d.Call != nil {
+					sawChatText = sawChatText || d.Content != ""
+					if ch.Finish != "" || strings.TrimSpace(d.Content) != "" || d.Refusal != "" || len(d.Tools) > 0 || d.Call != nil {
 						return true, false, "", ""
 					}
 				}

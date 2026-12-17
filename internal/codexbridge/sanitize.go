@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -318,6 +319,100 @@ func stripAllEncryptedContentFromBody(body []byte) ([]byte, bool) {
 	return out, true
 }
 
+// codexAgentMessageRefusedRE matches Magpie codex_backend.go (1bcab610f):
+// ChatGPT backend refusing MultiAgentV2 agent_message items on models without V2.
+var codexAgentMessageRefusedRE = regexp.MustCompile(`(?i)unsupported input item\s*:?\s*["']?agent_message`)
+
+func isUnsupportedAgentMessageError(msg string, rawBody []byte) bool {
+	return codexAgentMessageRefusedRE.MatchString(msg) || codexAgentMessageRefusedRE.Match(rawBody)
+}
+
+// withoutCodexAgentMessages rewrites plain agent_message items into user messages while leaving
+// sealed, empty, or unrecognized items untouched so the sealed-task guard still sees them.
+func withoutCodexAgentMessages(body []byte) ([]byte, bool) {
+	var q map[string]json.RawMessage
+	if json.Unmarshal(body, &q) != nil {
+		return body, false
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(q["input"], &items) != nil {
+		return body, false
+	}
+	changed := false
+	for i, raw := range items {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var item map[string]any
+		if dec.Decode(&item) != nil {
+			continue
+		}
+		msg, ok := codexAgentMessageAsUser(item)
+		if !ok {
+			continue
+		}
+		b, err := json.Marshal(msg)
+		if err != nil {
+			continue
+		}
+		items[i], changed = b, true
+	}
+	if !changed {
+		return body, false
+	}
+	var err error
+	if q["input"], err = json.Marshal(items); err != nil {
+		return body, false
+	}
+	nb, err := json.Marshal(q)
+	if err != nil {
+		return body, false
+	}
+	return nb, true
+}
+
+func codexAgentMessageAsUser(item map[string]any) (map[string]any, bool) {
+	if item["type"] != "agent_message" {
+		return nil, false
+	}
+	if _, sealed := item["encrypted_content"]; sealed {
+		return nil, false
+	}
+	parts, _ := item["content"].([]any)
+	if len(parts) == 0 {
+		return nil, false
+	}
+	for _, p := range parts {
+		pm, ok := p.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if _, sealed := pm["encrypted_content"]; sealed {
+			return nil, false
+		}
+		_, isText := pm["text"].(string)
+		_, isURL := pm["image_url"].(string)
+		if !(pm["type"] == "input_text" && isText || pm["type"] == "input_image" && isURL) {
+			return nil, false
+		}
+	}
+	from, _ := item["author"].(string)
+	to, _ := item["recipient"].(string)
+	header := ""
+	switch {
+	case from != "" && to != "":
+		header = "From " + from + " to " + to
+	case from != "":
+		header = "From " + from
+	case to != "":
+		header = "To " + to
+	}
+	content := parts
+	if header != "" {
+		content = append([]any{map[string]any{"type": "input_text", "text": header + "\n\n"}}, parts...)
+	}
+	return map[string]any{"type": "message", "role": "user", "content": content}, true
+}
+
 func applyCodexDefaults(m map[string]any, lite bool) {
 	switch m["service_tier"] {
 	case "fast":
@@ -326,9 +421,10 @@ func applyCodexDefaults(m map[string]any, lite bool) {
 	default:
 		delete(m, "service_tier")
 	}
-	// Codex accounts always ask for auto. A replay-only search below can
-	// still disable tools for a turn that offered none.
-	m["tool_choice"] = "auto"
+	// Keep explicit choices, including none on title requests.
+	if choice := m["tool_choice"]; choice == nil || choice == "" {
+		m["tool_choice"] = "auto"
+	}
 	if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
 	}
@@ -336,8 +432,15 @@ func applyCodexDefaults(m map[string]any, lite bool) {
 		m["text"] = map[string]any{"verbosity": "medium"}
 	}
 	r, _ := m["reasoning"].(map[string]any)
-	if r["effort"] == "ultra" {
+	effortStr, _ := r["effort"].(string)
+	switch strings.ToLower(strings.TrimSpace(effortStr)) {
+	case "ultra":
 		r["effort"] = "max"
+	case "persistent":
+		// The backend names this CLI level "disabled". It still carries encrypted reasoning.
+		r["effort"] = "disabled"
+	case "none":
+		r["effort"] = "none"
 	}
 	if r["effort"] == "none" {
 		delete(m, "include")

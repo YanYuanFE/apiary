@@ -42,7 +42,7 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 		}
 		req.Header.Set("Accept", "application/json")
 		ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
-		return cfg.HTTPClient.Do(req)
+		return getUsage(cfg.HTTPClient, req)
 	}
 
 	resp, err := doOnce(false)
@@ -64,7 +64,10 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 		resp = retryResp
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("read wham usage body: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, resp.StatusCode, fmt.Errorf("wham usage HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

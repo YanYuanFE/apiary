@@ -108,7 +108,12 @@ func (s *agyLogs) each(home, work string, visit func(string, string, *logScan)) 
 			head := min(size, 64<<10)
 			e.owner = logOwner(logRange(path, 0, head), base)
 			if e.owner == "" && size > head {
-				e.owner = logOwner(logRange(path, max(0, e.size-1024), size), base)
+				const maxTailScan = 256 << 10
+				start := max(int64(0), e.size-1024)
+				if e.size < 0 || size-start > maxTailScan {
+					start = max(head-1024, size-maxTailScan)
+				}
+				e.owner = logOwner(logRange(path, start, size), base)
 			}
 		} else if work == "" {
 			e.owner = base

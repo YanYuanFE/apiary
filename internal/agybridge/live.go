@@ -67,7 +67,7 @@ func ConversationWorkspace(dbPath string) string {
 	if dbPath == "" {
 		return ""
 	}
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=50")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
 		return ""
 	}
@@ -145,7 +145,7 @@ func LastStepIndex(dbPath string) (int64, bool) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return -1, true
 	}
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=50")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
 		return 0, false
 	}
@@ -167,7 +167,7 @@ func LastGenMetaIndex(dbPath string) (int64, bool) {
 	if dbPath == "" {
 		return -1, false
 	}
-	dsn := "file:" + dbPath + "?mode=ro&_busy_timeout=50"
+	dsn := "file:" + dbPath + "?mode=ro&_pragma=busy_timeout(2000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return -1, false
@@ -197,7 +197,7 @@ func ReadLiveReplyWithCursors(dbPath string, minStepIndex, minGenMetaIndex int64
 	if dbPath == "" {
 		return nil, nil
 	}
-	dsn := "file:" + dbPath + "?mode=ro&_busy_timeout=50"
+	dsn := "file:" + dbPath + "?mode=ro&_pragma=busy_timeout(2000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

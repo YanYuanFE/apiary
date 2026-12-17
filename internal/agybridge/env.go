@@ -235,7 +235,8 @@ type LoginSession struct {
 	AuthURL string
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
-	doneCh  chan error
+	exited  chan struct{}
+	waitErr *error
 	homeDir string
 }
 
@@ -312,8 +313,12 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 	go scan(stdout)
 	go scan(stderr)
 
-	doneCh := make(chan error, 1)
-	go func() { doneCh <- cmd.Wait() }()
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
 
 	select {
 	case u := <-urlCh:
@@ -322,10 +327,12 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 			AuthURL: u,
 			cmd:     cmd,
 			stdin:   stdin,
-			doneCh:  doneCh,
+			exited:  exited,
+			waitErr: &waitErr,
 			homeDir: homeDir,
 		}, nil
-	case werr := <-doneCh:
+	case <-exited:
+		werr := waitErr
 		outMu.Lock()
 		captured := outBuf.String()
 		outMu.Unlock()
@@ -335,9 +342,11 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 		return nil, fmt.Errorf("agy acp --login exited before printing link: %w", werr)
 	case <-time.After(30 * time.Second):
 		_ = cmd.Process.Kill()
+		waitLoginExit(exited, 2*time.Second)
 		return nil, errors.New("timed out waiting for agy sign-in link")
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
+		waitLoginExit(exited, 2*time.Second)
 		return nil, ctx.Err()
 	}
 }
@@ -353,9 +362,9 @@ func (s *LoginSession) SubmitCode(ctx context.Context, code string) error {
 	}
 	_ = s.stdin.Close()
 	select {
-	case err := <-s.doneCh:
-		if err != nil {
-			return fmt.Errorf("agy acp --login failed: %w", err)
+	case <-s.exited:
+		if s.waitErr != nil && *s.waitErr != nil {
+			return fmt.Errorf("agy acp --login failed: %w", *s.waitErr)
 		}
 		return SettleHome(s.homeDir)
 	case <-time.After(60 * time.Second):
@@ -377,6 +386,17 @@ func (s *LoginSession) Cancel() {
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
+		waitLoginExit(s.exited, 2*time.Second)
+	}
+}
+
+func waitLoginExit(exited <-chan struct{}, timeout time.Duration) {
+	if exited == nil {
+		return
+	}
+	select {
+	case <-exited:
+	case <-time.After(timeout):
 	}
 }
 

@@ -42,7 +42,8 @@ func liveTestDB(t *testing.T, text string, status int) string {
 func TestUnifiedCredentialTracks(t *testing.T) {
 	home := t.TempDir()
 	file := TokenFilePath(home)
-	if err := ImportOAuthToken(home, []byte(`{"id_token_email":"a@example.org","token":{"refresh_token":"ok"}}`)); err != nil {
+	legacyRaw := []byte(`{"id_token_email":"a@example.org","token":{"refresh_token":"ok"}}`)
+	if err := ImportOAuthToken(home, legacyRaw); err != nil {
 		t.Fatal(err)
 	}
 	jwt := "x." + base64.RawURLEncoding.EncodeToString([]byte(`{"email":"b@example.org"}`)) + ".x"
@@ -54,11 +55,35 @@ func TestUnifiedCredentialTracks(t *testing.T) {
 		if ExtractEmailFromHome(home) != "b@example.org" || !agyCannotRenew(home) || !CredentialsRecentlyUpdated(home, time.Minute) {
 			t.Fatal("wrong active slot")
 		}
+		// Importing unified credentials must remove the stale legacy slot so a Hive cannot fall back to an older identity.
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("expected stale legacy slot removed on unified import, got err=%v", err)
+		}
 		dir := usageOnlyDir(home, t.TempDir(), time.Now())
-		for _, suffix := range []string{"", "-unified", "-unified-session"} {
+		for _, suffix := range []string{"-unified", "-unified-session"} {
 			if src, err := os.Readlink(filepath.Join(dir, "antigravity-cli", filepath.Base(file)+suffix)); err != nil || src != file+suffix {
 				t.Fatalf("usage slot %q: %s, %v", suffix, src, err)
 			}
+		}
+	}
+	// Importing legacy credentials must likewise remove the stale unified slot and marker.
+	if err := ImportOAuthToken(home, legacyRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file + "-unified"); !os.IsNotExist(err) {
+		t.Fatalf("expected stale unified slot removed on legacy import, got err=%v", err)
+	}
+	// Simulate an agy home directory that externally contains both slots to verify slot selection & fallback.
+	if err := writePrivateFile(file+"-unified", unified); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(file+"-unified-session", nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := usageOnlyDir(home, t.TempDir(), time.Now())
+	for _, suffix := range []string{"", "-unified", "-unified-session"} {
+		if src, err := os.Readlink(filepath.Join(dir, "antigravity-cli", filepath.Base(file)+suffix)); err != nil || src != file+suffix {
+			t.Fatalf("dual-slot usage %q: %s, %v", suffix, src, err)
 		}
 	}
 	if err := os.Remove(file + "-unified-session"); err != nil {
@@ -870,5 +895,78 @@ func TestOnlyAccountRefusalsDisableRetry(t *testing.T) {
 		if rec.Header().Get("X-Should-Retry") != want {
 			t.Fatal(code, rec.Header())
 		}
+	}
+}
+
+func TestSanitizePasteBlocksBracketedEscapeAndControlChars(t *testing.T) {
+	// Nested \x1b[201\x1b[201~~ must not survive sanitization, nor C0/DEL/C1 CSI runes.
+	payload := "ok\x1b[201\x1b[201~~\x03\x7f\u009b201~after\r\nline2"
+	got := sanitizePaste(payload)
+	if strings.ContainsAny(got, "\x1b\x03\x7f\u009b\r") {
+		t.Fatalf("control runes survived sanitizePaste: %q", got)
+	}
+	if !strings.Contains(got, "ok") || !strings.Contains(got, "line2") {
+		t.Fatalf("unexpected sanitized output: %q", got)
+	}
+	if slash := sanitizePaste("/exit"); !strings.HasPrefix(slash, " /exit") {
+		t.Fatalf("leading slash command must be neutralized: %q", slash)
+	}
+}
+
+func TestSweepSnapshotsReapsStaleStagingDirs(t *testing.T) {
+	home := t.TempDir()
+	root := snapshotRoot(home)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	staleTake := filepath.Join(root, ".take-stale")
+	freshStage := filepath.Join(root, ".stage-fresh")
+	for _, d := range []string{staleTake, freshStage} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-30 * time.Minute)
+	if err := os.Chtimes(staleTake, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var c agySessionCache
+	c.open(home, nil)
+	c.mu.Lock()
+	c.sweepSnapshotsLocked()
+	c.mu.Unlock()
+	if _, err := os.Stat(staleTake); !os.IsNotExist(err) {
+		t.Fatalf("expected stale .take-* dir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(freshStage); err != nil {
+		t.Fatalf("expected fresh .stage-* dir preserved, got err=%v", err)
+	}
+}
+
+func TestBootScreenErrorPreservesRetryAfterAndNoRetry(t *testing.T) {
+	rec429 := httptest.NewRecorder()
+	(&agyScreenError{Status: 429, ErrCode: "agy_quota_exhausted", Message: "exhausted", RetryAfterSeconds: 180}).write(rec429)
+	if rec429.Code != 429 || rec429.Header().Get("Retry-After") != "180" || !strings.Contains(rec429.Body.String(), `"type":"rate_limit_error"`) {
+		t.Fatalf("expected 429 with Retry-After=180 and rate_limit_error, got code=%d hdr=%v body=%s", rec429.Code, rec429.Header(), rec429.Body.String())
+	}
+	rec403 := httptest.NewRecorder()
+	(&agyScreenError{Status: 403, ErrCode: "agy_verification_required", Message: "verify"}).write(rec403)
+	if rec403.Code != 403 || rec403.Header().Get("X-Should-Retry") != "false" || !strings.Contains(rec403.Body.String(), `"type":"permission_error"`) {
+		t.Fatalf("expected 403 with X-Should-Retry=false and permission_error, got code=%d hdr=%v body=%s", rec403.Code, rec403.Header(), rec403.Body.String())
+	}
+	rec502 := httptest.NewRecorder()
+	(&agyScreenError{Status: 502, ErrCode: "agy_exited_early", Message: "exited"}).write(rec502)
+	if rec502.Code != 502 || !strings.Contains(rec502.Body.String(), `"type":"api_error"`) {
+		t.Fatalf("expected 502 with api_error fallback, got code=%d body=%s", rec502.Code, rec502.Body.String())
+	}
+}
+
+func TestLoginSessionCancelAfterExitDoesNotBlock(t *testing.T) {
+	exited := make(chan struct{})
+	close(exited)
+	start := time.Now()
+	waitLoginExit(exited, 2*time.Second)
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("closed exited channel should return immediately, took %s", elapsed)
 	}
 }
