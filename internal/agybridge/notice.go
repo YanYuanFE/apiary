@@ -1,11 +1,13 @@
 package agybridge
 
 import (
+	"encoding/json"
 	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type agyScreenError struct {
@@ -19,19 +21,29 @@ type agyScreenError struct {
 var (
 	agyANSIRe          = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 	agySurveyLineRe    = regexp.MustCompile(`^(?:How.s the CLI experience so far\?.*|(?:\[\d\]\s*[A-Za-z]+\s*){2,})$`)
-	agyRuleLineRe      = regexp.MustCompile(`^\s*─{3,}`)
-	agyLinkLineRe      = regexp.MustCompile(`^[A-Z][A-Za-z ]{0,40}: https://\S+$`)
+	agyRuleLineRe      = regexp.MustCompile(`^\s*[─━]{3,}`)
+	agyLinkLineRe      = regexp.MustCompile(`^[A-Z][A-Za-z0-9 ]{0,40}: https://\S+$`)
+	agyLinkLabelRe     = regexp.MustCompile(`^[A-Z][A-Za-z0-9 ]{0,40}:$`)
+	agyLinkURLRe       = regexp.MustCompile(`^https://\S+$`)
 	agyErrIDLineRe     = regexp.MustCompile(`^Error ID: [\w-]+$`)
 	agyRetriesRe       = regexp.MustCompile(`^Output retries exhausted after \d+ attempts?\.?$`)
-	agyResetRe         = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
+	agyResetRelRe      = regexp.MustCompile(`(?i)\b(?:Resets in|reset after)\s+((?:(?:\d+(?:\.\d+)?)(?:ms|[dhms]))+)`)
+	agyResetPartRe     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)(ms|[dhms])`)
+	agyResetAbsRe      = regexp.MustCompile(`(?i)\bResets (?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* (\d{1,2})(?:,\s*(\d{4}))? |(today|tomorrow) )?(?:at )?(\d{1,2}):(\d{2})(?:\s*(AM|PM))?`)
 	agyMalformedStatus = regexp.MustCompile(`\(code \d{4,}\)`)
 	agyUsageLimitRe    = regexp.MustCompile(`(?i)^(?:\d+-(?:hour|day|week|month)\s+(?:[a-z-]+\s+){0,3}usage limit|(?:(?:weekly|daily)\s+)?(?:third-party\s+)?(?:usage|quota) limit) reached\b`)
+	agyPlanBannerRe    = regexp.MustCompile(`(?i)\bYou(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b`)
 	agyExecutorRe      = regexp.MustCompile(`(?i)^agent executor error:\s*(?:generating and executing:\s*)?`)
-	agyLogQuotaRe      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)[^\n]*(?:code 429|exhausted your capacity|quota will reset|usage limit)|\b(?:5-hour (?:third-party )?usage limit|Individual quota|Third-party quota|Usage limit|Quota limit) reached\b`)
-	agyQuotaRe         = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)`)
+	agyLogQuotaRe      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)[^\n]*(?:code 429|exhausted your capacity|quota will reset|usage limit)|\b(?:5-hour (?:third-party )?usage limit|Individual quota|Third-party quota|Usage limit|Quota limit) reached\b|\bYou(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b`)
+	agyQuotaRe         = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)|exhausted your capacity`)
 	agyShortRateRe     = regexp.MustCompile(`(?i)\bper[ _-]?(?:sec(?:ond)?|min(?:ute)?)\b|\b[rt]p[ms]\b|每分钟|每秒`)
 	agyRateRe          = regexp.MustCompile(`(?i)(?:resource_exhausted|model_capacity_exhausted|rate[ _-]?limit|too many requests|code 429|http 429)`)
+	agyRetryAttemptRe  = regexp.MustCompile(`(?i)\]\s*(?:Run|CallWithRetry): attempt (\d+) failed \((.+)\), retrying in\b`)
 	agyRetry429Re      = regexp.MustCompile(`(?i)\battempt\s+(\d+)\s+failed\b.*(?:resource_exhausted|resourceexhausted|model_capacity_exhausted|quota_exhausted|http 429|code 429)`)
+	agyQuotaDetailRe   = regexp.MustCompile(`(?i)QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|\bcode 429\b|\bhttp 429\b`)
+	agyThirdPartyHasRe = regexp.MustCompile(`(?i)\bthird-party quota reached\b`)
+	agyThirdPartyCueRe = regexp.MustCompile(`(?i)\b(?:5-hour third-party usage limit|third-party quota|switch to gemini models)\b`)
+	agyIndividualCueRe = regexp.MustCompile(`(?i)\bindividual quota reached\b`)
 	agyCreditsRe       = regexp.MustCompile(`(?i)ai credits balance is too low`)
 	agyLicenseRe       = regexp.MustCompile(`(?i)(?:valid license of this product|\(#3501\))`)
 	agyDisabledRe      = regexp.MustCompile(`(?i)(?:this service has been disabled in this account|valid license of this product|\(#3501\))`)
@@ -106,46 +118,133 @@ func detectAgyPromptKind(rawScreen string) string {
 	return ""
 }
 
-// parseAgyResetSeconds parses durations like "Resets in 152h20m17s" or "reset after 1d2h30m"
-// (matching Magpie agy-tui's resetSeconds).
-func parseAgyResetSeconds(text string) int {
-	m := agyResetRe.FindStringSubmatch(text)
-	if len(m) != 5 {
-		return 0
-	}
-	var total float64
-	if m[1] != "" {
-		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-			total += v * 86400
-		}
-	}
-	if m[2] != "" {
-		if v, err := strconv.ParseFloat(m[2], 64); err == nil {
-			total += v * 3600
-		}
-	}
-	if m[3] != "" {
-		if v, err := strconv.ParseFloat(m[3], 64); err == nil {
-			total += v * 60
-		}
-	}
-	if m[4] != "" {
-		if v, err := strconv.ParseFloat(m[4], 64); err == nil {
-			total += v
-		}
-	}
-	if total <= 0 {
-		return 0
-	}
-	return int(math.Ceil(total))
+var agyMonthMap = map[string]time.Month{
+	"jan": time.January, "feb": time.February, "mar": time.March,
+	"apr": time.April, "may": time.May, "jun": time.June,
+	"jul": time.July, "aug": time.August, "sep": time.September,
+	"oct": time.October, "nov": time.November, "dec": time.December,
 }
 
-func extractAgyWarningNotice(rawScreen string) string {
-	clean := agyANSIRe.ReplaceAllString(rawScreen, "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-	clean = strings.ReplaceAll(clean, "\r", "\n")
-	rawLines := strings.Split(clean, "\n")
+// parseAgyResetSeconds parses relative durations ("Resets in 152h20m17s", "reset after 1d2h30m")
+// and agy 1.6.0 absolute local-clock reset timestamps ("Resets Dec 20 at 4:34 AM.",
+// "Resets tomorrow at 10:00 AM.", "Resets 4:26 AM."), matching Magpie agy-tui 0.1.93 resetSeconds.
+func parseAgyResetSeconds(text string) int {
+	return parseAgyResetSecondsAt(text, time.Now())
+}
 
+func parseAgyResetSecondsAt(text string, now time.Time) int {
+	if m := agyResetRelRe.FindStringSubmatch(text); len(m) == 2 {
+		var total float64
+		for _, p := range agyResetPartRe.FindAllStringSubmatch(m[1], -1) {
+			if len(p) != 3 {
+				continue
+			}
+			v, err := strconv.ParseFloat(p[1], 64)
+			if err != nil {
+				continue
+			}
+			switch strings.ToLower(p[2]) {
+			case "ms":
+				// Ignore milliseconds so "500ms" never parses as 500 minutes.
+			case "d":
+				total += v * 86400
+			case "h":
+				total += v * 3600
+			case "m":
+				total += v * 60
+			case "s":
+				total += v
+			}
+		}
+		if total > 0 {
+			return int(math.Ceil(total))
+		}
+	}
+
+	if m := agyResetAbsRe.FindStringSubmatch(text); len(m) == 8 {
+		monStr, dayStr, yearStr, relDay, hourStr, minStr, ampm := m[1], m[2], m[3], m[4], m[5], m[6], m[7]
+		hour, err1 := strconv.Atoi(hourStr)
+		minute, err2 := strconv.Atoi(minStr)
+		if err1 != nil || err2 != nil || minute < 0 || minute > 59 {
+			return 0
+		}
+		if ampm != "" {
+			if hour < 1 || hour > 12 {
+				return 0
+			}
+			if strings.EqualFold(ampm, "PM") && hour < 12 {
+				hour += 12
+			} else if strings.EqualFold(ampm, "AM") && hour == 12 {
+				hour = 0
+			}
+		} else if hour < 0 || hour > 23 {
+			return 0
+		}
+
+		loc := now.Location()
+		var target time.Time
+		if monStr != "" {
+			mon, ok := agyMonthMap[strings.ToLower(monStr[:3])]
+			day, err := strconv.Atoi(dayStr)
+			if !ok || err != nil || day < 1 || day > 31 {
+				return 0
+			}
+			year := now.Year()
+			explicitYear := false
+			if yearStr != "" {
+				if y, err := strconv.Atoi(yearStr); err == nil {
+					year = y
+					explicitYear = true
+				}
+			}
+			target = time.Date(year, mon, day, hour, minute, 0, 0, loc)
+			if target.Month() != mon || target.Day() != day {
+				return 0
+			}
+			if !explicitYear && !target.After(now) {
+				target = time.Date(year+1, mon, day, hour, minute, 0, 0, loc)
+			}
+		} else {
+			dayOffset := 0
+			if strings.EqualFold(relDay, "tomorrow") {
+				dayOffset = 1
+			}
+			target = time.Date(now.Year(), now.Month(), now.Day()+dayOffset, hour, minute, 0, 0, loc)
+			if relDay == "" && !target.After(now) {
+				target = target.AddDate(0, 0, 1)
+			}
+		}
+		secs := int(math.Ceil(target.Sub(now).Seconds()))
+		if secs > 0 && secs <= 366*86400 {
+			return secs
+		}
+	}
+	return 0
+}
+
+// agyQuotaWhy appends Magpie's pool/model scope cue so downstream Magpie relays rest only the
+// affected pool or model rather than the whole account (matching agy-tui 0.1.92/0.1.93 thirdPartyWhy).
+func agyQuotaWhy(why, notice string) string {
+	if agyThirdPartyHasRe.MatchString(why) {
+		return why
+	}
+	text := why + "\n" + notice
+	hasThirdParty := strings.Contains(strings.ToLower(text), "third-party")
+	if agyIndividualCueRe.MatchString(text) && !hasThirdParty {
+		return why
+	}
+	if agyThirdPartyCueRe.MatchString(text) {
+		return why + " (third-party quota reached)"
+	}
+	if agyPlanBannerRe.MatchString(text) {
+		return why + " (individual quota reached)"
+	}
+	return why
+}
+
+func agyWarningLines(rawScreen string) ([]string, int) {
+	clean := stripAgyANSI(rawScreen)
+	rawLines := strings.Split(clean, "\n")
 	lines := make([]string, 0, len(rawLines))
 	for _, l := range rawLines {
 		t := strings.TrimSpace(l)
@@ -161,31 +260,79 @@ func extractAgyWarningNotice(rawScreen string) string {
 			break
 		}
 	}
+	return lines, warnIdx
+}
+
+func extractAgyWarningNotice(rawScreen string) string {
+	lines, warnIdx := agyWarningLines(rawScreen)
 	if warnIdx < 0 {
 		return ""
 	}
-	var parts []string
-	ended := false
-	for _, l := range lines[warnIdx:] {
-		if agyRuleLineRe.MatchString(l) || strings.Contains(l, readyMarker) {
+	// First join two-line links ("Upgrade to AI Ultra:\nhttps://...") and wrapped URL continuations.
+	merged := make([]string, 0, len(lines)-warnIdx)
+	linking := false
+	for _, raw := range lines[warnIdx:] {
+		if agyRuleLineRe.MatchString(raw) || strings.Contains(raw, readyMarker) {
 			break
 		}
-		l = strings.TrimSpace(strings.TrimPrefix(l, "⎿"))
-		if agyErrIDLineRe.MatchString(l) || agyRetriesRe.MatchString(l) {
+		l := strings.TrimSpace(strings.TrimPrefix(raw, "⎿"))
+		if l == "" {
+			continue
+		}
+		if linking && !strings.ContainsAny(l, " \t") {
+			merged[len(merged)-1] += l
+			continue
+		}
+		if len(merged) > 0 && agyLinkLabelRe.MatchString(merged[len(merged)-1]) && agyLinkURLRe.MatchString(l) {
+			merged[len(merged)-1] += " " + l
+			linking = true
+			continue
+		}
+		linking = agyLinkLineRe.MatchString(l) || agyLinkURLRe.MatchString(l)
+		merged = append(merged, l)
+	}
+
+	var parts []string
+	ended := false
+	for _, l := range merged {
+		if agyLinkLineRe.MatchString(l) || agyErrIDLineRe.MatchString(l) || agyRetriesRe.MatchString(l) {
 			ended = true
 			continue
 		}
 		if ended {
 			return ""
 		}
-		if n := len(parts); n > 0 && strings.Contains(parts[n-1], "https://") && !strings.ContainsAny(l, " \t") {
-			parts[n-1] += l
-		} else {
-			parts = append(parts, l)
-		}
+		parts = append(parts, l)
 	}
 	joined := strings.Join(parts, " ")
 	return strings.Join(strings.Fields(joined), " ")
+}
+
+// extractAgyWarningTail returns the raw lines from the last ⚠ warning through the next rule/prompt,
+// along with whether an "Error ID: ..." footer is present (matching agy-tui 0.1.90 hasNoticeID).
+func extractAgyWarningTail(rawScreen string) (firstLine string, tail string, hasErrorID bool) {
+	lines, warnIdx := agyWarningLines(rawScreen)
+	if warnIdx < 0 {
+		return "", "", false
+	}
+	var collected []string
+	for _, raw := range lines[warnIdx:] {
+		if agyRuleLineRe.MatchString(raw) || strings.Contains(raw, readyMarker) {
+			break
+		}
+		l := strings.TrimSpace(strings.TrimPrefix(raw, "⎿"))
+		if l == "" {
+			continue
+		}
+		if agyErrIDLineRe.MatchString(l) {
+			hasErrorID = true
+		}
+		collected = append(collected, l)
+	}
+	if len(collected) == 0 {
+		return "", "", false
+	}
+	return collected[0], strings.Join(collected, "\n"), hasErrorID
 }
 
 // detectAgyScreenNotice inspects agy's PTY screen for terminal error notices (such as
@@ -210,12 +357,12 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 		return &agyScreenError{Status: http.StatusBadRequest, ErrType: "invalid_request_error", ErrCode: "content_filter", Message: said}
 	case agyCreditsRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusTooManyRequests, ErrType: "rate_limit_error", ErrCode: "agy_credits_low", Message: said}
-	case (agyUsageLimitRe.MatchString(said) || agyQuotaRe.MatchString(said)) && !agyShortRateRe.MatchString(said):
+	case (agyUsageLimitRe.MatchString(said) || agyPlanBannerRe.MatchString(said) || agyQuotaRe.MatchString(said)) && !agyShortRateRe.MatchString(said):
 		return &agyScreenError{
 			Status:            http.StatusTooManyRequests,
 			ErrType:           "rate_limit_error",
 			ErrCode:           "agy_quota_reached",
-			Message:           "Antigravity quota reached: " + said,
+			Message:           agyQuotaWhy("Antigravity quota reached: "+said, said),
 			RetryAfterSeconds: parseAgyResetSeconds(said),
 		}
 	case agyRateRe.MatchString(said) || agyQuotaRe.MatchString(said):
@@ -324,43 +471,60 @@ func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
 }
 
 // detectAgyRetryRateLimit inspects newly appended cli.log lines from the current turn.
-// agy's internal machine_generate loop retries HTTP 429 with exponential backoff for
-// 140-160s before printing a terminal TUI notice, which causes upstream clients to
-// cancel with 499. Once agy hits attempt >= 2 on a 429/ResourceExhausted (~5s), fail
-// fast with 429 so the gateway can immediately cool down or fail over to another seat.
-func detectAgyRetryRateLimit(logDelta string) *agyScreenError {
+// agy's internal machine_generate loop retries HTTP 429 with exponential backoff for up to 9
+// attempts before printing a terminal TUI notice. As soon as attempt 1 logs a 429/quota retry
+// (or a quota line appears while the screen shows a retry countdown), fail fast with 429 so
+// the gateway can immediately cool down the affected pool or fail over to another seat
+// (matching Magpie agy-tui 0.1.87 retryQuotaFailure).
+func detectAgyRetryRateLimit(logDelta string, retrying bool) *agyScreenError {
 	if strings.TrimSpace(logDelta) == "" {
 		return nil
 	}
+	var lastDetail string
 	for _, rawLine := range strings.Split(logDelta, "\n") {
-		m := agyRetry429Re.FindStringSubmatch(rawLine)
-		if len(m) < 2 {
-			continue
+		if m := agyRetryAttemptRe.FindStringSubmatch(rawLine); len(m) == 3 {
+			detail := strings.TrimSpace(m[2])
+			if agyQuotaDetailRe.MatchString(detail) {
+				lastDetail = detail
+				continue
+			}
 		}
-		attempt, err := strconv.Atoi(m[1])
-		if err != nil || attempt < 2 {
-			continue
-		}
-		line := strings.Join(strings.Fields(rawLine), " ")
-		if idx := strings.Index(line, "] "); idx >= 0 && idx+2 < len(line) {
-			line = strings.TrimSpace(line[idx+2:])
-		}
-		if len(line) > 400 {
-			line = line[:400]
-		}
-		errCode := "agy_rate_limited"
-		if agyQuotaRe.MatchString(line) && !agyShortRateRe.MatchString(line) {
-			errCode = "agy_quota_reached"
-		}
-		return &agyScreenError{
-			Status:            http.StatusTooManyRequests,
-			ErrType:           "rate_limit_error",
-			ErrCode:           errCode,
-			Message:           line,
-			RetryAfterSeconds: parseAgyResetSeconds(line),
+		if agyRetry429Re.MatchString(rawLine) {
+			line := strings.Join(strings.Fields(rawLine), " ")
+			if idx := strings.Index(line, "] "); idx >= 0 && idx+2 < len(line) {
+				line = strings.TrimSpace(line[idx+2:])
+			}
+			lastDetail = line
 		}
 	}
-	return nil
+	if lastDetail == "" && retrying {
+		for _, rawLine := range strings.Split(logDelta, "\n") {
+			if agyLogQuotaRe.MatchString(rawLine) {
+				line := strings.TrimSpace(agyGlogLineRe.ReplaceAllString(rawLine, ""))
+				line = strings.Join(strings.Fields(line), " ")
+				if line != "" {
+					lastDetail = line
+				}
+			}
+		}
+	}
+	if lastDetail == "" {
+		return nil
+	}
+	if len(lastDetail) > 1000 {
+		lastDetail = lastDetail[:1000]
+	}
+	errCode := "agy_rate_limited"
+	if (agyQuotaRe.MatchString(lastDetail) || agyUsageLimitRe.MatchString(lastDetail) || agyPlanBannerRe.MatchString(lastDetail)) && !agyShortRateRe.MatchString(lastDetail) {
+		errCode = "agy_quota_reached"
+	}
+	return &agyScreenError{
+		Status:            http.StatusTooManyRequests,
+		ErrType:           "rate_limit_error",
+		ErrCode:           errCode,
+		Message:           agyQuotaWhy(lastDetail, lastDetail),
+		RetryAfterSeconds: parseAgyResetSeconds(lastDetail),
+	}
 }
 
 func (se *agyScreenError) accountRefused() bool {
@@ -398,5 +562,15 @@ func (se *agyScreenError) write(w http.ResponseWriter) {
 	if se.accountRefused() {
 		w.Header().Set("X-Should-Retry", "false")
 	}
-	writeErr(w, status, errType, se.ErrCode, se.Message)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	errObj := map[string]any{
+		"type":    errType,
+		"code":    se.ErrCode,
+		"message": se.Message,
+	}
+	if se.RetryAfterSeconds > 0 {
+		errObj["resets_in_seconds"] = se.RetryAfterSeconds
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": errObj})
 }

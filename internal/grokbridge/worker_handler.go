@@ -215,7 +215,10 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	doUsage := func(forceRenew bool, rejectedKey string) (int, []byte, *Credential, bool, error) {
 		cred, err := h.auth.CredentialWithRejected(r.Context(), forceRenew, rejectedKey)
 		if err != nil {
-			return http.StatusUnauthorized, nil, nil, true, err
+			if errors.Is(err, ErrAuthExpired) {
+				return http.StatusUnauthorized, nil, nil, true, err
+			}
+			return http.StatusServiceUnavailable, nil, nil, false, err
 		}
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.cfg.BaseURL+"/billing?format=credits", nil)
 		if err != nil {
@@ -236,6 +239,9 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if isAuthErr {
 			writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_error", err.Error())
+		} else if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_renew_unavailable", err.Error())
 		} else {
 			writeErr(w, status, "api_error", "grok_usage_upstream_error", err.Error())
 		}
@@ -251,13 +257,22 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		if cred != nil {
 			rej = cred.Key
 		}
-		status, body, _, isAuthErr, err = doUsage(true, rej)
+		var retryCred *Credential
+		status, body, retryCred, isAuthErr, err = doUsage(true, rej)
 		if err != nil {
 			if isAuthErr {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", err.Error())
+			} else if status == http.StatusServiceUnavailable {
+				w.Header().Set("Retry-After", "60")
+				writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_renew_unavailable", err.Error())
 			} else {
 				writeErr(w, http.StatusBadGateway, "api_error", "grok_usage_upstream_error", err.Error())
 			}
+			return
+		}
+		if status == http.StatusUnauthorized && !turnedAwayRe.Match(body) && retryCred != nil && !retryCred.ExpiresAt.IsZero() && time.Until(retryCred.ExpiresAt) > 0 {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_transient_401", strings.TrimSpace(string(body)))
 			return
 		}
 	}
@@ -480,10 +495,15 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	const maxCutAttempts = 3
 	renewedOnce := false
 	for attempt := 0; attempt < maxCutAttempts; attempt++ {
-		resp, cred, isAuthErr, uerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, false, "")
+		resp, cred, isAuthErr, renewTransient, uerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, false, "")
 		if uerr != nil {
 			if isAuthErr || errors.Is(uerr, ErrAuthExpired) {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", uerr.Error())
+				return
+			}
+			if renewTransient {
+				w.Header().Set("Retry-After", "60")
+				writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_renew_unavailable", uerr.Error())
 				return
 			}
 			if attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(uerr.Error()) {
@@ -508,16 +528,33 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 				if cred != nil {
 					rej = cred.Key
 				}
-				retryResp, _, retryAuthErr, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, true, rej)
+				retryResp, retryCred, retryAuthErr, retryRenewTransient, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, true, rej)
 				if rerr != nil {
 					if retryAuthErr || errors.Is(rerr, ErrAuthExpired) {
 						writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", rerr.Error())
+						return
+					}
+					if retryRenewTransient {
+						w.Header().Set("Retry-After", "60")
+						writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_renew_unavailable", rerr.Error())
 						return
 					}
 					if attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
 						continue
 					}
 					writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_error", rerr.Error())
+					return
+				}
+				if retryResp.StatusCode == http.StatusUnauthorized {
+					retryBody, _ := io.ReadAll(io.LimitReader(retryResp.Body, 64<<10))
+					retryResp.Body.Close()
+					retryValid := retryCred != nil && !retryCred.ExpiresAt.IsZero() && time.Until(retryCred.ExpiresAt) > 0
+					if !turnedAwayRe.Match(retryBody) && retryValid {
+						w.Header().Set("Retry-After", "60")
+						writeErr(w, http.StatusServiceUnavailable, "api_error", "grok_transient_401", strings.TrimSpace(string(retryBody)))
+						return
+					}
+					writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", strings.TrimSpace(string(retryBody)))
 					return
 				}
 				resp = retryResp
@@ -573,19 +610,22 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, convID, modelOverride, ctxWindow string, incomingHdr http.Header, forceRenew bool, rejectedKey string) (*http.Response, *Credential, bool, error) {
+func (h *WorkerHandler) doUpstream(ctx context.Context, body []byte, convID, modelOverride, ctxWindow string, incomingHdr http.Header, forceRenew bool, rejectedKey string) (*http.Response, *Credential, bool, bool, error) {
 	cred, err := h.auth.CredentialWithRejected(ctx, forceRenew, rejectedKey)
 	if err != nil {
-		return nil, nil, true, err
+		if errors.Is(err, ErrAuthExpired) {
+			return nil, nil, true, false, err
+		}
+		return nil, nil, false, true, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.BaseURL+"/responses", bytes.NewReader(body))
 	if err != nil {
-		return nil, cred, false, err
+		return nil, cred, false, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	h.applyHeaders(ctx, req.Header, cred.Key, convID, modelOverride, ctxWindow, true, incomingHdr)
 	resp, err := h.cfg.HTTPClient.Do(req)
-	return resp, cred, false, err
+	return resp, cred, false, false, err
 }
 
 func (h *WorkerHandler) applyHeaders(ctx context.Context, hdr http.Header, key, convID, modelOverride, ctxWindow string, isResponses bool, incomingHdr http.Header) {

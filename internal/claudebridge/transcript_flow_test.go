@@ -25,7 +25,7 @@ func TestTapKeepsCurrentToolMessageOpen(t *testing.T) {
 		s := transcriptSession()
 		sendTapRows(t, s,
 			`{"s":1,"e":{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10}}}}`,
-			`{"s":1,"e":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"mcp__apiary_tools__Read","input":{}}}}`,
+			`{"s":1,"e":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"mcp__tools__Read","input":{}}}}`,
 			`{"s":1,"e":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"p\":1}"}}}`)
 		s.toolCallCh <- ToolCallEvent{CallID: "a", Name: "Read", Arguments: []byte(`{"p":1}`)}
 		go func() {

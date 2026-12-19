@@ -2,6 +2,7 @@ package agybridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +27,20 @@ const (
 	defaultInstructions = "Answer in text. Every tool is turned off in this session."
 	toolInstructions    = "agy's own tools are turned off in this session. The user's tools are given to you as mcp_tools_<name>: each is the tool the conversation calls <name>, run on the user's computer. Call them when the task needs one."
 )
+
+func sessionInstructions(hasTools bool, pdfDir string) string {
+	base := defaultInstructions
+	if hasTools {
+		base = toolInstructions
+	}
+	if strings.TrimSpace(pdfDir) == "" {
+		return base
+	}
+	if hasTools {
+		return base + " read_file is also enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
+	}
+	return "Answer in text. Every tool is turned off in this session, except read_file, which is enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
+}
 
 var (
 	signInLinkRe = regexp.MustCompile(`https://accounts\.google\.com/[^\s"'<>]+`)
@@ -104,14 +121,178 @@ var agyDeniedPermissions = []string{
 	"execute_url(*)",
 }
 
+var agyDeniedWithPDFPermissions = []string{
+	"write_file(*)",
+	"command(*)",
+	"execute_url(*)",
+}
+
+var (
+	agyHomeSensitiveSubdirs = []string{".ssh", ".aws", ".gnupg", ".config", ".gemini", "Documents", "Desktop", "Downloads"}
+	agyPosixDenyRoots       = []string{"/etc", "/private/etc", "/root", "/home", "/Users", "/proc", "/sys", "/run", "/opt", "/srv", "/mnt", "/media"}
+)
+
+const agyMaxSiblingDeny = 128
+
+func isPathAncestorOrSelf(cand, target string) bool {
+	if cand == "" || target == "" {
+		return false
+	}
+	c := filepath.Clean(cand)
+	t := filepath.Clean(target)
+	if c == t {
+		return true
+	}
+	if c == string(filepath.Separator) {
+		return true
+	}
+	return strings.HasPrefix(t, c+string(filepath.Separator))
+}
+
+// pdfDenyRules builds agy's permissions.deny list when read_file is scoped to pdfDir,
+// matching Magpie agy-tui 0.1.83 pdfDenyRules (directory syntax without trailing "/*").
+func pdfDenyRules(workDir, pdfDir, homeDir, ownHome string) []string {
+	rules := append([]string(nil), agyDeniedWithPDFPermissions...)
+	seen := make(map[string]bool)
+	normPDF := filepath.Clean(pdfDir)
+	realPDF := normPDF
+	if resolved, err := filepath.EvalSymlinks(normPDF); err == nil && resolved != "" {
+		realPDF = filepath.Clean(resolved)
+	}
+	resolveCanonical := func(p string) string {
+		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "" {
+			return filepath.Clean(rp)
+		}
+		// If the leaf does not exist yet (e.g. ownHome before prepareIsolatedTurnHome),
+		// resolve its existing parent so symlinked prefixes like /var -> /private/var are covered.
+		parent := filepath.Dir(p)
+		if parent != "" && parent != p {
+			if rp, err := filepath.EvalSymlinks(parent); err == nil && rp != "" {
+				return filepath.Join(filepath.Clean(rp), filepath.Base(p))
+			}
+		}
+		return ""
+	}
+	overlapsPDF := func(p string) bool {
+		if p == "" {
+			return true
+		}
+		cp := filepath.Clean(p)
+		if isPathAncestorOrSelf(cp, normPDF) || isPathAncestorOrSelf(cp, realPDF) {
+			return true
+		}
+		if rp := resolveCanonical(cp); rp != "" {
+			if isPathAncestorOrSelf(rp, normPDF) || isPathAncestorOrSelf(rp, realPDF) {
+				return true
+			}
+		}
+		return false
+	}
+	addOne := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." || p == string(filepath.Separator) || overlapsPDF(p) || seen[p] {
+			return
+		}
+		seen[p] = true
+		rules = append(rules, "read_file("+p+")")
+	}
+	addDeny := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		cp := filepath.Clean(p)
+		addOne(cp)
+		if rp := resolveCanonical(cp); rp != "" && rp != cp {
+			addOne(rp)
+		}
+	}
+	// Walk every directory along the corridor from an ancestor down to realPDF and deny
+	// all non-corridor siblings at each level (matching Magpie agy-tui 0.1.83 denyCorridorSiblings).
+	denyCorridorSiblings := func(ancestor string) {
+		cur := resolveCanonical(ancestor)
+		if cur == "" {
+			cur = filepath.Clean(ancestor)
+		}
+		if !isPathAncestorOrSelf(cur, realPDF) {
+			return
+		}
+		rel, err := filepath.Rel(cur, realPDF)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return
+		}
+		segs := strings.Split(rel, string(filepath.Separator))
+		dir := cur
+		for _, seg := range segs {
+			entries, rerr := os.ReadDir(dir)
+			if rerr == nil {
+				added := 0
+				for _, e := range entries {
+					if added >= agyMaxSiblingDeny {
+						break
+					}
+					if e.Name() == seg {
+						continue
+					}
+					child := filepath.Join(dir, e.Name())
+					if !overlapsPDF(child) {
+						addDeny(child)
+						added++
+					}
+				}
+			}
+			dir = filepath.Join(dir, seg)
+		}
+	}
+	expandHome := func(h string) {
+		if strings.TrimSpace(h) == "" {
+			return
+		}
+		h = filepath.Clean(h)
+		if !overlapsPDF(h) {
+			addDeny(h)
+			return
+		}
+		for _, sub := range agyHomeSensitiveSubdirs {
+			addDeny(filepath.Join(h, sub))
+		}
+		denyCorridorSiblings(h)
+	}
+
+	addDeny(filepath.Join(workDir, ".agents"))
+	addDeny(filepath.Join(workDir, "AGENTS.md"))
+	expandHome(homeDir)
+	expandHome(ownHome)
+	if uHome, err := os.UserHomeDir(); err == nil {
+		expandHome(uHome)
+	}
+	for _, root := range agyPosixDenyRoots {
+		addDeny(root)
+	}
+	return rules
+}
+
 // BuildSettingsJSON builds the inline JSON passed to `agy --settings <json>`, matching
 // opencode-agy-tui-auth@0.1.33 (trustedWorkspaces + permissions.deny + optional mcp(tools/*) allow).
 func BuildSettingsJSON(workDir string, hasTools bool) string {
-	perms := map[string]any{
-		"deny": agyDeniedPermissions,
-	}
+	return BuildSettingsJSONWithPDF(workDir, "", "", hasTools, "")
+}
+
+// BuildSettingsJSONWithPDF extends BuildSettingsJSON with scoped read_file(<pdfDir>) permissions
+// when pdfDir is non-empty (matching Magpie agy-tui 0.1.83).
+func BuildSettingsJSONWithPDF(workDir, homeDir, ownHome string, hasTools bool, pdfDir string) string {
+	perms := map[string]any{}
+	var allow []string
 	if hasTools {
-		perms["allow"] = []string{"mcp(" + MCPServerName + "/*)"}
+		allow = append(allow, "mcp("+MCPServerName+"/*)")
+	}
+	if strings.TrimSpace(pdfDir) != "" {
+		perms["deny"] = pdfDenyRules(workDir, pdfDir, homeDir, ownHome)
+		allow = append(allow, "read_file("+filepath.Clean(pdfDir)+")")
+	} else {
+		perms["deny"] = agyDeniedPermissions
+	}
+	if len(allow) > 0 {
+		perms["allow"] = allow
 	}
 	b, _ := json.Marshal(map[string]any{
 		"trustedWorkspaces": []string{workDir},
@@ -129,13 +310,16 @@ func BuildSettingsJSON(workDir string, hasTools bool) string {
 //
 // Returns the inline JSON string to pass to `agy --settings`.
 func WriteDefaultAgentFiles(workDir, homeDir string, hasTools bool) (settingsJSON string, err error) {
+	return WriteDefaultAgentFilesWithPDF(workDir, homeDir, "", hasTools, "")
+}
+
+// WriteDefaultAgentFilesWithPDF prepares a per-turn workspace with optional scoped PDF read access.
+func WriteDefaultAgentFilesWithPDF(workDir, homeDir, ownHome string, hasTools bool, pdfDir string) (settingsJSON string, err error) {
 	if err := os.MkdirAll(filepath.Join(workDir, ".agents"), 0o700); err != nil {
 		return "", err
 	}
-	inst := defaultInstructions
-	if hasTools {
-		inst = toolInstructions
-	}
+	pdfDir = strings.TrimSpace(pdfDir)
+	inst := sessionInstructions(hasTools, pdfDir)
 	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte(inst+"\n"), 0o600); err != nil {
 		return "", err
 	}
@@ -161,16 +345,26 @@ func WriteDefaultAgentFiles(workDir, homeDir string, hasTools bool) (settingsJSO
 		return "", err
 	}
 
-	// PreToolUse gate script aligned with tool-gate.mjs: reads {"toolCall":{"name":"..."}} on stdin
-	// and always exits 0 with {"decision":"allow"} or {"decision":"deny","reason":"..."}.
+	// PreToolUse gate script aligned with tool-gate.mjs: reads {"toolCall":{"name":"...","args":{...}}}
+	// on stdin and always exits 0 with {"decision":"allow"} or {"decision":"deny","reason":"..."}.
 	gateScript := filepath.Join(workDir, ".agents", "tool-gate.sh")
 	gateBody := "#!/bin/sh\n"
-	if hasTools {
+	if hasTools || pdfDir != "" {
 		exe, err := os.Executable()
 		if err != nil {
 			return "", err
 		}
-		gateBody += "exec '" + strings.ReplaceAll(exe, "'", `'\''`) + "' --agy-tool-gate\n"
+		quoteArg := func(s string) string {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+		cmdParts := []string{quoteArg(exe), "'--agy-tool-gate'"}
+		if hasTools {
+			cmdParts = append(cmdParts, quoteArg("mcp_"+MCPServerName+"_*"))
+		}
+		if pdfDir != "" {
+			cmdParts = append(cmdParts, quoteArg("--pdf-dir="+filepath.Clean(pdfDir)))
+		}
+		gateBody += "exec " + strings.Join(cmdParts, " ") + "\n"
 	} else {
 		gateBody += `cat >/dev/null
 printf '%s' '{"decision":"deny","reason":"This tool is turned off in this session. Use only the tools you were given."}'
@@ -182,7 +376,7 @@ exit 0
 	}
 
 	hooksJSON, _ := json.MarshalIndent(map[string]any{
-		"apiary-tool-gate": map[string]any{
+		"tool-gate": map[string]any{
 			"PreToolUse": []map[string]any{{
 				"matcher": "*",
 				"hooks": []map[string]any{{
@@ -197,7 +391,7 @@ exit 0
 		return "", err
 	}
 
-	return BuildSettingsJSON(workDir, hasTools), nil
+	return BuildSettingsJSONWithPDF(workDir, homeDir, ownHome, hasTools, pdfDir), nil
 }
 
 func bareToolName(name string) string {
@@ -400,18 +594,223 @@ func waitLoginExit(exited <-chan struct{}, timeout time.Duration) {
 	}
 }
 
-// RunToolGate is the worker's PreToolUse hook. Parse only toolCall.name,
-// never similarly named fields inside the arguments of another tool.
+var (
+	safePDFNameRe       = regexp.MustCompile(`^[0-9a-f]{64}\.pdf$`)
+	fileSchemeRe        = regexp.MustCompile(`(?i)^file:`)
+	safeFileURLRe       = regexp.MustCompile(`(?i)^file://(?:localhost)?/[^?#\r\n]*$`)
+	unsafeFilePercentRe = regexp.MustCompile(`(?i)%(?:00|2e|2f|5c|25)`)
+	readPathKeys        = map[string]bool{
+		"Path": true, "AbsolutePath": true, "FilePath": true, "TargetFile": true,
+		"path": true, "file_path": true, "file": true,
+	}
+	readMetaIntKeys = map[string]bool{"StartLine": true, "EndLine": true, "ByteOffset": true}
+	readMetaStrKeys = map[string]bool{"toolSummary": true}
+)
+
+func decodeToolGatePathArg(raw string) string {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return ""
+	}
+	file := raw
+	if fileSchemeRe.MatchString(file) {
+		if !safeFileURLRe.MatchString(file) || unsafeFilePercentRe.MatchString(file) {
+			return ""
+		}
+		stripped := file[len("file://"):]
+		if len(stripped) >= len("localhost") && strings.EqualFold(stripped[:len("localhost")], "localhost") {
+			stripped = stripped[len("localhost"):]
+		}
+		decoded, err := url.PathUnescape(stripped)
+		if err != nil {
+			return ""
+		}
+		file = decoded
+	}
+	if strings.ContainsAny(file, "\x00\r\n") {
+		return ""
+	}
+	return file
+}
+
+func isStagedPdfInDir(pdfDir, rawPath string) bool {
+	candidate := decodeToolGatePathArg(rawPath)
+	if candidate == "" || !filepath.IsAbs(candidate) {
+		return false
+	}
+	dirStat, err := os.Lstat(pdfDir)
+	if err != nil || dirStat.Mode()&os.ModeSymlink != 0 || !dirStat.IsDir() {
+		return false
+	}
+	realDir, err := filepath.EvalSymlinks(pdfDir)
+	if err != nil {
+		return false
+	}
+	normDir := filepath.Clean(pdfDir)
+	base := ""
+	for _, dir := range []string{normDir, realDir} {
+		prefix := dir
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		if strings.HasPrefix(candidate, prefix) {
+			rel := candidate[len(prefix):]
+			if safePDFNameRe.MatchString(rel) {
+				base = rel
+				break
+			}
+		}
+	}
+	if base == "" {
+		return false
+	}
+	expectedRealFile := filepath.Join(realDir, base)
+	fileStat, err := os.Lstat(expectedRealFile)
+	if err != nil || fileStat.Mode()&os.ModeSymlink != 0 || !fileStat.Mode().IsRegular() {
+		return false
+	}
+	if st, ok := fileStat.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	return err == nil && resolved == expectedRealFile
+}
+
+func pdfReadAllowed(pdfDirs []string, name string, rawArgs json.RawMessage) bool {
+	if len(pdfDirs) == 0 || (name != "read_file" && name != "view_file") {
+		return false
+	}
+	if len(bytes.TrimSpace(rawArgs)) == 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawArgs))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seenLower := map[string]bool{}
+	var paths []string
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return false
+		}
+		lower := strings.ToLower(key)
+		if seenLower[lower] {
+			return false
+		}
+		seenLower[lower] = true
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		switch {
+		case readPathKeys[key]:
+			s, ok := val.(string)
+			if !ok || s == "" {
+				return false
+			}
+			paths = append(paths, s)
+		case readMetaIntKeys[key]:
+			num, ok := val.(json.Number)
+			if !ok {
+				return false
+			}
+			if _, err := num.Int64(); err != nil {
+				return false
+			}
+		case readMetaStrKeys[key]:
+			if _, ok := val.(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if len(paths) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		matched := false
+		for _, dir := range pdfDirs {
+			if isStagedPdfInDir(dir, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// RunToolGate is the worker's PreToolUse hook (with optional allow patterns and --pdf-dir=<dir>,
+// matching Magpie agy-tui 0.1.83 tool-gate.mjs). When invoked with no args, defaults to allowing
+// mcp_<MCPServerName>_* for backward compatibility.
 func RunToolGate(in io.Reader, out io.Writer) {
+	RunToolGateArgs(nil, in, out)
+}
+
+func RunToolGateArgs(args []string, in io.Reader, out io.Writer) {
+	var allowed []string
+	var pdfDirs []string
+	if len(args) == 0 {
+		allowed = []string{"mcp_" + MCPServerName + "_*"}
+	} else {
+		for _, arg := range args {
+			if dir, ok := strings.CutPrefix(arg, "--pdf-dir="); ok {
+				if dir != "" && filepath.IsAbs(dir) && !strings.ContainsAny(dir, "\x00\r\n") {
+					pdfDirs = append(pdfDirs, dir)
+				}
+			} else if arg != "" {
+				allowed = append(allowed, arg)
+			}
+		}
+	}
 	var input struct {
 		ToolCall struct {
-			Name string `json:"name"`
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
 		} `json:"toolCall"`
 	}
 	b, err := io.ReadAll(io.LimitReader(in, 16<<20))
-	if err == nil && json.Unmarshal(b, &input) == nil && strings.HasPrefix(input.ToolCall.Name, "mcp_"+MCPServerName+"_") {
+	name := ""
+	if err == nil && json.Unmarshal(b, &input) == nil {
+		name = input.ToolCall.Name
+	}
+	ok := false
+	if name != "" {
+		for _, pat := range allowed {
+			if strings.HasSuffix(pat, "*") {
+				if strings.HasPrefix(name, strings.TrimSuffix(pat, "*")) {
+					ok = true
+					break
+				}
+			} else if name == pat {
+				ok = true
+				break
+			}
+		}
+		if !ok && pdfReadAllowed(pdfDirs, name, input.ToolCall.Args) {
+			ok = true
+		}
+	}
+	if ok {
 		_, _ = io.WriteString(out, `{"decision":"allow"}`)
 		return
 	}
-	_, _ = io.WriteString(out, `{"decision":"deny","reason":"This tool is turned off in this session. Use only the tools you were given."}`)
+	label := name
+	if label == "" {
+		label = "This tool"
+	}
+	resp, _ := json.Marshal(map[string]string{
+		"decision": "deny",
+		"reason":   label + " is turned off in this session. Use only the tools you were given.",
+	})
+	_, _ = out.Write(resp)
 }

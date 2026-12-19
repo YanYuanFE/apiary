@@ -25,6 +25,7 @@ type agySessionEntry struct {
 	WorkDir string    `json:"place,omitempty"`
 	Expires time.Time `json:"expires"`
 	Lent    bool      `json:"lent,omitempty"`
+	Cloak   int       `json:"cloak,omitempty"`
 }
 
 // The account-local index contains hashes and native IDs, never prompts or
@@ -121,10 +122,10 @@ func (c *agySessionCache) release(id string) {
 }
 
 func (c *agySessionCache) checkout(ctx context.Context, key, home string, now time.Time) (string, string, bool) {
-	return c.checkoutPrefix(ctx, sessionPrefix{key: key}, home, now)
+	return c.checkoutPrefix(ctx, sessionPrefix{key: key}, home, now, false)
 }
 
-func (c *agySessionCache) checkoutPrefix(ctx context.Context, prefix sessionPrefix, home string, now time.Time) (string, string, bool) {
+func (c *agySessionCache) checkoutPrefix(ctx context.Context, prefix sessionPrefix, home string, now time.Time, needCloak bool) (string, string, bool) {
 	key := prefix.key
 	if key == "" || ctx.Err() != nil {
 		return "", "", false
@@ -138,7 +139,7 @@ func (c *agySessionCache) checkoutPrefix(ctx context.Context, prefix sessionPref
 			}
 		}
 	}
-	if c.closed || !ok || c.busy[e.ID] || e.Expires.Before(now) {
+	if c.closed || !ok || c.busy[e.ID] || e.Expires.Before(now) || (needCloak && e.Cloak != agyCloakVersion) {
 		c.mu.Unlock()
 		return "", "", false
 	}
@@ -243,7 +244,7 @@ func (c *agySessionCache) putPrefix(prefix sessionPrefix, id, workDir string, no
 	if c.entries == nil {
 		c.entries = map[string]agySessionEntry{}
 	}
-	c.entries[key] = agySessionEntry{proof: prefix.candidate, ID: id, WorkDir: workDir, Expires: now.Add(agySessionReuseTTL)}
+	c.entries[key] = agySessionEntry{proof: prefix.candidate, ID: id, WorkDir: workDir, Expires: now.Add(agySessionReuseTTL), Cloak: agyCloakVersion}
 	c.saveLocked(now)
 }
 

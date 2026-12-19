@@ -76,7 +76,7 @@ func TestConversationContinuation(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("CLAUDE_CONFIG_DIR", dir)
 			t.Setenv("APIARY_FORCE_TRANSCRIPT_TUI", "1")
-			t.Setenv("APIARY_MOCK_TRANSCRIPT_CLAUDE", "1")
+			t.Setenv("CLAUDE_BRIDGE_TEST_MOCK", "1")
 			exe, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)

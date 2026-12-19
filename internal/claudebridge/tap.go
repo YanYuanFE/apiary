@@ -15,9 +15,9 @@ import (
 //go:embed tap.js
 var claudeTapJS []byte
 
-// stageTapFiles writes apiary-claude-tap.js and creates an empty tap.ndjson file inside cwd.
+// stageTapFiles writes claude-tap.js and creates an empty tap.ndjson file inside cwd.
 func stageTapFiles(cwd string) (scriptPath, tapLogPath, guardPath string, err error) {
-	scriptPath = filepath.Join(cwd, "apiary-claude-tap.js")
+	scriptPath = filepath.Join(cwd, "claude-tap.js")
 	if err = os.WriteFile(scriptPath, claudeTapJS, 0o600); err != nil {
 		return "", "", "", fmt.Errorf("write tap script: %w", err)
 	}

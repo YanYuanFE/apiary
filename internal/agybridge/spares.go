@@ -31,14 +31,17 @@ type agyLiveTerminal struct {
 	ptmx       *os.File
 	cmd        *exec.Cmd
 	mcpSrv     *agyMCPServer
-	exitedCh   chan error
-	screenMu   *sync.Mutex
-	screenBuf  *strings.Builder
-	redraw     chan struct{}
-	logsBefore *agyLogs
-	convID     string
-	dbPath     string
-	knownDBs   map[string]bool
+	exitedCh       chan error
+	screenMu       *sync.Mutex
+	screenBuf      *strings.Builder
+	drawnAt        time.Time
+	retryingScreen bool
+	redraw         chan struct{}
+	logsBefore     *agyLogs
+	convID         string
+	dbPath         string
+	knownDBs       map[string]bool
+	pdfDir         string
 
 	bootDone      chan struct{}
 	bootScreenErr *agyScreenError
@@ -260,7 +263,7 @@ func allocateAgyWorkDir(preferWorkDir string) (string, error) {
 
 // launchAgyTerminal spawns a fresh `agy` PTY process and asynchronously waits for it to reach
 // `? for shortcuts` + experiments settle, signaling term.bootDone when ready or failed.
-func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string, parsedTools []agyMCPTool) (*agyLiveTerminal, error) {
+func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string, parsedTools []agyMCPTool, readPdf bool) (*agyLiveTerminal, error) {
 	workDir, err := allocateAgyWorkDir(preferWorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("tempdir_error: %w", err)
@@ -270,7 +273,16 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		_ = os.RemoveAll(workDir)
 		return nil, fmt.Errorf("settle_home_error: %w", err)
 	}
-	settingsJSON, err := WriteDefaultAgentFiles(workDir, h.cfg.HomeDir, len(parsedTools) > 0)
+	pdfDir := ""
+	if readPdf {
+		pdfDir = filepath.Join(workDir, "attachments")
+		if err := os.MkdirAll(pdfDir, 0o700); err != nil {
+			_ = os.RemoveAll(workDir)
+			return nil, fmt.Errorf("pdf_dir_error: %w", err)
+		}
+	}
+	ownHome := filepath.Join(workDir, ".turn-home")
+	settingsJSON, err := WriteDefaultAgentFilesWithPDF(workDir, h.cfg.HomeDir, ownHome, len(parsedTools) > 0, pdfDir)
 	if err != nil {
 		_ = os.RemoveAll(workDir)
 		return nil, fmt.Errorf("workspace_setup_error: %w", err)
@@ -348,6 +360,7 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		convID:     convID,
 		dbPath:     dbPath,
 		knownDBs:   knownDBs,
+		pdfDir:     pdfDir,
 		bootDone:   make(chan struct{}),
 		cancelBoot: cancelBoot,
 	}
@@ -375,7 +388,7 @@ func (h *WorkerHandler) prewarmFreshSpare(agyModel string, parsedTools []agyMCPT
 	h.spares.launches.Add(1)
 	h.spares.mu.Unlock()
 	defer h.spares.launches.Done()
-	term, err := h.launchAgyTerminal(agyModel, "", "", parsedTools)
+	term, err := h.launchAgyTerminal(agyModel, "", "", parsedTools, false)
 	if err != nil {
 		return
 	}

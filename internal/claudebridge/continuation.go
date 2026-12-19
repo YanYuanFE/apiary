@@ -164,65 +164,119 @@ func (p *TUISessionPool) takeContinuation(key turnKey) (*TUISession, *transcript
 // Keep an immutable checkpoint after a confirmed reply. A busy or canceled
 // turn may have appended partial rows, so never reread it for a branch.
 const (
-	maxTranscript     = 4 << 20
-	maxSnapshotsBytes = 16 << 20
-	maxSnapshots      = 32
+	maxTranscript      = 4 << 20
+	maxSnapshotsBytes  = 16 << 20
+	maxSnapshots       = 32
+	maxOneOffSnapshots = 8
 )
 
 type transcriptSnapshot struct {
 	uuid    string
 	data    []byte
 	expires time.Time
+	oneOff  bool
 }
 
 func (p *TUISessionPool) pruneSnapshotsLocked(now time.Time) {
 	total := 0
+	oneOffs := 0
 	for key, s := range p.snapshots {
 		if !now.Before(s.expires) {
 			delete(p.snapshots, key)
 			continue
 		}
 		total += len(s.data)
+		if s.oneOff {
+			oneOffs++
+		}
 	}
-	for total > maxSnapshotsBytes || len(p.snapshots) > maxSnapshots {
-		var oldest turnKey
+	evict := func(preferOneOff bool) bool {
+		var victim turnKey
+		found := false
 		for k, s := range p.snapshots {
-			if p.snapshots[oldest] == nil || s.expires.Before(p.snapshots[oldest].expires) {
-				oldest = k
+			if preferOneOff && !s.oneOff {
+				continue
+			}
+			if !found || s.expires.Before(p.snapshots[victim].expires) {
+				victim = k
+				found = true
 			}
 		}
-		total -= len(p.snapshots[oldest].data)
-		delete(p.snapshots, oldest)
+		if !found {
+			return false
+		}
+		if p.snapshots[victim].oneOff {
+			oneOffs--
+		}
+		total -= len(p.snapshots[victim].data)
+		delete(p.snapshots, victim)
+		return true
+	}
+	for oneOffs > maxOneOffSnapshots {
+		if !evict(true) {
+			break
+		}
+	}
+	for total > maxSnapshotsBytes || len(p.snapshots) > maxSnapshots {
+		if oneOffs > 0 && evict(true) {
+			continue
+		}
+		if !evict(false) {
+			break
+		}
 	}
 }
 
-func (p *TUISessionPool) saveSnapshot(s *TUISession) {
+func (p *TUISessionPool) saveSnapshot(s *TUISession, oneOff bool) {
 	key := s.continuation()
 	if key == (turnKey{}) || !s.IsRealClaude || s.IsClosed() || !s.ParkedSince().IsZero() {
 		return
 	}
-	f, err := os.Open(s.TranscriptPath)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxTranscript+1))
-	if err != nil || len(data) == 0 || len(data) > maxTranscript || data[len(data)-1] != '\n' {
-		return
-	}
-	assistant := false
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte{'\n'}) {
-		var row struct {
-			Type string `json:"type"`
+	readConfirmed := func() ([]byte, bool) {
+		f, err := os.Open(s.TranscriptPath)
+		if err != nil {
+			return nil, false
 		}
-		if json.Unmarshal(line, &row) != nil {
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxTranscript+1))
+		if err != nil || len(data) == 0 || len(data) > maxTranscript {
+			return nil, false
+		}
+		// If Claude Code is mid-write on a trailing metadata row (e.g. last-prompt), truncate
+		// to the last complete newline so the confirmed reply snapshot is still preserved.
+		if data[len(data)-1] != '\n' {
+			lastNL := bytes.LastIndexByte(data, '\n')
+			if lastNL < 0 {
+				return nil, false
+			}
+			data = data[:lastNL+1]
+		}
+		assistant := false
+		for _, line := range bytes.Split(bytes.TrimSpace(data), []byte{'\n'}) {
+			var row struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &row) != nil {
+				return nil, false
+			}
+			if row.Type == "assistant" || row.Type == "user" {
+				assistant = row.Type == "assistant"
+			}
+		}
+		return data, assistant
+	}
+	var data []byte
+	var ok bool
+	for attempt := 0; attempt < 8; attempt++ {
+		if data, ok = readConfirmed(); ok {
+			break
+		}
+		if s.IsClosed() {
 			return
 		}
-		if row.Type == "assistant" || row.Type == "user" {
-			assistant = row.Type == "assistant"
-		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	if !assistant {
+	if !ok {
 		return
 	}
 	p.mu.Lock()
@@ -236,7 +290,7 @@ func (p *TUISessionPool) saveSnapshot(s *TUISession) {
 		p.snapshots = make(map[turnKey]*transcriptSnapshot)
 	}
 	now := time.Now()
-	p.snapshots[key] = &transcriptSnapshot{s.TranscriptUUID, data, now.Add(p.idleTTL)}
+	p.snapshots[key] = &transcriptSnapshot{uuid: s.TranscriptUUID, data: data, expires: now.Add(p.idleTTL), oneOff: oneOff}
 	p.pruneSnapshotsLocked(now)
 }
 

@@ -61,8 +61,8 @@ func isValidGroupID(groupID string) bool {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "--agy-tool-gate" {
-		agybridge.RunToolGate(os.Stdin, os.Stdout)
+	if len(os.Args) >= 2 && os.Args[1] == "--agy-tool-gate" {
+		agybridge.RunToolGateArgs(os.Args[2:], os.Stdin, os.Stdout)
 		return
 	}
 	strategy, strategyErr := scheduler.ParseStrategy(os.Getenv("APIARY_ROUTING_STRATEGY"))
@@ -927,7 +927,7 @@ func main() {
 			}
 			return seats, nil
 		},
-		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+		OnUpstreamStatusDetail: func(ctx context.Context, accountID, model string, statusCode int, errCode string, retryAfter time.Duration) {
 			resolvePool := func() string {
 				pool := provider.ModelFamily(model)
 				if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
@@ -954,17 +954,21 @@ func main() {
 				cooldownTracker.ClearAccount(accountID)
 				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusAuthExpired, "gateway", `{"reason":"upstream_401"}`)
 				eventBus.Broadcast("refresh")
+			case errCode == "agy_credits_low":
+				// Antigravity AI credits exhaustion affects every model pool on the account (Magpie 99c51dc80).
+				_ = st.RecordAccountCooldown(ctx, accountID, creditExhaustedCooldown)
+				eventBus.Broadcast("refresh")
 			case statusCode == http.StatusForbidden:
 				// Fallback when OnUpstreamForbidden is not invoked directly: apply plain 403
 				// backoff instead of permanently banning and killing the worker.
 				pool := resolvePool()
-				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
+				if dur, ok := cooldownTracker.RecordFailureWithWait(accountID, pool, statusCode, retryAfter, time.Now()); ok {
 					_ = st.RecordFamilyCooldown(ctx, accountID, pool, dur)
 					eventBus.Broadcast("refresh")
 				}
 			default:
 				pool := resolvePool()
-				if dur, ok := cooldownTracker.RecordFailure(accountID, pool, statusCode, time.Now()); ok {
+				if dur, ok := cooldownTracker.RecordFailureWithWait(accountID, pool, statusCode, retryAfter, time.Now()); ok {
 					// Record 402 Payment Required under quota:<pool> so it populates Seat.ExhaustedPools
 					// and is NOT speculatively probed every 30s during the 30-minute credit rest window.
 					key := pool

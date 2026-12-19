@@ -10,7 +10,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/provider"
 )
 
-const mcpPrefix = "mcp__apiary_tools__"
+const mcpPrefix = "mcp__tools__"
 
 var invalidToolChar = regexp.MustCompile("[^a-zA-Z0-9_-]")
 var reservedToolSuffix = regexp.MustCompile("_[0-9a-f]{12}$")
@@ -19,6 +19,10 @@ var reservedToolSuffix = regexp.MustCompile("_[0-9a-f]{12}$")
 // for aliases, so a legal tool name cannot collide with an encoded one.
 func toolAlias(name string) string {
 	const limit = 64 - len(mcpPrefix)
+	if trimmed, ok := strings.CutPrefix(name, mcpPrefix); ok && trimmed != "" &&
+		len(trimmed) <= limit && !invalidToolChar.MatchString(trimmed) && !reservedToolSuffix.MatchString(trimmed) {
+		return trimmed
+	}
 	if len(name) <= limit && !invalidToolChar.MatchString(name) && !reservedToolSuffix.MatchString(name) {
 		return name
 	}
@@ -40,8 +44,12 @@ func (turn *CanonicalTurn) configureTools(choice any) {
 		}
 	}
 	named := mode == "tool" || mode == "function"
+	turn.toolChoiceMode = mode
+	turn.toolChoiceNamed = named
 	if mode == "none" {
 		turn.Tools = []mcpTool{}
+		turn.refuseTools = true
+		turn.refuseReason = "Tool calls are disabled for this turn (tool_choice: none)."
 		return
 	}
 	if turn.Tools == nil && mode == "" {
@@ -121,15 +129,53 @@ func (s *TUISession) setToolNames(tools []mcpTool) {
 	s.toolNames = names
 	s.mu.Unlock()
 }
+// resolveClientToolName resolves a tool alias from Claude Code back to the client's
+// declared tool name, including recovery when Claude Code drops a client's leading "mcp__"
+// prefix (calling mcp__tools__<server>__<tool> for a declared mcp__<server>__<tool>, #10312).
+func resolveClientToolName(toolNames map[string]string, alias string) (string, bool) {
+	if name, ok := toolNames[alias]; ok {
+		return name, true
+	}
+	rest := strings.TrimPrefix(alias, mcpPrefix)
+	if name, ok := toolNames[rest]; ok {
+		return name, true
+	}
+	if strings.Contains(rest, "__") && !strings.HasPrefix(rest, "mcp__") {
+		mcp := "mcp__" + rest
+		if name, ok := toolNames[mcp]; ok {
+			return name, true
+		}
+		if orig, ok := toolNames[toolAlias(mcp)]; ok && orig == mcp {
+			return orig, true
+		}
+	}
+	return "", false
+}
+
 func (s *TUISession) clientToolName(alias string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.toolNames == nil {
 		return alias, true
 	}
-	name, ok := s.toolNames[alias]
-	if !ok {
-		name, ok = s.toolNames[strings.TrimPrefix(alias, mcpPrefix)]
-	}
-	return name, ok
+	return resolveClientToolName(s.toolNames, alias)
+}
+
+func (s *TUISession) setRefuseTools(refuse bool, reason string) {
+	s.mu.Lock()
+	s.refuseTools = refuse
+	s.refuseReason = reason
+	s.mu.Unlock()
+}
+
+func (s *TUISession) refuseToolsInfo() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refuseTools, s.refuseReason
+}
+
+func (s *TUISession) isRefuseTools() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refuseTools
 }

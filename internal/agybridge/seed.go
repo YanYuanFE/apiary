@@ -137,8 +137,13 @@ func buildSeedSteps(req chatReq, budget int) (steps []agySeedStep, finalPrompt s
 }
 
 func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, finalPrompt string, media []agyMedia, err error) {
+	steps, finalPrompt, media, _, err = buildSeedStepsWithMediaAndPDF(req, budget, false)
+	return steps, finalPrompt, media, err
+}
+
+func buildSeedStepsWithMediaAndPDF(req chatReq, budget int, allowPDF bool) (steps []agySeedStep, finalPrompt string, media []agyMedia, pdfs []agyPDF, err error) {
 	if len(req.Messages) == 0 {
-		return nil, "", nil, nil
+		return nil, "", nil, nil, nil
 	}
 	var systemParts []string
 	var groups []agySeedStep
@@ -154,31 +159,40 @@ func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, fina
 		groups = append(groups, agySeedStep{Role: role, Text: text})
 	}
 
-	for _, m := range replayToolHistory(req.Messages) {
-		partText, perr := extractMsgParts(m.Content, &media)
+	replayed := replayToolHistory(req.Messages)
+	lastAsst := lastAssistantIndex(replayed)
+	var pdfSink *[]agyPDF
+	if allowPDF {
+		pdfSink = &pdfs
+	}
+	for idx, m := range replayed {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		isSys := role == "system" || role == "developer"
+		dropOlderPDF := idx <= lastAsst
+		partText, perr := extractMsgPartsWithPDF(m.Content, &media, pdfSink, dropOlderPDF, isSys)
 		if perr != nil {
-			return nil, "", nil, perr
+			return nil, "", nil, nil, perr
 		}
 		text := strings.TrimSpace(partText)
-		switch strings.ToLower(strings.TrimSpace(m.Role)) {
+		switch role {
 		case "system", "developer":
 			if text != "" {
-				systemParts = append(systemParts, text)
+				systemParts = append(systemParts, cloakAgyOutgoing(text))
 			}
 		case "user":
-			addGroup("user", text)
+			addGroup("user", cloakAgyUser(text))
 		case "assistant":
 			if text != "" {
 				addGroup("model", text)
 			}
 		default:
 			if text != "" {
-				addGroup("user", text)
+				addGroup("user", cloakAgyUser(text))
 			}
 		}
 	}
 	if len(groups) == 0 {
-		return nil, "", media, nil
+		return nil, "", media, pdfs, nil
 	}
 	if groups[len(groups)-1].Role != "user" {
 		// Ensure the final typed prompt is a user turn.
@@ -221,7 +235,18 @@ func buildSeedStepsWithMedia(req chatReq, budget int) (steps []agySeedStep, fina
 	for _, part := range typed[:len(typed)-1] {
 		steps = append(steps, agySeedStep{Role: "user", Text: part})
 	}
-	return steps, finalPrompt, media, nil
+	// Scrub PDF placeholders from persisted SQLite steps so stagePdfs prepends the real path
+	// on finalPrompt without leaking nonce placeholders into stored conversation history.
+	if len(pdfs) > 0 {
+		for i := range steps {
+			for _, pdf := range pdfs {
+				if pdf.Placeholder != "" && strings.Contains(steps[i].Text, pdf.Placeholder) {
+					steps[i].Text = strings.ReplaceAll(steps[i].Text, pdf.Placeholder, agyCurrentPDFNote)
+				}
+			}
+		}
+	}
+	return steps, finalPrompt, media, pdfs, nil
 }
 
 func agyWorkspaceURI(dir string) string {

@@ -17,6 +17,25 @@ import (
 
 func ParkTimeout() time.Duration { return agyDuration("AGY_TUI_PARK_TIMEOUT_MS", time.Hour) }
 
+func FinalGrace() time.Duration { return agyDuration("AGY_TUI_FINAL_GRACE_MS", 30*time.Second) }
+
+// parkWait returns FinalGrace() (capped at ParkTimeout()) when every parked call is
+// StructuredOutput, preventing ~110 MB idle agy PTYs from leaking for an hour when callers
+// consume structured output as their final answer without sending a follow-up tool_result
+// (matching Magpie agy-tui 0.1.91 parkWait).
+func parkWait(calls []*agyPendingCall) time.Duration {
+	wait := ParkTimeout()
+	if len(calls) == 0 {
+		return wait
+	}
+	for _, c := range calls {
+		if c == nil || c.OrigName != "StructuredOutput" {
+			return wait
+		}
+	}
+	return min(FinalGrace(), wait)
+}
+
 type agyMCPTool struct {
 	OrigName       string
 	ShortName      string
@@ -341,10 +360,12 @@ type parkedAgyTurn struct {
 	pendingOrder []*agyPendingCall
 	cutHistory   bool
 
-	logOffsets    map[string]int64
-	warningBefore string
-	eligibility   eligibilityCheck
-	lastLogRead   time.Time
+	logOffsets        map[string]int64
+	warningBefore     string
+	warningTailBefore string
+	eligibility       eligibilityCheck
+	lastLogRead       time.Time
+	readPdf           bool
 	sessionID     string
 	term          *agyLiveTerminal
 	spareMeta     *agySpareReturnMeta

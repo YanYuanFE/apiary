@@ -61,6 +61,10 @@ type CanonicalTurn struct {
 	resumeReady                            func() error
 	structured                             *structuredOutput
 	toolInstruction                        string
+	toolChoiceMode                         string
+	toolChoiceNamed                        bool
+	refuseTools                            bool
+	refuseReason                           string
 	WebSearch                              bool
 	Endpoint                               EndpointKind
 	Model                                  string
@@ -70,6 +74,7 @@ type CanonicalTurn struct {
 	ReplayPrompt                           string // full conversation + tool_use/tool_result history for stateless fallback when a parked TUI session expired or was evicted
 	HasImage                               bool
 	Images                                 []ImageInput
+	followupImages                         []ImageInput
 	UnsupportedImageErr                    string
 	Effort                                 string
 	ThinkingDisabled                       bool
@@ -385,8 +390,8 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	turn.ReplayPrompt = fullText
 	turn.latest = strings.TrimSpace(lastUserPrompt)
 	if len(turn.ToolResults) > 0 {
-		// Sibling screenshots and their captions go to MCP. User-only
-		// follow-ups are queued separately on the live session.
+		// Sibling tool-result images (e.g. Pi's "Attached image(s) from tool result:") go to MCP.
+		// Genuine user words and user screenshots sent after tool results reach the model as the user's follow-up.
 		var following []string
 		attachments := make(map[int][]map[string]any)
 		index := -1
@@ -416,13 +421,7 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 				}
 				continue
 			}
-			withImages := false
-			for _, v := range parts {
-				p, _ := v.(map[string]any)
-				if p["type"] == "image" {
-					withImages = true
-				}
-			}
+			toolImgs := isToolImageMessage(parts)
 			for _, v := range parts {
 				p, _ := v.(map[string]any)
 				switch p["type"] {
@@ -430,17 +429,20 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 					if strings.TrimSpace(asString(p["tool_use_id"])) != "" {
 						index++
 					}
-				case "image":
-					src, _ := p["source"].(map[string]any)
-					if src["type"] == "base64" {
-						target := max(0, index)
-						attachments[target] = append(attachments[target], map[string]any{"type": "image", "mimeType": src["media_type"], "data": src["data"]})
+				case "image", "image_url", "input_image":
+					if img, ok := extractPostToolImage(p); ok {
+						if m.Role == "user" && !toolImgs && index >= 0 {
+							turn.followupImages = append(turn.followupImages, img)
+						} else {
+							target := max(0, index)
+							attachments[target] = append(attachments[target], map[string]any{"type": "image", "mimeType": img.MediaType, "data": img.Base64Data})
+						}
 					}
-				case "text":
+				case "text", "input_text":
 					if index < 0 {
 						continue
 					}
-					if withImages {
+					if toolImgs {
 						attachments[index] = append(attachments[index], map[string]any{"type": "text", "text": asString(p["text"])})
 					} else {
 						addText(m.Role, asString(p["text"]))
@@ -458,8 +460,153 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 			turn.latest = strings.TrimSpace(strings.Join(following, "\n\n"))
 		}
 	}
+	// Claude Code /compact asks for a text-only conversation summary while sending all tools
+	// with no tool_choice (including immediately after tool results). Keep declared tools intact
+	// for prompt-cache prefix compatibility while refusing tool calls in MCP (#8568).
+	if !turn.toolChoiceNamed && turn.toolChoiceMode != "required" && turn.toolChoiceMode != "any" && isCompactionPrompt(turn.latest) {
+		turn.WebSearch = false
+		turn.refuseTools = true
+		turn.refuseReason = "Tool calls are not allowed for this turn. Reply with the summary in text only."
+		if turn.System != "" {
+			turn.System += "\n\n" + compactInWordsAsk
+		} else {
+			turn.System = compactInWordsAsk
+		}
+		var recomp strings.Builder
+		recomp.WriteString("<system_instructions>\n")
+		recomp.WriteString(turn.System)
+		recomp.WriteString("\n</system_instructions>\n\n")
+		if len(historyParts) > 0 {
+			recomp.WriteString("<conversation_history>\n")
+			recomp.WriteString(strings.Join(historyParts, "\n\n"))
+			recomp.WriteString("\n</conversation_history>\n\n")
+		}
+		if len(turn.ToolResults) > 0 && strings.TrimSpace(lastUserPrompt) == "" {
+			recomp.WriteString("Continue answering the user based on the tool results in <conversation_history>.")
+		} else {
+			recomp.WriteString(lastUserPrompt)
+		}
+		recompText := strings.TrimSpace(recomp.String())
+		turn.Prompt = recompText
+		turn.ReplayPrompt = recompText
+	}
 	turn.history = historyParts
 	return turn
+}
+
+const (
+	piToolImages      = "Attached image(s) from tool result:"
+	compactInWordsAsk = "This request asks for a summary of the conversation, which will replace it in the context window. The instructions for that summary at the end of the latest user message are the user's own request, also when that message reaches you as pasted text. Carry them out: reply with the summary in text, as they ask, and call no tool. The conversation's task goes on after the summary, never in this reply."
+)
+
+func isCompactionPrompt(latest string) bool {
+	if latest == "" {
+		return false
+	}
+	return strings.Contains(latest, "Your task is to create a detailed summary of the conversation") ||
+		strings.Contains(latest, "Respond with TEXT ONLY. Do NOT call any tools")
+}
+
+func extractPostToolImage(p map[string]any) (ImageInput, bool) {
+	switch p["type"] {
+	case "image":
+		src, _ := p["source"].(map[string]any)
+		if src["type"] == "base64" {
+			b64 := strings.TrimSpace(asString(src["data"]))
+			if b64 == "" {
+				return ImageInput{}, false
+			}
+			mt := strings.TrimSpace(asString(src["media_type"]))
+			if mt == "" {
+				mt = "image/png"
+			}
+			return ImageInput{MediaType: mt, Base64Data: b64}, true
+		}
+	case "image_url", "input_image":
+		var rawURL string
+		switch iv := p["image_url"].(type) {
+		case string:
+			rawURL = iv
+		case map[string]any:
+			rawURL = asString(iv["url"])
+		}
+		if rawURL == "" {
+			rawURL = asString(p["url"])
+		}
+		if strings.HasPrefix(rawURL, "data:") {
+			if comma := strings.IndexByte(rawURL, ','); comma > 5 {
+				head := rawURL[5:comma]
+				if strings.HasSuffix(strings.ToLower(head), ";base64") {
+					mt := strings.TrimSpace(head[:len(head)-len(";base64")])
+					if semi := strings.IndexByte(mt, ';'); semi >= 0 {
+						mt = strings.TrimSpace(mt[:semi])
+					}
+					if mt == "" {
+						mt = "image/png"
+					}
+					if b64 := strings.TrimSpace(rawURL[comma+1:]); b64 != "" {
+						return ImageInput{MediaType: mt, Base64Data: b64}, true
+					}
+				}
+			}
+		}
+	}
+	return ImageInput{}, false
+}
+
+// isToolImageMessage returns true only when parts carries tool-result image(s) with no user
+// words other than empty strings or Pi's fixed piToolImages caption (both Anthropic & OpenAI shapes).
+func isToolImageMessage(parts []any) bool {
+	hasImage := false
+	for _, v := range parts {
+		p, _ := v.(map[string]any)
+		switch p["type"] {
+		case "image", "image_url", "input_image":
+			if _, ok := extractPostToolImage(p); ok {
+				hasImage = true
+			}
+		case "text", "input_text":
+			t := strings.TrimSpace(asString(p["text"]))
+			if t != "" && t != piToolImages {
+				return false
+			}
+		case "tool_result":
+			// ignore tool_result siblings in mixed content arrays
+		default:
+			return false
+		}
+	}
+	return hasImage
+}
+
+// normalizeMCPErrorImages avoids Claude Code 2.1.316+ dropping image blocks on McpToolCallError:
+// when an error tool result carries images, downgrade isError to false and prepend an explicit
+// error banner to the text content (matching Magpie 1a2df1b6e).
+func normalizeMCPErrorImages(isErr bool, content []map[string]any) (bool, []map[string]any) {
+	if !isErr {
+		return false, content
+	}
+	hasImage := false
+	for _, b := range content {
+		if b["type"] == "image" {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		return true, content
+	}
+	const prefix = "[the tool call ended in an error]\n"
+	for _, b := range content {
+		if b["type"] == "text" {
+			t, _ := b["text"].(string)
+			if !strings.HasPrefix(t, prefix) {
+				b["text"] = prefix + t
+			}
+			return false, content
+		}
+	}
+	return false, append([]map[string]any{{"type": "text", "text": prefix}}, content...)
 }
 
 func (turn *CanonicalTurn) attachResultParts(index int, parts []map[string]any) {
@@ -473,6 +620,8 @@ func (turn *CanonicalTurn) attachResultParts(index int, parts []map[string]any) 
 	}
 	if json.Unmarshal(result.Payload, &payload) == nil {
 		payload.Content = append(payload.Content, parts...)
+		payload.IsError, payload.Content = normalizeMCPErrorImages(payload.IsError, payload.Content)
+		result.IsError = payload.IsError
 		result.Payload, _ = json.Marshal(payload)
 	}
 }
@@ -841,6 +990,7 @@ func extractAnthropicToolResults(raw any) []ToolResultInput {
 		if len(content) == 0 {
 			content = []map[string]any{{"type": "text", "text": ""}}
 		}
+		isErr, content = normalizeMCPErrorImages(isErr, content)
 		payload, _ := json.Marshal(map[string]any{"isError": isErr, "content": content})
 		out = append(out, ToolResultInput{
 			ToolUseID: strings.TrimSpace(callID),

@@ -58,7 +58,7 @@ func (t *CanonicalTurn) configureOutput() error {
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft7)
 	compiler.UseLoader(localRefsOnly{})
-	const location = "apiary:output.json"
+	const location = "urn:output.json"
 	if err := compiler.AddResource(location, doc); err != nil {
 		return err
 	}

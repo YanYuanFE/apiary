@@ -20,7 +20,7 @@ func TestToolPolicyAndMCPSchema(t *testing.T) {
 		t.Fatal("wrong tool count")
 	}
 	a := named.Tools[0]
-	if a.Name == "get_data" || strings.Contains(a.Name, ".") || len("mcp__apiary_tools__"+a.Name) > 64 {
+	if a.Name == "get_data" || strings.Contains(a.Name, ".") || len("mcp__tools__"+a.Name) > 64 {
 		t.Fatal(a.Name)
 	}
 	var schema struct {

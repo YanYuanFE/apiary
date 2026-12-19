@@ -55,7 +55,7 @@ func (c *Config) normalize() {
 		c.IdleTimeout = agyDuration("AGY_TUI_IDLE_TIMEOUT_MS", 4*time.Minute)
 	}
 	if c.StreamIdleTimeout <= 0 {
-		c.StreamIdleTimeout = agyDuration("AGY_TUI_STREAM_IDLE_TIMEOUT_MS", 110*time.Second)
+		c.StreamIdleTimeout = agyDuration("AGY_TUI_STREAM_IDLE_TIMEOUT_MS", 4*time.Minute)
 	}
 	if c.Keepalive <= 0 {
 		c.Keepalive = agyDuration("AGY_TUI_KEEPALIVE_MS", 15*time.Second)
@@ -71,11 +71,14 @@ type WorkerHandler struct {
 	closed chan struct{}
 	once   sync.Once
 
-	modelsMu      sync.Mutex
-	modelsFetched time.Time
-	cachedModels  []provider.ModelOption
-	rawModelIDs   map[string]bool
-	modelRoutes   map[string]agyEffortRoute
+	modelsMu       sync.Mutex
+	modelsFetched  time.Time
+	cachedModels   []provider.ModelOption
+	cachedTier     string
+	cachedTierName string
+	tierProbed     bool
+	rawModelIDs    map[string]bool
+	modelRoutes    map[string]agyEffortRoute
 
 	helpOnce      sync.Once
 	noDefaultCust bool
@@ -100,6 +103,10 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		cfg:    cfg,
 		sem:    make(chan struct{}, cfg.MaxActive),
 		closed: make(chan struct{}),
+	}
+	if disk := readAgyModelsCache(cfg.HomeDir); disk.Tier != "" || disk.TierName != "" {
+		h.cachedTier = disk.Tier
+		h.cachedTierName = disk.TierName
 	}
 	h.sessions.open(cfg.HomeDir, &h.spares)
 	return h
@@ -478,10 +485,13 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		refusal = detectAgyStartupRefusal(errStr + "\n" + outStr)
 	}
 	rawModels := parseAgyModelsOutput(outStr)
+	var probedTier, probedTierName string
+	acpProbed := false
 	if err != nil || len(rawModels) == 0 {
 		if refusal != nil {
 			if refusal.ErrCode == "agy_not_eligible" {
-				rawModels = acpModels(ctx, h.cfg.AgyBin, env)
+				rawModels, probedTier, probedTierName = probeAcpSession(ctx, h.cfg.AgyBin, env, 15*time.Second)
+				acpProbed = true
 			} else {
 				rawModels = nil
 			}
@@ -499,18 +509,34 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 			return nil, fmt.Errorf("agy models returned no models for this account")
 		}
 	}
+	if !acpProbed {
+		_, probedTier, probedTierName = probeAcpSession(ctx, h.cfg.AgyBin, env, 10*time.Second)
+	}
 	models, routes := foldAgyModels(rawModels)
 	rawIDs := make(map[string]bool, len(rawModels))
 	for _, rm := range rawModels {
 		rawIDs[rm.ID] = true
 	}
 
+	now := time.Now()
 	h.modelsMu.Lock()
 	h.cachedModels = models
 	h.rawModelIDs = rawIDs
 	h.modelRoutes = routes
-	h.modelsFetched = time.Now()
+	h.modelsFetched = now
+	if probedTier != "" {
+		h.cachedTier = probedTier
+		h.cachedTierName = probedTierName
+		h.tierProbed = true
+	}
+	tierToSave, tierNameToSave := h.cachedTier, h.cachedTierName
 	h.modelsMu.Unlock()
+	writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
+		FetchedAt: now.UTC(),
+		Tier:      tierToSave,
+		TierName:  tierNameToSave,
+		Models:    models,
+	})
 	return models, nil
 }
 
@@ -558,11 +584,54 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var refusal *UsageRefusalError
 		if errors.As(err, &refusal) {
-			writeErr(w, refusal.Status, refusal.ErrType, refusal.ErrCode, refusal.Message)
+			msg := refusal.Message
+			if refusal.ErrCode == "agy_not_eligible" {
+				h.modelsMu.Lock()
+				tier, tierName := h.cachedTier, h.cachedTierName
+				h.modelsMu.Unlock()
+				if tier != "" {
+					plan := firstNonEmpty(agyTierPlan(tier, tierName), tier)
+					if note := servedIneligibleNote(plan); note != "" {
+						msg = note
+					}
+				}
+			}
+			writeErr(w, refusal.Status, refusal.ErrType, refusal.ErrCode, msg)
 			return
 		}
 		writeErr(w, http.StatusBadGateway, "api_error", "agy_usage_error", err.Error())
 		return
+	}
+	h.modelsMu.Lock()
+	tier, tierName, shouldProbe := h.cachedTier, h.cachedTierName, h.cachedTier == "" && !h.tierProbed
+	if shouldProbe {
+		h.tierProbed = true
+	}
+	h.modelsMu.Unlock()
+	if shouldProbe && strings.TrimSpace(h.cfg.AgyBin) != "" {
+		env := AgyEnv(h.cfg.HomeDir, os.Environ())
+		if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
+			env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
+		}
+		_, probedTier, probedTierName := probeAcpSession(r.Context(), h.cfg.AgyBin, env, 8*time.Second)
+		if probedTier != "" {
+			tier, tierName = probedTier, probedTierName
+			h.modelsMu.Lock()
+			h.cachedTier = probedTier
+			h.cachedTierName = probedTierName
+			cachedModels := append([]provider.ModelOption(nil), h.cachedModels...)
+			fetchedAt := h.modelsFetched
+			h.modelsMu.Unlock()
+			writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
+				FetchedAt: fetchedAt.UTC(),
+				Tier:      probedTier,
+				TierName:  probedTierName,
+				Models:    cachedModels,
+			})
+		}
+	}
+	if plan := agyTierPlan(tier, tierName); plan != "" {
+		rep.PlanType = plan
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rep)
@@ -666,18 +735,25 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			}
 		}
 	}
-	prompt, media, mediaErr := buildTranscriptPromptWithMedia(req)
+	effort := extractAgyEffort(req, r.Header.Get("X-Magpie-Effort"))
+	agyModel := h.resolveModelForTurn(r.Context(), req.Model, effort)
+	isGeminiModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini-") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(agyModel)), "gemini-")
+	if hasCurrentPdf(req.Messages) && !isGeminiModel {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", fmt.Sprintf("%s takes no PDF; a Gemini model does", req.Model))
+		return
+	}
+
+	prompt, media, pdfs, mediaErr := buildTranscriptPromptWithMediaAndPDF(req, isGeminiModel)
 	if mediaErr != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", mediaErr.Error())
 		return
 	}
-	if strings.TrimSpace(prompt) == "" && len(media) == 0 {
+	if strings.TrimSpace(prompt) == "" && len(media) == 0 && len(pdfs) == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages cannot be empty")
 		return
 	}
 
-	effort := extractAgyEffort(req, r.Header.Get("X-Magpie-Effort"))
-	agyModel := h.resolveModelForTurn(r.Context(), req.Model, effort)
 	parsedTools, toolErr := parseOpenAIToolsWithChoice(req.Tools, req.ToolChoice)
 	if toolErr != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_tools", toolErr.Error())
@@ -698,8 +774,6 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		}
 		return false
 	}
-	isGeminiModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini-") ||
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(agyModel)), "gemini-")
 	if hasVideo(media) && !isGeminiModel {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", fmt.Sprintf("%s takes no video; a Gemini model does", req.Model))
 		return
@@ -711,6 +785,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	scopeKey := ToolScope(strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id")), r.Header.Get("X-Apiary-Conversation"))
 	var resumePrompt string
 	var resumeMedia []agyMedia
+	var resumePDFs []agyPDF
 	var preferWorkDir string
 	turnCtx, cancel := context.WithTimeout(r.Context(), h.cfg.TurnTimeout)
 	defer cancel()
@@ -751,15 +826,25 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	if scopeKey != "" {
 		if convID == "" && len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role == "user" {
 			prefixKey := chatPrefix(scopeKey, agyModel+"|"+toolsHash, req, true, "")
-			if reusedUUID, reusedDir, ok := h.sessions.checkoutPrefix(turnCtx, prefixKey, h.cfg.HomeDir, time.Now()); ok {
+			needCloak := messagesNeedCloak(req.Messages[:len(req.Messages)-1])
+			if reusedUUID, reusedDir, ok := h.sessions.checkoutPrefix(turnCtx, prefixKey, h.cfg.HomeDir, time.Now(), needCloak); ok {
 				var rMedia []agyMedia
-				lastPart, rerr := extractMsgParts(req.Messages[len(req.Messages)-1].Content, &rMedia)
-				lastText := strings.TrimSpace(lastPart)
-				if rerr == nil && (lastText != "" || len(rMedia) > 0) && len(lastText) <= maxPasteBytes {
+				var rPDFs []agyPDF
+				var rPDFSink *[]agyPDF
+				if isGeminiModel {
+					rPDFSink = &rPDFs
+				}
+				lastPart, rerr := extractMsgPartsWithPDF(req.Messages[len(req.Messages)-1].Content, &rMedia, rPDFSink, false, false)
+				lastText := strings.TrimSpace(cloakAgyUser(lastPart))
+				if rerr == nil && (lastText != "" || len(rMedia) > 0 || len(rPDFs) > 0) && len(lastText) <= maxPasteBytes {
+					if len(rPDFs) > 0 {
+						h.spares.dropConversation(reusedUUID)
+					}
 					convID = reusedUUID
 					preferWorkDir = reusedDir
 					resumePrompt = lastText
 					resumeMedia = rMedia
+					resumePDFs = rPDFs
 				} else {
 					h.sessions.release(reusedUUID)
 				}
@@ -768,22 +853,23 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	}
 
 	seededConv := false
-	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0) && !seededConv {
+	if convID != "" && (resumePrompt != "" || len(resumeMedia) > 0 || len(resumePDFs) > 0) && !seededConv {
 		// Attempt native resume first (reusing warm spare PTY or prior workDir if available);
 		// if agy rejects/exits early before prompt, transparently rebuild from the full transcript.
-		if ok := h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, resumePrompt, resumeMedia, req.Stream, parsedTools, toolsHash, parallelTools, true, false, saveSessionKey); ok {
+		if ok := h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, resumePrompt, resumeMedia, resumePDFs, req.Stream, parsedTools, toolsHash, parallelTools, true, false, saveSessionKey); ok {
 			return
 		}
 		convID = ""
 		preferWorkDir = ""
 	}
 	if convID == "" && len(prompt) > maxPasteBytes {
-		steps, lastChunk, seedMedia, serr := buildSeedStepsWithMedia(req, maxPasteBytes)
+		steps, lastChunk, seedMedia, seedPDFs, serr := buildSeedStepsWithMediaAndPDF(req, maxPasteBytes, isGeminiModel)
 		if serr == nil && len(steps) > 0 {
 			if seededID, werr := WriteSeededConversation(h.cfg.HomeDir, "", steps); werr == nil && seededID != "" {
 				convID = seededID
 				prompt = lastChunk
 				media = seedMedia
+				pdfs = seedPDFs
 				seededConv = true
 			}
 		}
@@ -792,7 +878,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, prompt, media, req.Stream, parsedTools, toolsHash, parallelTools, false, seededConv, saveSessionKey)
+	h.runInteractiveTurn(turnCtx, req.Messages, w, req.Model, agyModel, scopeKey, convID, preferWorkDir, prompt, media, pdfs, req.Stream, parsedTools, toolsHash, parallelTools, false, seededConv, saveSessionKey)
 }
 
 func rejectIncomplete(w http.ResponseWriter) {
@@ -824,7 +910,7 @@ func (h *WorkerHandler) parkTurn(p *parkedAgyTurn, calls []*agyPendingCall) bool
 	for _, c := range calls {
 		p.pendingCalls[c.CallID] = c
 	}
-	ttl := ParkTimeout()
+	ttl := parkWait(calls)
 	p.expiresAt = time.Now().Add(ttl)
 	h.parked[p.sessionID] = p
 	expires := p.expiresAt
@@ -889,6 +975,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	w http.ResponseWriter,
 	clientModel, agyModel, scopeKey, convID, preferWorkDir, prompt string,
 	media []agyMedia,
+	pdfs []agyPDF,
 	stream bool,
 	parsedTools []agyMCPTool,
 	toolsHash string,
@@ -897,6 +984,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	seededConv bool,
 	onCompleted func(convUUID, replyText, workDir string),
 ) bool {
+	readPdf := len(pdfs) > 0
 	var release func()
 	if allowResumeFallback {
 		release = func() { h.sessions.release(convID) }
@@ -908,12 +996,16 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 	// Try reusing a warm spare PTY first (conversation-bound spare if convID != "", or
 	// pre-warmed fresh spare if convID == ""), matching Magpie agy-tui startTurn/spares.
-	spareLookupScope := ""
-	if convID != "" {
-		spareLookupScope = scopeKey
+	// Never reuse or pre-warm spares for PDF-reading turns so scoped read_file stays isolated.
+	var term *agyLiveTerminal
+	if !readPdf {
+		spareLookupScope := ""
+		if convID != "" {
+			spareLookupScope = scopeKey
+		}
+		spareKey := agySpareKey(agyModel, toolsHash, convID, spareLookupScope)
+		term = h.spares.take(ctx, spareKey)
 	}
-	spareKey := agySpareKey(agyModel, toolsHash, convID, spareLookupScope)
-	term := h.spares.take(ctx, spareKey)
 	if ctx.Err() != nil {
 		if term != nil {
 			term.cleanup()
@@ -929,7 +1021,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	if term == nil {
 		var err error
-		term, err = h.launchAgyTerminal(agyModel, convID, preferWorkDir, parsedTools)
+		term, err = h.launchAgyTerminal(agyModel, convID, preferWorkDir, parsedTools, readPdf)
 		if err != nil {
 			if seededConv {
 				forgetAgyConversation(h.cfg.HomeDir, convID)
@@ -988,7 +1080,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 	}
 
 	// Pre-warm a fresh spare for the next new request with the same (model, tools).
-	if convID == "" {
+	if convID == "" && !readPdf {
 		go h.prewarmFreshSpare(agyModel, parsedTools, toolsHash)
 	}
 
@@ -1059,11 +1151,25 @@ func (h *WorkerHandler) runInteractiveTurn(
 		offeredTools:  offered,
 		parallelTools: parallelTools,
 		seededConvID:  seededID,
+		readPdf:       readPdf,
 		onCompleted:   onCompleted,
 	}
 
+	if readPdf {
+		stagedPrompt, serr := stagePdfs(term.pdfDir, pdfs, prompt)
+		if serr != nil {
+			turn.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
+			writeErr(w, http.StatusBadGateway, "api_error", "agy_pdf_stage_error", serr.Error())
+			return true
+		}
+		prompt = stagedPrompt
+	}
+
 	turn.markStart(h.cfg.HomeDir)
-	pasted := sanitizePaste(prompt)
+	pasted := sanitizePaste(defuseSlashCommands(prompt))
 	if !turn.attach(ctx, media) || pasted != "" && (!turn.writeInput(ctx, "\x1b[200~"+pasted+"\x1b[201~") || !waitAgy(ctx, 300*time.Millisecond)) || !turn.writeInput(ctx, "\r") {
 		turn.cleanup()
 		if seededConv {
@@ -1365,6 +1471,11 @@ func (h *WorkerHandler) driveTurnLoop(
 			goto done
 		case <-ticker.C:
 			rawScreen := turn.screen()
+			resolveOwnDB()
+			if answer := turn.transcriptAnswer(h.cfg.HomeDir, rawScreen, &progress); answer != "" {
+				turn.rawText = answer
+				goto done
+			}
 			if se := turn.failure(h.cfg.HomeDir, rawScreen, false); se != nil {
 				writeScreenErr(se)
 				return
@@ -1382,12 +1493,8 @@ func (h *WorkerHandler) driveTurnLoop(
 				progress.pulsed = progress.bytes
 				progress.quiet = time.Now()
 			}
-			resolveOwnDB()
-			if answer := turn.transcriptAnswer(h.cfg.HomeDir, rawScreen, &progress); answer != "" {
-				turn.rawText = answer
-				goto done
-			}
-			if se := progress.timeout(h.cfg, time.Now()); se != nil {
+			drawnAt, _ := turn.term.drawState()
+			if se := progress.timeout(h.cfg, time.Now(), drawnAt); se != nil {
 				if refusal := turn.failure(h.cfg.HomeDir, rawScreen, true); refusal != nil {
 					se = refusal
 				}
@@ -1436,7 +1543,9 @@ func (h *WorkerHandler) driveTurnLoop(
 			if err != nil || step == nil {
 				continue
 			}
-			progress.observe(step, time.Now())
+			if progress.observe(step, time.Now()) && turn.term != nil {
+				turn.term.clearRetrying()
+			}
 			if step.InputTokens > 0 || step.OutputTokens > 0 || step.CacheReadTokens > 0 || step.CacheCreationTokens > 0 {
 				turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 			}
@@ -1456,8 +1565,9 @@ func (h *WorkerHandler) driveTurnLoop(
 				}
 			}
 			if step.Done && len(step.Text) > 0 {
-				// A planner step may end at an MCP dispatch. Wait for the actual callback.
-				if len(turn.offeredTools) > 0 {
+				// A planner step may end at an MCP dispatch or a built-in PDF read_file call.
+				// Wait for the actual callback or subsequent planner step rather than returning narration early.
+				if len(turn.offeredTools) > 0 || turn.readPdf {
 					row := lastPlanner(h.cfg.HomeDir, p, turn.transcriptOffset, false)
 					if row != nil && len(row.Calls) > 0 && (row.Index == nil || *row.Index >= step.StepIndex) {
 						continue
@@ -1573,7 +1683,7 @@ done:
 
 			// Retain the live agy terminal in the spares pool only once the TUI has returned to its idle prompt
 			// so the next turn skips cold-start latency without pasting into a busy turn or modal.
-			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil && !agySparesDisabled() {
+			if turn.term != nil && turn.term.alive.Load() && turn.spareMeta != nil && !turn.readPdf && !agySparesDisabled() {
 				screenReady := func(raw string) bool {
 					clean := stripAgyANSI(raw)
 					lastBusy := strings.LastIndex(clean, busyMarker)
@@ -1676,31 +1786,45 @@ func buildTranscriptPrompt(req chatReq) string {
 }
 
 func buildTranscriptPromptWithMedia(req chatReq) (string, []agyMedia, error) {
+	p, m, _, err := buildTranscriptPromptWithMediaAndPDF(req, false)
+	return p, m, err
+}
+
+func buildTranscriptPromptWithMediaAndPDF(req chatReq, allowPDF bool) (string, []agyMedia, []agyPDF, error) {
 	var media []agyMedia
-	if len(req.Messages) == 1 && strings.EqualFold(req.Messages[0].Role, "user") {
-		txt, err := extractMsgParts(req.Messages[0].Content, &media)
-		return txt, media, err
+	var pdfs []agyPDF
+	var pdfSink *[]agyPDF
+	if allowPDF {
+		pdfSink = &pdfs
 	}
+	if len(req.Messages) == 1 && strings.EqualFold(req.Messages[0].Role, "user") {
+		txt, err := extractMsgPartsWithPDF(req.Messages[0].Content, &media, pdfSink, false, false)
+		return cloakAgyUser(txt), media, pdfs, err
+	}
+	replayed := replayToolHistory(req.Messages)
+	lastAsst := lastAssistantIndex(replayed)
 	var parts []string
-	for _, m := range replayToolHistory(req.Messages) {
-		rawTxt, err := extractMsgParts(m.Content, &media)
+	for idx, m := range replayed {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		isSys := role == "system" || role == "developer"
+		dropOlderPDF := idx <= lastAsst
+		rawTxt, err := extractMsgPartsWithPDF(m.Content, &media, pdfSink, dropOlderPDF, isSys)
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		txt := strings.TrimSpace(rawTxt)
 		if txt == "" {
 			continue
 		}
-		role := strings.ToLower(strings.TrimSpace(m.Role))
-		if role == "system" || role == "developer" {
-			parts = append(parts, "[System]\n"+txt)
+		if isSys {
+			parts = append(parts, "[System]\n"+cloakAgyOutgoing(txt))
 		} else if role == "assistant" {
-			parts = append(parts, "[Assistant]\n"+txt)
+			parts = append(parts, "[Assistant]\n"+cloakAgyUser(txt))
 		} else {
-			parts = append(parts, "[User]\n"+txt)
+			parts = append(parts, "[User]\n"+cloakAgyUser(txt))
 		}
 	}
-	return strings.Join(parts, "\n\n"), media, nil
+	return strings.Join(parts, "\n\n"), media, pdfs, nil
 }
 
 func extractMsgText(v any) string {

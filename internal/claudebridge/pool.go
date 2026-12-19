@@ -34,7 +34,7 @@ func BuildClaudeArgs(mode RunMode, model, mcpConfigPath string) []string {
 // A typed search declaration is the sole opt-in to a native Claude tool.
 // Client function names are always resolved through MCP.
 func claudeArgs(mode RunMode, model, mcpConfigPath string, webSearch bool) []string {
-	native, allowed := "", "mcp__apiary_tools"
+	native, allowed := "", "mcp__tools"
 	if webSearch {
 		native = "WebSearch"
 		allowed += ",WebSearch"

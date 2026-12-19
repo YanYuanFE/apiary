@@ -175,5 +175,5 @@ func detectAgyLogRefusal(home, work string, logs *agyLogs) *agyScreenError {
 }
 
 func detectAgyTurnLogRateLimit(home, work string, logs *agyLogs, offsets map[string]int64) *agyScreenError {
-	return detectAgyRetryRateLimit(readAgyLogDelta(home, work, logs, offsets))
+	return detectAgyRetryRateLimit(readAgyLogDelta(home, work, logs, offsets), false)
 }

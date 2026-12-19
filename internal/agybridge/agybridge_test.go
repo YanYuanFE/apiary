@@ -18,8 +18,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == "--agy-tool-gate" {
-		RunToolGate(os.Stdin, os.Stdout)
+	if len(os.Args) >= 2 && os.Args[1] == "--agy-tool-gate" {
+		RunToolGateArgs(os.Args[2:], os.Stdin, os.Stdout)
 		return
 	}
 	_ = os.Setenv("AGY_TUI_EXPERIMENTS_MS", "1")

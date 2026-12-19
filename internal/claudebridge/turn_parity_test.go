@@ -81,8 +81,8 @@ func TestParkedTurnBranch(t *testing.T) {
 	first := parseCanonicalTurn("/v1/messages", []byte(`{"messages":[{"role":"user","content":"first"}]}`))
 	s := &TUISession{heard: first.heard}
 	for _, prefix := range []string{"first", "edited"} {
-		result := parseCanonicalTurn("/v1/messages", []byte(fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"note","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"},{"type":"text","text":"screenshot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},{"role":"user","content":"follow up"}]}`, prefix)))
-		if s.follows(result) != (prefix == "first") || len(result.ToolResults) != 1 || result.latest != "follow up" || !strings.Contains(string(result.ToolResults[0].Payload), "screenshot") {
+		result := parseCanonicalTurn("/v1/messages", []byte(fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"note","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"},{"type":"text","text":"Attached image(s) from tool result:"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},{"role":"user","content":"follow up"}]}`, prefix)))
+		if s.follows(result) != (prefix == "first") || len(result.ToolResults) != 1 || result.latest != "follow up" || !strings.Contains(string(result.ToolResults[0].Payload), piToolImages) {
 			t.Fatal(prefix, result)
 		}
 	}

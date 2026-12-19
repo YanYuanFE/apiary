@@ -1,17 +1,16 @@
-// Apiary's non-invasive SSE & rate-limit header tap for Claude Code (modeled after Magpie claudetui/tap.js).
 (() => {
-  const file = process.env.APIARY_CLAUDE_TAP;
-  const guard = process.env.APIARY_CLAUDE_GUARD;
-  delete process.env.APIARY_CLAUDE_GUARD;
+  const file = process.env.CLAUDE_TUI_TAP;
+  const guard = process.env.CLAUDE_TUI_GUARD;
+  delete process.env.CLAUDE_TUI_GUARD;
   if (!file) return;
-  delete process.env.APIARY_CLAUDE_TAP;
-  const ours = /(^|\s)--preload(=|\s+)\S*apiary-claude-tap\S*/;
+  delete process.env.CLAUDE_TUI_TAP;
+  const ours = /(^|\s)--preload(=|\s+)\S*claude-tap\.js\S*/;
   const opts = (process.env.BUN_OPTIONS || "").replace(ours, "").trim();
   if (opts) process.env.BUN_OPTIONS = opts;
   else delete process.env.BUN_OPTIONS;
   const argv = process.execArgv;
   for (let i = argv.length - 1; i >= 0; i--) {
-    if (!/apiary-claude-tap/.test(argv[i])) continue;
+    if (!/claude-tap\.js/.test(argv[i])) continue;
     if (argv[i].startsWith("--preload=")) argv.splice(i, 1);
     else if (argv[i - 1] === "--preload") argv.splice(--i, 2);
   }

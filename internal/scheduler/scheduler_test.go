@@ -332,4 +332,15 @@ func TestAgySmartUsesRequestedPool(t *testing.T) {
 	if got := Pick(seats, req, StrategySmart); len(got) != 1 || got[0].AccountID != "a" {
 		t.Fatal(got)
 	}
+	// Accounts without a separate "Gemini 4 Argon" bucket fall back to the "Gemini" pool (agy-tui 0.1.95).
+	exhaustedGemini := Seat{AccountID: "g-empty", Provider: a.Provider, Status: hive.StatusReady, PoolQuotas: map[string]provider.PoolQuota{
+		"Gemini": {Used7d: 100, Reset7d: now.Add(time.Hour)},
+	}}
+	freshGemini := Seat{AccountID: "g-ok", Provider: a.Provider, Status: hive.StatusReady, PoolQuotas: map[string]provider.PoolQuota{
+		"Gemini": {Used7d: 20, Reset7d: now.Add(time.Hour)},
+	}}
+	req.Model = "gemini-4-argon"
+	if got := Pick([]Seat{exhaustedGemini, freshGemini}, req, StrategySmart); len(got) != 1 || got[0].AccountID != "g-ok" {
+		t.Fatalf("expected Argon to fall back to Gemini pool when no Argon bucket exists, got %+v", got)
+	}
 }

@@ -533,18 +533,31 @@ func (c *irCollector) chatContent(msg map[string]any) {
 	}
 }
 
-func (c *irCollector) messagesUsage(u map[string]any) {
+func (c *irCollector) messagesUsage(u map[string]any, isDelta bool) {
 	c.hasPublicUsage = true
-	if n := jsonInt64(u["input_tokens"]); n > 0 {
-		c.usage.InputTokens = n
-	}
-	if n := jsonInt64(u["cache_read_input_tokens"]); n > 0 {
-		c.usage.CacheReadTokens = n
-	}
+	inVal, hasInput := u["input_tokens"]
+	named := hasInput && inVal != nil
+	in := jsonInt64(inVal)
+	cr := jsonInt64(u["cache_read_input_tokens"])
 	split, _ := u["cache_creation"].(map[string]any)
 	writes := jsonInt64(split["ephemeral_5m_input_tokens"]) + jsonInt64(split["ephemeral_1h_input_tokens"])
-	if n := max(writes, jsonInt64(u["cache_creation_input_tokens"])); n > 0 {
-		c.usage.CacheWriteTokens = n
+	cw := max(writes, jsonInt64(u["cache_creation_input_tokens"]))
+	// A message_delta that explicitly counts the prompt (input_tokens present and total > 0)
+	// replaces message_start's estimate, including when uncached input_tokens is 0 (plugins#2699).
+	if isDelta && named && in+cr+cw > 0 {
+		c.usage.InputTokens = in
+		c.usage.CacheReadTokens = cr
+		c.usage.CacheWriteTokens = cw
+	} else {
+		if in > 0 {
+			c.usage.InputTokens = in
+		}
+		if cr > 0 {
+			c.usage.CacheReadTokens = cr
+		}
+		if cw > 0 {
+			c.usage.CacheWriteTokens = cw
+		}
 	}
 	if n := jsonInt64(u["output_tokens"]); n > 0 {
 		c.usage.OutputTokens = n
@@ -579,6 +592,8 @@ func (c *irCollector) finish() {
 		c.writeFailure(c.failedMsg)
 		return
 	}
+	respStatus, _ := provider.ResponseStatus(c.stopReason)
+	dropIncompleteCustom := c.from == provider.ProtocolResponses && respStatus == "incomplete"
 	for _, acc := range c.toolCalls {
 		c.finishArguments(acc)
 		if acc.ID == "" {
@@ -587,6 +602,12 @@ func (c *irCollector) finish() {
 		if acc.Name == "" {
 			c.writeFailure("missing upstream tool name")
 			return
+		}
+		if dropIncompleteCustom && !acc.emitted && c.tools[acc.Name].kind == "custom" {
+			rawArgs := strings.TrimSpace(acc.Args.String())
+			if rawArgs == "" || !json.Valid([]byte(rawArgs)) {
+				continue
+			}
 		}
 		if !acc.emitted {
 			c.sendToolDelta(acc, "")
@@ -1083,7 +1104,7 @@ func feedSSEEvent(proto provider.Protocol, eventName string, data []byte, c *irC
 			if msg, ok := m["message"].(map[string]any); ok {
 				c.replyID(msg)
 				if u, ok := msg["usage"].(map[string]any); ok {
-					c.messagesUsage(u)
+					c.messagesUsage(u, false)
 				}
 			}
 		case "content_block_start":
@@ -1144,7 +1165,7 @@ func feedSSEEvent(proto provider.Protocol, eventName string, data []byte, c *irC
 				}
 			}
 			if u, ok := m["usage"].(map[string]any); ok {
-				c.messagesUsage(u)
+				c.messagesUsage(u, true)
 			}
 		case "message_stop":
 			c.completed = true
@@ -1227,7 +1248,7 @@ func feedJSONReply(proto provider.Protocol, raw []byte, c *irCollector) {
 			}
 		}
 		if u, ok := m["usage"].(map[string]any); ok {
-			c.messagesUsage(u)
+			c.messagesUsage(u, false)
 		}
 	}
 }

@@ -640,6 +640,9 @@ func (s *Store) MergeHiveQuotaReport(ctx context.Context, accountID string, prov
 				curReset7d = summary.Reset7d.Format(time.RFC3339)
 			}
 		}
+		if pt := strings.TrimSpace(rep.PlanType); pt != "" {
+			limits["meta:plan_type"] = pt
+		}
 	} else {
 		has5h := rep.Quota5hUsedPct > 0 || strings.TrimSpace(rep.Reset5hAt) != ""
 		has7d := rep.Quota7dUsedPct > 0 || strings.TrimSpace(rep.Reset7dAt) != ""
@@ -882,6 +885,21 @@ func (s *Store) RecordFamilyCooldown(ctx context.Context, accountID, family stri
 		return err
 	}
 	return tx.Commit()
+}
+
+// RecordAccountCooldown sets an account-wide cooldown_until across all model pools on accountID
+// (used e.g. for agy_credits_low where AI credits exhaustion affects every model on the account).
+func (s *Store) RecordAccountCooldown(ctx context.Context, accountID string, dur time.Duration) error {
+	if dur <= 0 {
+		dur = 5 * time.Minute
+	}
+	now := time.Now().UTC()
+	until := now.Add(dur).Format(time.RFC3339)
+	_, err := s.writeDB.ExecContext(ctx,
+		`UPDATE hive_accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?`,
+		until, now.Format(time.RFC3339), accountID,
+	)
+	return err
 }
 
 // SetAccountAlert persists or clears an actionable upstream account alert (such as

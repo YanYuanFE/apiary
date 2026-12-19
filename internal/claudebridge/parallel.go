@@ -23,9 +23,10 @@ type parallelResults struct {
 }
 
 type resultPart struct {
-	index    int
-	history  resultHistory
-	followup string
+	index          int
+	history        resultHistory
+	followup       string
+	followupImages []ImageInput
 }
 
 // The collector publishes the outcome before closing done. A sibling
@@ -94,7 +95,7 @@ func (s *TUISession) joinResults(ctx context.Context, turn *CanonicalTurn) (*par
 	}
 	p.results = append(p.results, turn.ToolResults...)
 	if len(turn.ToolResults) > 0 {
-		p.parts = append(p.parts, resultPart{p.order[turn.ToolResults[0].ToolUseID], turn.resultHistory, turn.latest})
+		p.parts = append(p.parts, resultPart{p.order[turn.ToolResults[0].ToolUseID], turn.resultHistory, turn.latest, turn.followupImages})
 	}
 	if len(p.results) == len(p.want) {
 		close(p.ready)
@@ -126,6 +127,7 @@ func (s *TUISession) joinResults(ctx context.Context, turn *CanonicalTurn) (*par
 			slices.SortFunc(p.parts, func(a, b resultPart) int { return a.index - b.index })
 			merged := resultHistory{results: make(map[string]turnKey)}
 			var following []string
+			var followImgs []ImageInput
 			for _, part := range p.parts {
 				h := part.history
 				if h.base != (turnKey{}) {
@@ -133,6 +135,9 @@ func (s *TUISession) joinResults(ctx context.Context, turn *CanonicalTurn) (*par
 				}
 				for id, value := range h.results {
 					merged.results[id] = value
+				}
+				if len(part.followupImages) > 0 {
+					followImgs = append(followImgs, part.followupImages...)
 				}
 				if part.followup != "" {
 					if slices.Contains(following, part.followup) {
@@ -143,6 +148,7 @@ func (s *TUISession) joinResults(ctx context.Context, turn *CanonicalTurn) (*par
 				merged.extra = append(merged.extra, h.extra...)
 			}
 			turn.latest = strings.Join(following, "\n\n")
+			turn.followupImages = followImgs
 			if merged.active() {
 				turn.heard = merged.digest()
 			}

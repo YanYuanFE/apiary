@@ -1,16 +1,21 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // StreamError keeps the provider's machine-readable error across wire formats.
 type StreamError struct {
 	ResetsInSeconds int             `json:"resets_in_seconds,omitempty"`
+	RetryAfter      string          `json:"-"`
+	RetryAfterMs    string          `json:"-"`
 	NoRetry         bool            `json:"noRetry,omitempty"`
 	Type            string          `json:"type,omitempty"`
 	Code            string          `json:"code,omitempty"`
@@ -20,8 +25,13 @@ type StreamError struct {
 }
 
 func (e StreamError) WriteHTTP(w http.ResponseWriter) {
-	if e.ResetsInSeconds > 0 {
+	if e.RetryAfter != "" {
+		w.Header().Set("Retry-After", e.RetryAfter)
+	} else if e.ResetsInSeconds > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(e.ResetsInSeconds))
+	}
+	if e.RetryAfterMs != "" {
+		w.Header().Set("Retry-After-Ms", e.RetryAfterMs)
 	}
 	if e.NoRetry {
 		w.Header().Set("X-Should-Retry", "false")
@@ -31,6 +41,130 @@ func (e StreamError) WriteHTTP(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
 }
 
+func extractHeaderWait(raw json.RawMessage) (retryAfter, retryAfterMs string) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var hdrs map[string]any
+	if dec.Decode(&hdrs) != nil || len(hdrs) == 0 {
+		return "", ""
+	}
+	valStr := func(v any) string {
+		switch x := v.(type) {
+		case string:
+			return strings.TrimSpace(x)
+		case json.Number:
+			return strings.TrimSpace(x.String())
+		case float64:
+			return strconv.FormatFloat(x, 'f', -1, 64)
+		}
+		return ""
+	}
+	for k, v := range hdrs {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "retry-after":
+			if s := valStr(v); s != "" && retryAfter == "" {
+				retryAfter = s
+			}
+		case "retry-after-ms":
+			if s := valStr(v); s != "" && retryAfterMs == "" {
+				retryAfterMs = s
+			}
+		}
+	}
+	return retryAfter, retryAfterMs
+}
+
+// WithCarriedWait copies Retry-After / Retry-After-Ms carried inside a JSON error body
+// (top-level headers, error.headers, or response.error.headers, as ChatGPT's
+// server_is_overloaded returns) onto a cloned http.Header when the HTTP response headers
+// omit them (matching Magpie routing.go #9332).
+func WithCarriedWait(header http.Header, body []byte) http.Header {
+	if header != nil && (strings.TrimSpace(header.Get("Retry-After")) != "" || strings.TrimSpace(header.Get("Retry-After-Ms")) != "") {
+		return header
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return header
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var obj map[string]json.RawMessage
+	if dec.Decode(&obj) != nil || obj == nil {
+		return header
+	}
+	var ra, rams string
+	capture := func(m map[string]json.RawMessage) {
+		if m == nil {
+			return
+		}
+		a, ams := extractHeaderWait(m["headers"])
+		if ra == "" && a != "" {
+			ra = a
+		}
+		if rams == "" && ams != "" {
+			rams = ams
+		}
+	}
+	for depth := 0; depth < 3 && obj != nil; depth++ {
+		capture(obj)
+		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
+			var next map[string]json.RawMessage
+			if json.Unmarshal(v, &next) == nil {
+				obj = next
+				continue
+			}
+		}
+		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
+			var next map[string]json.RawMessage
+			if json.Unmarshal(v, &next) == nil {
+				obj = next
+				continue
+			}
+		}
+		break
+	}
+	if ra == "" && rams == "" {
+		return header
+	}
+	out := make(http.Header, len(header)+2)
+	for k, vals := range header {
+		out[k] = append([]string(nil), vals...)
+	}
+	if ra != "" {
+		out.Set("Retry-After", ra)
+	}
+	if rams != "" {
+		out.Set("Retry-After-Ms", rams)
+	}
+	return out
+}
+
+// ParseRetryAfter parses retry-after-ms or retry-after (seconds or HTTP-date) from
+// lowercased error headers and returns a positive wait duration when present and in the future.
+func ParseRetryAfter(headers map[string]string, now time.Time) time.Duration {
+	if len(headers) == 0 {
+		return 0
+	}
+	if msStr := strings.TrimSpace(headers["retry-after-ms"]); msStr != "" {
+		if f, err := strconv.ParseFloat(msStr, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			return time.Duration(math.Ceil(f)) * time.Millisecond
+		}
+	}
+	if ra := strings.TrimSpace(headers["retry-after"]); ra != "" {
+		if f, err := strconv.ParseFloat(ra, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			return time.Duration(math.Ceil(f * float64(time.Second)))
+		}
+		if t, err := http.ParseTime(ra); err == nil {
+			if d := t.Sub(now); d > 0 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
 // DecodeStreamError handles a flat error, an error envelope and response.failed.
 // Call this only for an event already identified as a failure.
 func DecodeStreamError(data []byte) StreamError {
@@ -38,6 +172,14 @@ func DecodeStreamError(data []byte) StreamError {
 	_ = json.Unmarshal(data, &obj)
 	var e StreamError
 	for depth := 0; depth < 3 && obj != nil; depth++ {
+		if ra, rams := extractHeaderWait(obj["headers"]); ra != "" || rams != "" {
+			if e.RetryAfter == "" && ra != "" {
+				e.RetryAfter = ra
+			}
+			if e.RetryAfterMs == "" && rams != "" {
+				e.RetryAfterMs = rams
+			}
+		}
 		for _, k := range []string{"status", "status_code"} {
 			n, _ := strconv.Atoi(strings.Trim(string(obj[k]), `"`))
 			if n >= 400 && n <= 599 {
@@ -80,9 +222,21 @@ func DecodeStreamError(data []byte) StreamError {
 	if e.Message == "" {
 		e.Message = e.Code
 	}
-	if IsPolicyError(e.Code) || IsPolicyError(e.Type) {
+	switch {
+	case IsAnthropicSafeguards(e.Message):
 		e.Status = http.StatusBadRequest
-	} else if e.Status == 0 {
+		e.Code = "safeguards"
+		e.Type = "invalid_request_error"
+	case IsAnthropicContentFilter(e.Message):
+		e.Status = http.StatusBadRequest
+		e.Code = "content_filter"
+		e.Type = "invalid_request_error"
+	case IsFlaggedInvalidPrompt(e.Code, e.Message):
+		e.Status = http.StatusBadRequest
+		e.Type = "invalid_request_error"
+	case IsPolicyError(e.Code) || IsPolicyError(e.Type):
+		e.Status = http.StatusBadRequest
+	case e.Status == 0:
 		e.Status = StreamFailureStatus(e.Code, e.Message)
 		if e.Status == 502 && e.Type != "" {
 			e.Status = StreamFailureStatus(e.Type, e.Message)
@@ -102,13 +256,47 @@ func DecodeStreamError(data []byte) StreamError {
 	return e
 }
 
+var (
+	safeguardsFlaggedRe      = regexp.MustCompile(`(?i)\bsafeguards flagged this message\b`)
+	anthropicAUPRe           = regexp.MustCompile(`(?i)anthropic\.com/legal/aup\b`)
+	anthropicRefusedRe       = regexp.MustCompile(`(?i)\b(?:this )?request was refused by anthropic(?:'s)?\b`)
+	anthropicContentFilterRe = regexp.MustCompile(`(?i)^(?:[^:\n]{1,60}:\s*)?output blocked by content filtering policy\.?$`)
+	flaggedInvalidPromptRe   = regexp.MustCompile(`(?i)\bflagged\b|usage policy|safety policy|content policy|policy violation`)
+)
+
+// IsAnthropicSafeguards identifies Anthropic AUP/safeguards refusal messages so gateways
+// never retry or sweep remaining Claude accounts on the same rejected prompt (#10216).
+func IsAnthropicSafeguards(msg string) bool {
+	return safeguardsFlaggedRe.MatchString(msg) || anthropicAUPRe.MatchString(msg) || anthropicRefusedRe.MatchString(msg)
+}
+
+func IsAnthropicContentFilter(msg string) bool {
+	return anthropicContentFilterRe.MatchString(strings.TrimSpace(msg))
+}
+
+// IsFlaggedInvalidPrompt recognizes OpenAI/Codex invalid_prompt policy rejections without
+// rewriting the code away from "invalid_prompt" (#10412).
+func IsFlaggedInvalidPrompt(code, msg string) bool {
+	return strings.EqualFold(strings.TrimSpace(code), "invalid_prompt") && flaggedInvalidPromptRe.MatchString(msg)
+}
+
 // A policy rejection is final for this request, regardless of the envelope's status.
 func IsPolicyError(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "content_policy_violation", "safety_violations", "safety_violation":
+	case "safeguards", "refusal", "content_filter",
+		"content_policy_violation", "content_policy_rejected", "content_check_rejected",
+		"safety_violations", "safety_violation":
 		return true
 	}
 	return false
+}
+
+// IsPolicyRefusal checks structured codes/types plus Anthropic safeguards/content-filter and
+// flagged invalid_prompt messages.
+func IsPolicyRefusal(code, typ, msg string) bool {
+	return IsPolicyError(code) || IsPolicyError(typ) ||
+		IsAnthropicSafeguards(msg) || IsAnthropicContentFilter(msg) ||
+		IsFlaggedInvalidPrompt(code, msg)
 }
 
 // Only explicit exhaustion codes move a drain cursor on 429. Use the same
@@ -132,7 +320,7 @@ func QuotaFailureStatus(code string) int {
 //   - rate limit / quota exhaustion -> 429
 //   - all other upstream stream failures -> 502
 func StreamFailureStatus(errCode, errMsg string) int {
-	if IsPolicyError(errCode) {
+	if IsPolicyRefusal(errCode, "", errMsg) {
 		return http.StatusBadRequest
 	}
 	if status := QuotaFailureStatus(errCode); status != 0 {
@@ -197,7 +385,7 @@ var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](co
 
 // RejectedHistory reports an explicit refusal of a sealed input item.
 func RejectedHistory(e StreamError) bool {
-	if IsPolicyError(e.Code) || IsPolicyError(e.Type) {
+	if IsPolicyRefusal(e.Code, e.Type, e.Message) {
 		return false
 	}
 	return rejectedHistoryPattern.MatchString(e.Code) || rejectedHistoryPattern.MatchString(e.Type) ||

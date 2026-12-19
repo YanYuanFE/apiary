@@ -582,15 +582,15 @@ func TestDetectAgyEligibilityRefusalAndModelsFastFail(t *testing.T) {
 }
 
 func TestDetectAgyTurnLogRateLimitFastFail(t *testing.T) {
-	// Single attempt 1 gives agy one quick 4s retry before failing fast.
+	// agy-tui 0.1.87: fail immediately on attempt 1 so a 429 retry ends in seconds.
 	attempt1 := "I1213 16:29:35.765070 884 machine_generate.go:598] Run: attempt 1 failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).), retrying in 4s\n"
-	if se := detectAgyRetryRateLimit(attempt1); se != nil {
-		t.Fatalf("attempt 1 should not fast-fail yet, got %+v", se)
+	if se := detectAgyRetryRateLimit(attempt1, false); se == nil || se.Status != http.StatusTooManyRequests || se.ErrCode != "agy_rate_limited" {
+		t.Fatalf("expected 429 agy_rate_limited on attempt 1, got %+v", se)
 	}
 
-	// Attempt 2 triggers immediate 429 agy_rate_limited instead of waiting 140-160s into client 499.
+	// Multiple attempts return the latest matching detail.
 	attempt2 := "I1213 16:29:40.271532 884 machine_generate.go:598] Run: attempt 2 failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).), retrying in 5.084s\n"
-	se := detectAgyRetryRateLimit(attempt1 + attempt2)
+	se := detectAgyRetryRateLimit(attempt1+attempt2, false)
 	if se == nil || se.Status != http.StatusTooManyRequests || se.ErrCode != "agy_rate_limited" {
 		t.Fatalf("expected 429 agy_rate_limited on attempt 2, got %+v", se)
 	}

@@ -273,14 +273,15 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
 		// 400 client/safety policy errors are NEVER retried.
 		if resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(resp.StatusCode) || compact && resp.StatusCode >= 500) {
-			headers := provider.ResponseErrorHeaders(resp.Header)
+			rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			headers := provider.ResponseErrorHeaders(provider.WithCarriedWait(resp.Header, rawSnippet))
 			if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
 				*dst = headers
 			}
-			rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			if e := provider.DecodeStreamError(rawSnippet); provider.IsPolicyError(e.Code) || provider.IsPolicyError(e.Type) {
-				e.WriteHTTP(w)
-				return e.Status, false
+			decodedErr := provider.DecodeStreamError(rawSnippet)
+			if provider.IsPolicyRefusal(decodedErr.Code, decodedErr.Type, decodedErr.Message) {
+				decodedErr.WriteHTTP(w)
+				return decodedErr.Status, false
 			}
 			if sharedTurn || keepParked && resp.StatusCode == http.StatusTooManyRequests {
 				if keepParked && resp.StatusCode == http.StatusTooManyRequests {
@@ -300,7 +301,10 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 			eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
 			if seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 && resp.Header.Get("X-Apiary-Quota") == "" {
-				secs, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+				secs, _ := strconv.Atoi(strings.TrimSpace(headers["retry-after"]))
+				if secs <= 0 && decodedErr.ResetsInSeconds > 0 {
+					secs = decodedErr.ResetsInSeconds
+				}
 				reportAgyQuota(onQuota, firstNonEmpty(strippedModel, reqMeta.Model), eCode, secs)
 			}
 			if onErr := getErrorCallback(ctx); onErr != nil {
@@ -373,11 +377,24 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
 					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
 						headers := provider.ResponseErrorHeaders(resp.Header)
-						if peek.failure != nil && peek.failure.ResetsInSeconds > 0 {
-							if headers == nil {
-								headers = make(map[string]string)
+						if peek.failure != nil {
+							if peek.failure.RetryAfterMs != "" && headers["retry-after-ms"] == "" {
+								if headers == nil {
+									headers = make(map[string]string)
+								}
+								headers["retry-after-ms"] = peek.failure.RetryAfterMs
 							}
-							headers["retry-after"] = strconv.Itoa(peek.failure.ResetsInSeconds)
+							if peek.failure.RetryAfter != "" && headers["retry-after"] == "" {
+								if headers == nil {
+									headers = make(map[string]string)
+								}
+								headers["retry-after"] = peek.failure.RetryAfter
+							} else if peek.failure.ResetsInSeconds > 0 && headers["retry-after"] == "" {
+								if headers == nil {
+									headers = make(map[string]string)
+								}
+								headers["retry-after"] = strconv.Itoa(peek.failure.ResetsInSeconds)
+							}
 						}
 						*dst = headers
 					}

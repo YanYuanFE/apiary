@@ -9,7 +9,9 @@ import (
 
 const (
 	vendorOverloadCooldown    = 5 * time.Second
+	overloadRestMost          = 10 * time.Minute
 	overloadCooldownDuration  = 30 * time.Second
+	rateLimitRestMost         = 30 * time.Minute
 	creditExhaustedCooldown   = 30 * time.Minute
 	verifyRequiredCooldown    = 30 * time.Minute
 	restrictedAccountCooldown = 2 * time.Hour
@@ -93,6 +95,12 @@ func (t *accountCooldownTracker) UndoFailure(accountID, pool string) {
 // RecordFailure computes the cooldown duration for statusCode on (accountID, pool).
 // Returns (duration, true) when a family cooldown should be recorded, or (0, false) otherwise.
 func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCode int, now time.Time) (time.Duration, bool) {
+	return t.RecordFailureWithWait(accountID, pool, statusCode, 0, now)
+}
+
+// RecordFailureWithWait computes the cooldown duration while honoring an upstream-carried
+// retryAfter hint (e.g. ChatGPT server_is_overloaded retry-after: 371, #9332) up to a safe cap.
+func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, statusCode int, retryAfter time.Duration, now time.Time) (time.Duration, bool) {
 	if t == nil || accountID == "" {
 		return 0, false
 	}
@@ -128,13 +136,16 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 		return e.until.Sub(now), true
 
 	case 529:
-		// Upstream server overload (e.g. Codex server_is_overloaded): very short 5s rest
-		// (Magpie routing.go overloadRest) so failover prefers another healthy account
-		// immediately without taking good Plus/Pro accounts offline for 30s+.
-		until := now.Add(vendorOverloadCooldown)
+		// Upstream server overload (e.g. Codex server_is_overloaded): default 5s rest,
+		// or honor the carried Retry-After / Retry-After-Ms up to 10m (Magpie overloadRestMost #9332).
+		dur := vendorOverloadCooldown
+		if retryAfter > dur {
+			dur = min(retryAfter, overloadRestMost)
+		}
+		until := now.Add(dur)
 		if e == nil {
 			t.entries[key] = &cooldownEntry{until: until, updated: now}
-			return vendorOverloadCooldown, true
+			return dur, true
 		}
 		e.updated = now
 		if until.After(e.until) {
@@ -143,11 +154,19 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 		return e.until.Sub(now), true
 
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		// Rate-limit / 503: fixed short rest, never climbs backoff ladder.
-		until := now.Add(overloadCooldownDuration)
+		// Rate-limit / 503: fixed short rest (or carried Retry-After capped at 30m for 429 / 10m for 503).
+		dur := overloadCooldownDuration
+		if retryAfter > dur {
+			capDur := overloadRestMost
+			if statusCode == http.StatusTooManyRequests {
+				capDur = rateLimitRestMost
+			}
+			dur = min(retryAfter, capDur)
+		}
+		until := now.Add(dur)
 		if e == nil {
 			t.entries[key] = &cooldownEntry{until: until, updated: now}
-			return overloadCooldownDuration, true
+			return dur, true
 		}
 		e.updated = now
 		if until.After(e.until) {

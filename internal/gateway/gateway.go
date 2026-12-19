@@ -486,8 +486,9 @@ type Gateway struct {
 	OverloadPatience      time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
 	OverloadRetryBase     time.Duration // default 1s (Magpie retryPause)
 	OverloadMaxRounds     int           // default 1 (1 fast pool pass + at most 1 short patience round)
-	OnUpstreamStatus      func(ctx context.Context, accountID, model string, statusCode int)
-	OnUpstreamForbidden   func(ctx context.Context, accountID, model string, class ForbiddenClass)
+	OnUpstreamStatus       func(ctx context.Context, accountID, model string, statusCode int)
+	OnUpstreamStatusDetail func(ctx context.Context, accountID, model string, statusCode int, errCode string, retryAfter time.Duration)
+	OnUpstreamForbidden    func(ctx context.Context, accountID, model string, class ForbiddenClass)
 	OnAccountAlert        func(ctx context.Context, accountID, alertCode, alertMessage string)
 	OnUnforbid            func(ctx context.Context, accountID, model string)
 	OnQuotaUpdate         func(ctx context.Context, accountID string, report *provider.UsageReport)
@@ -1363,7 +1364,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		defer held.finish()
 	}
 	tried := make(map[string]bool, 4)
-	busy529Seats := make(map[string]bool, 4)
+	busy529Seats := make(map[string]time.Duration, 4)
 	var plainForbiddenSeats []string
 	var patienceDeadline time.Time
 	lastCode := http.StatusServiceUnavailable
@@ -1588,9 +1589,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		carriedWait := provider.ParseRetryAfter(retryHeaders, time.Now())
+		patience := gw.OverloadPatience
+		if patience == 0 {
+			patience = 10 * time.Second
+		}
 		isBusyRetryable := isPatienceBusyStatus(code, errCode, errMsg) || isPatienceBusyStatus(statusForPolicy, errCode, errMsg)
-		if isBusyRetryable {
-			busy529Seats[seat.AccountID] = true
+		if isBusyRetryable && (carriedWait == 0 || (patience > 0 && carriedWait < patience)) {
+			busy529Seats[seat.AccountID] = carriedWait
 		}
 
 		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
@@ -1617,11 +1623,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			// Bounded overload patience retry: when every seat in the pool failed with 529/overload
 			// before any output, wait briefly (default 1s, max 1 round within 10s budget) and re-walk
 			// overloaded seats without multiplying into multi-minute stalls under upstream retries.
-			if !nextOK && isBusyRetryable && r.Context().Err() == nil {
-				patience := gw.OverloadPatience
-				if patience == 0 {
-					patience = 10 * time.Second
-				}
+			if !nextOK && isBusyRetryable && len(busy529Seats) > 0 && r.Context().Err() == nil {
 				base := gw.OverloadRetryBase
 				if base <= 0 {
 					base = time.Second
@@ -1634,7 +1636,15 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 					if patienceDeadline.IsZero() {
 						patienceDeadline = time.Now().Add(patience)
 					}
-					wait := base << min(overloadRounds, 4)
+					minSeatWait := time.Duration(0)
+					firstWait := true
+					for _, sw := range busy529Seats {
+						if firstWait || sw < minSeatWait {
+							minSeatWait = sw
+							firstWait = false
+						}
+					}
+					wait := max(base<<min(overloadRounds, 4), minSeatWait)
 					if time.Now().Add(wait).Before(patienceDeadline) {
 						overloadRounds++
 						timer := time.NewTimer(wait)
@@ -1681,9 +1691,16 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				ErrorMessage:        errMsg,
 			})
 		}
-		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499)
-		// or when an intermediate proxy mangled the TLS stream before the upstream ever read the request.
-		if code != 499 && r.Context().Err() == nil && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
+		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499),
+		// when the prompt itself hit a policy/safeguards refusal, or when an intermediate proxy mangled the TLS stream.
+		reportStatus := func(ctx context.Context, accID, mdl string, st int) {
+			if gw.OnUpstreamStatusDetail != nil {
+				gw.OnUpstreamStatusDetail(ctx, accID, mdl, st, errCode, carriedWait)
+			} else if gw.OnUpstreamStatus != nil {
+				gw.OnUpstreamStatus(ctx, accID, mdl, st)
+			}
+		}
+		if code != 499 && r.Context().Err() == nil && !provider.IsPolicyRefusal(errCode, "", errMsg) && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
 			if plainForbiddenAlike {
 				if gw.OnUnforbid != nil {
 					for _, prevAccID := range plainForbiddenSeats {
@@ -1696,8 +1713,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				}
 				if gw.OnUpstreamForbidden != nil {
 					gw.OnUpstreamForbidden(acctCtx, seat.AccountID, meta.Model, fClass)
-				} else if gw.OnUpstreamStatus != nil {
-					gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
+				} else {
+					reportStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
 				}
 				if gw.OnAccountAlert != nil && (fClass == ForbiddenVerify || fClass == ForbiddenRestricted) {
 					alertCode := errCode
@@ -1710,8 +1727,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 					}
 					gw.OnAccountAlert(acctCtx, seat.AccountID, alertCode, errMsg)
 				}
-			} else if gw.OnUpstreamStatus != nil && ((statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400) {
-				gw.OnUpstreamStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
+			} else if (gw.OnUpstreamStatusDetail != nil || gw.OnUpstreamStatus != nil) && ((statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400) {
+				reportStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
 				if gw.OnAccountAlert != nil && statusForPolicy >= 200 && statusForPolicy < 300 {
 					gw.OnAccountAlert(acctCtx, seat.AccountID, "", "")
 				}
@@ -1739,6 +1756,21 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	for k, v := range retryHeaders {
 		w.Header().Set(k, v)
+	}
+	if lastCode == http.StatusTooManyRequests {
+		if secs, err := strconv.Atoi(strings.TrimSpace(retryHeaders["retry-after"])); err == nil && secs > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(lastCode)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"type":              "rate_limit_error",
+					"code":              "all_hives_unavailable",
+					"message":           "All eligible Hive Pods failed or were busy; please retry.",
+					"resets_in_seconds": secs,
+				},
+			})
+			return
+		}
 	}
 	writeErr(w, lastCode, "api_error", "all_hives_unavailable",
 		"All eligible Hive Pods failed or were busy; please retry.")
@@ -1820,6 +1852,9 @@ func pickAndAcquire(
 // isPatienceBusyStatus matches Magpie vendorOverloaded (529, or 5xx explicitly reporting overload)
 // so dead worker sockets / bare 503 dial errors fail fast while upstream overload triggers patience retries.
 func isPatienceBusyStatus(status int, errCode, errMsg string) bool {
+	if provider.IsPolicyRefusal(errCode, "", errMsg) {
+		return false
+	}
 	if status == 529 {
 		return true
 	}
@@ -1838,7 +1873,7 @@ func pickOverloadRetrySeatAndAcquire(
 	reqCtx scheduler.RequestContext,
 	strategy scheduler.Strategy,
 	tr *PodLoadTracker,
-	busySeats map[string]bool,
+	busySeats map[string]time.Duration,
 	exclude map[string]bool,
 ) (scheduler.Seat, func(), bool) {
 	if len(busySeats) == 0 {
@@ -1846,7 +1881,7 @@ func pickOverloadRetrySeatAndAcquire(
 	}
 	retrySeats := make([]scheduler.Seat, 0, len(busySeats))
 	for _, s := range seats {
-		if !busySeats[s.AccountID] || (exclude != nil && exclude[s.AccountID]) {
+		if _, ok := busySeats[s.AccountID]; !ok || (exclude != nil && exclude[s.AccountID]) {
 			continue
 		}
 		s.FamilyCooldowns = nil

@@ -28,7 +28,7 @@ func TestInteractiveStructuredOutput(t *testing.T) {
 	turn.resumeReady = func() error {
 		for _, args := range []string{`{"id":"bad"}`, `{"id":9007199254740993}`} {
 			rec := httptest.NewRecorder()
-			h.handleMCPCall(rec, httptest.NewRequest("POST", "/_internal/mcp-call?session_id=x", strings.NewReader(`{"name":"mcp__apiary_tools__StructuredOutput2","arguments":`+args+`}`)))
+			h.handleMCPCall(rec, httptest.NewRequest("POST", "/_internal/mcp-call?session_id=x", strings.NewReader(`{"name":"mcp__tools__StructuredOutput2","arguments":`+args+`}`)))
 			var reply struct{ IsError bool }
 			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &reply) != nil || reply.IsError != strings.Contains(args, "bad") {
 				t.Fatal(rec.Code, rec.Body.String())
@@ -86,7 +86,7 @@ func TestCheckpointSurvivesBusyAndCancelledTurn(t *testing.T) {
 	if err := os.WriteFile(path, []byte(confirmed), 0600); err != nil {
 		t.Fatal(err)
 	}
-	p.saveSnapshot(s)
+	p.saveSnapshot(s, false)
 	if live, snap := p.takeContinuation(key); live != s || snap != nil {
 		t.Fatal("live session not taken")
 	}
@@ -123,7 +123,7 @@ func TestToolFollowupQueuedBeforeDelivery(t *testing.T) {
 	}
 	defer f.Close()
 	s := &TUISession{ptmx: f}
-	if err := s.queueFollowup(t.Context(), "also summarize"); err != nil {
+	if err := s.queueFollowup(t.Context(), "also summarize", nil); err != nil {
 		t.Fatal(err)
 	}
 	finish(true)

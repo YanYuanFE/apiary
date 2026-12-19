@@ -224,7 +224,7 @@ sleep .18
 		}
 		h := NewWorkerHandler(Config{HomeDir: home, AgyBin: bin, StartWait: 2 * time.Second})
 		defer h.Close()
-		term, err := h.launchAgyTerminal("gemini-4-neon", "", "", nil)
+		term, err := h.launchAgyTerminal("gemini-4-neon", "", "", nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -571,7 +571,7 @@ func TestProgressBytesAndRetries(t *testing.T) {
 		step.PayloadBytes += 10000
 		next := now.Add(time.Duration(i) * 90 * time.Second)
 		progress.observe(step, next)
-		if progress.timeout(cfg, next) != nil {
+		if progress.timeout(cfg, next, time.Time{}) != nil {
 			t.Fatal("argument bytes were ignored")
 		}
 	}
@@ -871,10 +871,10 @@ func TestCompletedToolPrefixAndWorkerClose(t *testing.T) {
 	if b, err := os.ReadFile(sessionIndexPath(home)); err != nil || strings.Contains(string(b), "private_id") {
 		t.Fatal("persisted tool arguments", err)
 	}
-	if _, _, ok := c.checkoutPrefix(t.Context(), prefix(`"{\"private_id\":1}"`), home, time.Now()); ok {
+	if _, _, ok := c.checkoutPrefix(t.Context(), prefix(`"{\"private_id\":1}"`), home, time.Now(), false); ok {
 		t.Fatal("double-encoded object matched")
 	}
-	if got, _, ok := c.checkoutPrefix(t.Context(), prefix(`{"private_id":1}`), home, time.Now()); !ok || got != id {
+	if got, _, ok := c.checkoutPrefix(t.Context(), prefix(`{"private_id":1}`), home, time.Now(), false); !ok || got != id {
 		t.Fatal("lost equivalent tool history")
 	}
 	c.close()

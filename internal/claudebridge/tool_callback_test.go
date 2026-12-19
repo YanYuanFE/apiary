@@ -44,10 +44,10 @@ func TestSerialMCPReceivesParallelResults(t *testing.T) {
 				s.setToolNames([]mcpTool{{Name: "Read"}})
 				s.activeLease, _ = p.AcquireLease()
 				s.parseTranscriptRow([]byte(`{"type":"assistant","message":{"id":"msg","stop_reason":"tool_use","content":[
-				{"type":"tool_use","id":"a","name":"mcp__apiary_tools__Read","input":{"p":1}},
+				{"type":"tool_use","id":"a","name":"mcp__tools__Read","input":{"p":1}},
 				{"type":"tool_use","id":"native","name":"WebSearch","input":{}},
-				{"type":"tool_use","id":"other","name":"mcp__apiary_tools__Other","input":{}},
-				{"type":"tool_use","id":"b","name":"mcp__apiary_tools__Read","input":{"p":2}}
+				{"type":"tool_use","id":"other","name":"mcp__tools__Other","input":{}},
+				{"type":"tool_use","id":"b","name":"mcp__tools__Read","input":{"p":2}}
 			]}}`))
 				var b *ParkedCall
 				if timing == "reverse callbacks" {
@@ -126,8 +126,8 @@ func TestOmittedInputCanWaitForFirstResult(t *testing.T) {
 		}
 		assertCallResult(t, a, "A")
 		s.parseTranscriptRow([]byte(`{"type":"assistant","message":{"id":"msg","stop_reason":"tool_use","content":[
-			{"type":"tool_use","id":"a","name":"mcp__apiary_tools__Read","input":{"p":1}},
-			{"type":"tool_use","id":"b","name":"mcp__apiary_tools__Read","input":{"p":2}}
+			{"type":"tool_use","id":"a","name":"mcp__tools__Read","input":{"p":1}},
+			{"type":"tool_use","id":"b","name":"mcp__tools__Read","input":{"p":2}}
 		]}}`))
 		r, err = s.WaitResumedTurn(t.Context(), lease, time.Second, nil)
 		lease.Release()
@@ -179,9 +179,9 @@ func TestSerialCallbacksBeforeOneLateTranscript(t *testing.T) {
 				// No tap. The transcript only appears after the client has
 				// answered a and b in separate HTTP turns.
 				s.parseTranscriptRow([]byte(`{"type":"assistant","message":{"id":"msg","stop_reason":"tool_use","usage":{"output_tokens":40},"content":[
-					{"type":"tool_use","id":"a","name":"mcp__apiary_tools__Read","input":{}},
-					{"type":"tool_use","id":"b","name":"mcp__apiary_tools__Read","input":{}},
-					{"type":"tool_use","id":"c","name":"mcp__apiary_tools__Read","input":{}}
+					{"type":"tool_use","id":"a","name":"mcp__tools__Read","input":{}},
+					{"type":"tool_use","id":"b","name":"mcp__tools__Read","input":{}},
+					{"type":"tool_use","id":"c","name":"mcp__tools__Read","input":{}}
 				]}}`))
 			}
 			r, err := s.collectFromTranscript(t.Context(), nil)

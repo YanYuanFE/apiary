@@ -4,12 +4,13 @@ import "testing"
 
 func TestSanitizePasteTextNeutralizesTUIPrefixes(t *testing.T) {
 	cases := map[string]string{
-		"/login":         "\n/login",
-		"  !rm -rf /":    "\n!rm -rf /",
-		"#remember this": "\n#remember this",
-		"&bg task":       "\n&bg task",
-		"hello /x !y #z": "hello /x !y #z",
-		"\x03\x1b!cmd":   "\n!cmd",
+		"/login":             "[user message]\n/login",
+		"  !rm -rf /":        "[user message]\n!rm -rf /",
+		"#remember this":     "[user message]\n#remember this",
+		"&bg task":           "[user message]\n&bg task",
+		"hello /x !y #z":     "hello /x !y #z",
+		"\x03\x1b!cmd":       "[user message]\n!cmd",
+		"\u200b\ufeff/login": "[user message]\n/login",
 	}
 	for in, want := range cases {
 		if got := sanitizePasteText(in); got != want {

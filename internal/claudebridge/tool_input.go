@@ -113,10 +113,11 @@ func (t *toolInputTrace) batch(calls []ToolCallEvent, offered map[string]string,
 			continue
 		}
 		c := t.byID[id]
-		alias, client := strings.CutPrefix(c.Name, mcpPrefix)
-		if name := offered[alias]; client && name != "" && len(c.Arguments) > 0 {
-			c.Name = name
-			add(c)
+		if strings.HasPrefix(c.Name, mcpPrefix) && len(c.Arguments) > 0 {
+			if name, ok := resolveClientToolName(offered, c.Name); ok && name != "" {
+				c.Name = name
+				add(c)
+			}
 		}
 	}
 	for _, c := range calls {
@@ -150,7 +151,15 @@ func (s *TUISession) callbackName(id, alias string) (string, bool) {
 	s.mu.Unlock()
 	if ok {
 		expected := toolAlias(reserved.name)
-		return reserved.name, alias == expected || alias == mcpPrefix+expected
+		if alias == expected || alias == mcpPrefix+expected {
+			return reserved.name, true
+		}
+		if rest, hasMCP := strings.CutPrefix(reserved.name, "mcp__"); hasMCP && strings.Contains(rest, "__") {
+			if alias == rest || alias == mcpPrefix+rest {
+				return reserved.name, true
+			}
+		}
+		return reserved.name, false
 	}
 	return s.clientToolName(alias)
 }

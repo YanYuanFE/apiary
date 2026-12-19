@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -232,10 +233,24 @@ func (c *irCollector) responseObject(status string, output []map[string]any) map
 }
 
 func (c *irCollector) buildResponsesObject() map[string]any {
+	status, details := provider.ResponseStatus(c.stopReason)
+	if status == "incomplete" {
+		// Drop any open custom_tool_call whose JSON wrapper was truncated before closing (#10476).
+		kept := c.items[:0]
+		for _, i := range c.items {
+			if !i.done && i.kind == "custom_tool_call" && i.call != nil {
+				rawArgs := strings.TrimSpace(i.call.Args.String())
+				if rawArgs == "" || !json.Valid([]byte(rawArgs)) {
+					continue
+				}
+			}
+			kept = append(kept, i)
+		}
+		c.items = kept
+	}
 	for _, i := range c.items {
 		c.endItem(i)
 	}
-	status, details := provider.ResponseStatus(c.stopReason)
 	if status == "completed" {
 		c.releaseMessage("final_answer")
 	} else {

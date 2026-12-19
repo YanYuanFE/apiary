@@ -21,20 +21,26 @@ type turnProgress struct {
 	bytes, pulsed, text, thought int
 }
 
-func (p *turnProgress) observe(step *LiveStep, now time.Time) {
+func (p *turnProgress) observe(step *LiveStep, now time.Time) bool {
 	if step.PayloadBytes > p.bytes || len(step.Text) > p.text || len(step.Thinking) > p.thought {
 		p.at = now
 		p.bytes = max(step.PayloadBytes, p.bytes)
 		p.text = max(len(step.Text), p.text)
 		p.thought = max(len(step.Thinking), p.thought)
+		return true
 	}
+	return false
 }
-func (p *turnProgress) timeout(cfg Config, now time.Time) *agyScreenError {
+func (p *turnProgress) timeout(cfg Config, now, drawnAt time.Time) *agyScreenError {
 	limit, what, code := cfg.IdleTimeout, "progress", "agy_idle_timeout"
+	since := p.at
 	if p.text+p.thought > 0 {
 		limit, what, code = cfg.StreamIdleTimeout, "stream progress", "agy_stream_idle_timeout"
+		if drawnAt.After(since) {
+			since = drawnAt
+		}
 	}
-	if now.Sub(p.at) < limit {
+	if now.Sub(since) < limit {
 		return nil
 	}
 	return &agyScreenError{Status: 504, ErrType: "api_error", ErrCode: code, Message: fmt.Sprintf("agy timed out waiting for %s after %s", what, limit)}
@@ -55,7 +61,9 @@ func (p *parkedAgyTurn) screen() string {
 // Take these cursors before sending any input, including a tool result.
 // A previously visible warning or a previous step's 429 must stay behind it.
 func (p *parkedAgyTurn) markStart(home string) {
-	p.warningBefore = extractAgyWarningNotice(p.screen())
+	screen := p.screen()
+	p.warningBefore = extractAgyWarningNotice(screen)
+	p.warningTailBefore, _, _ = extractAgyWarningTail(screen)
 	p.transcriptOffset = 0
 	if info, err := os.Stat(transcriptFile(home, p.dbPath)); err == nil {
 		p.transcriptOffset = info.Size()
@@ -64,10 +72,19 @@ func (p *parkedAgyTurn) markStart(home string) {
 	p.transcriptUpdated = time.Time{}
 	p.transcriptStat = time.Time{}
 	if p.term != nil {
+		p.term.clearRetrying()
 		p.logOffsets = snapshotAgyLogOffsets(home, p.workDir, p.term.logsBefore)
 	}
 	p.lastLogRead = time.Time{}
 	p.eligibility = eligibilityCheck{}
+}
+
+func retryLogPollInterval() time.Duration {
+	d := agyDuration("AGY_TUI_RETRY_LOG_POLL_MS", time.Second)
+	if d < 50*time.Millisecond {
+		return 50 * time.Millisecond
+	}
+	return d
 }
 
 func (p *parkedAgyTurn) failure(home, screen string, ending bool) *agyScreenError {
@@ -85,15 +102,43 @@ func (p *parkedAgyTurn) failure(home, screen string, ending bool) *agyScreenErro
 	if notice != nil && (!pending || ending) {
 		return notice
 	}
-	if p.term == nil || (!ending && time.Since(p.lastLogRead) < time.Second && warning == "") {
+
+	// agy 1.6.0 unrecognized ⚠ notice carrying an Error ID: fall back to the turn log
+	// to check whether it was caused by a quota/rate-limit error (agy-tui 0.1.90).
+	var fallbackWarn, fallbackTail string
+	if warning == "" {
+		firstLine, tail, hasID := extractAgyWarningTail(screen)
+		if firstLine != p.warningTailBefore {
+			p.warningTailBefore = ""
+			if hasID && firstLine != "" {
+				fallbackWarn = firstLine
+				fallbackTail = tail
+			}
+		}
+	}
+
+	if p.term == nil || (!ending && time.Since(p.lastLogRead) < retryLogPollInterval() && warning == "" && fallbackWarn == "") {
 		return nil
 	}
 	p.lastLogRead = time.Now()
 	logs := readAgyLogDelta(home, p.workDir, p.term.logsBefore, p.logOffsets)
-	if warning != "" && agyLogQuotaRe.MatchString(logs[max(0, len(logs)-16384):]) {
-		return &agyScreenError{Status: 429, ErrType: "rate_limit_error", ErrCode: "agy_quota_reached", Message: "Antigravity quota or rate limit reached: " + strings.TrimSpace(strings.TrimPrefix(warning, "⚠")), RetryAfterSeconds: parseAgyResetSeconds(warning + "\n" + logs)}
+	logTail := logs[max(0, len(logs)-16384):]
+	if warn := firstNonEmpty(warning, fallbackWarn); warn != "" && agyLogQuotaRe.MatchString(logTail) {
+		said := strings.TrimSpace(strings.TrimPrefix(warn, "⚠"))
+		resetText := warn + "\n" + logs
+		if fallbackTail != "" {
+			resetText = fallbackTail + "\n" + logs
+		}
+		return &agyScreenError{
+			Status:            429,
+			ErrType:           "rate_limit_error",
+			ErrCode:           "agy_quota_reached",
+			Message:           agyQuotaWhy("Antigravity quota or rate limit reached: "+said, resetText),
+			RetryAfterSeconds: parseAgyResetSeconds(resetText),
+		}
 	}
-	if se := detectAgyRetryRateLimit(logs); se != nil {
+	_, retrying := p.term.drawState()
+	if se := detectAgyRetryRateLimit(logs, retrying); se != nil {
 		return se
 	}
 	if se := detectAgyStartupRefusal(logs); se != nil && (ending || !pending && se.ErrCode != "agy_not_eligible") {
@@ -133,6 +178,9 @@ func (p *parkedAgyTurn) transcriptAnswer(home, screen string, progress *turnProg
 		p.transcriptStat = info.ModTime()
 		p.transcriptUpdated = now
 		progress.at = now
+		if p.term != nil {
+			p.term.clearRetrying()
+		}
 	}
 	ready := strings.Contains(screen, readyMarker) && !strings.Contains(screen, busyMarker)
 	if !ready && now.Sub(p.transcriptUpdated) < agyDuration("AGY_TUI_STILL_MS", 10*time.Second) {

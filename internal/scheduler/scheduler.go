@@ -76,6 +76,11 @@ func (s Seat) IsFamilyBlocked(family string, now time.Time) bool {
 		if until, ok := s.FamilyCooldowns[family]; ok && until.After(now) {
 			return true
 		}
+		if resolved := s.resolvePool(family); resolved != family {
+			if until, ok := s.FamilyCooldowns[resolved]; ok && until.After(now) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -152,9 +157,24 @@ func (s Seat) Eligible(req RequestContext) bool {
 	return true
 }
 
+// resolvePool maps a requested pool onto an account's reported quota buckets.
+// For Agy accounts without a dedicated "Gemini 4 Argon" bucket (e.g. Google AI Ultra
+// where Argon shares the Gemini pool), fall back to "Gemini" (matching agy-tui 0.1.95).
+func (s Seat) resolvePool(pool string) string {
+	if pool == "Gemini 4 Argon" && len(s.PoolQuotas) > 0 {
+		if _, hasArgon := s.PoolQuotas[pool]; !hasArgon {
+			if _, hasGemini := s.PoolQuotas["Gemini"]; hasGemini {
+				return "Gemini"
+			}
+		}
+	}
+	return pool
+}
+
 // ForPool returns a copy with model-specific utilization for ranking.
 func (s Seat) ForPool(pool string) Seat {
 	if len(s.PoolQuotas) > 0 && pool != "" {
+		pool = s.resolvePool(pool)
 		q := s.PoolQuotas[pool]
 		s.Quota5hUsedPct, s.Quota7dUsedPct = q.Used5h, q.Used7d
 		s.Reset5hAt, s.Reset7dAt = q.Reset5h, q.Reset7d
@@ -163,8 +183,13 @@ func (s Seat) ForPool(pool string) Seat {
 }
 
 func (s Seat) quotaExhausted(pool string, now time.Time) bool {
-	if pool != "" && s.ExhaustedPools[pool].After(now) {
-		return true
+	if pool != "" {
+		if s.ExhaustedPools[pool].After(now) {
+			return true
+		}
+		if resolved := s.resolvePool(pool); resolved != pool && s.ExhaustedPools[resolved].After(now) {
+			return true
+		}
 	}
 	s = s.ForPool(pool)
 	return !s.ExtraUsageEnabled && (quotaWindowExhausted(s.Quota5hUsedPct, s.Reset5hAt, now) || quotaWindowExhausted(s.Quota7dUsedPct, s.Reset7dAt, now))

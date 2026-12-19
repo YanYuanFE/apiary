@@ -89,6 +89,7 @@ func (s *agyMCPServer) clientName(name string) string {
 }
 
 func (s *agyMCPServer) restoreArgs(name, args string, raw map[string]any) string {
+	args = restoreSlashCommandsJSON(args)
 	if s == nil {
 		return args
 	}
@@ -106,7 +107,7 @@ func (s *agyMCPServer) restoreArgs(name, args string, raw map[string]any) string
 				continue
 			}
 			if v, _ := raw[key].(string); strings.TrimSpace(v) != "" {
-				obj[key] = v
+				obj[key] = restoreSlashCommandsString(v)
 			} else if name == "run_command" {
 				obj[key] = "Run command"
 			} else {
@@ -114,7 +115,8 @@ func (s *agyMCPServer) restoreArgs(name, args string, raw map[string]any) string
 			}
 		} else if _, ok := obj[key]; !ok {
 			if v, ok := raw[key]; ok {
-				obj[key] = v
+				restored, _ := restoreSlashCommandsValue(v)
+				obj[key] = restored
 			}
 		}
 	}
@@ -144,6 +146,17 @@ func (s *agyMCPServer) matchCalls(batch []transcriptCall, calls []*agyPendingCal
 	return matched, rest, true
 }
 
+func filterClientBatchCalls(calls []transcriptCall) []transcriptCall {
+	out := make([]transcriptCall, 0, len(calls))
+	for _, tc := range calls {
+		if tc.Name == "read_file" || tc.Name == "view_file" {
+			continue
+		}
+		out = append(out, tc)
+	}
+	return out
+}
+
 // Only a completed planner row proves that several callbacks belong to
 // the same model step. Late/serial callbacks retain the row's original args.
 func (p *parkedAgyTurn) collectCalls(ctx context.Context, home string, resolve func() string, first *agyPendingCall, limit int) []*agyPendingCall {
@@ -158,7 +171,7 @@ func (p *parkedAgyTurn) collectCalls(ctx context.Context, home string, resolve f
 		row := lastPlanner(home, resolve(), 0, false)
 		if row != nil && row.Index != nil && len(row.Calls) > 0 {
 			idx := *row.Index
-			batch := row.Calls
+			batch := filterClientBatchCalls(row.Calls)
 			if p.batchKnown && idx == p.batchStep {
 				batch = p.remaining
 			} else if idx <= p.stepBase || p.batchKnown && idx < p.batchStep {

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,11 +11,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,6 +59,83 @@ type StagedBinary struct {
 	SizeBytes     int64  `json:"size_bytes"`
 	ModifiedAt    string `json:"modified_at"`
 	Active        bool   `json:"active"`
+	TapSupported  *bool  `json:"tap_supported,omitempty"`
+}
+
+type preloadCacheKey struct {
+	path    string
+	size    int64
+	modUnix int64
+}
+
+type preloadCacheVal struct {
+	loads bool
+	known bool
+}
+
+var (
+	preloadCacheMu sync.Mutex
+	preloadCache   = map[preloadCacheKey]preloadCacheVal{}
+)
+
+// ProbePreload checks whether a Claude Code binary honors BUN_OPTIONS=--preload=<script>,
+// which is required by tap.js for real-time SSE streaming, passive quota headers, and effort
+// overrides (Claude Code 2.1.339+ can ignore BUN_OPTIONS, matching Magpie fe2032dc5).
+// Results are cached by (path, size, mtime) so repeated lookups never spawn subprocesses.
+// Returns (loads, known); known is false when the binary could not be executed on this host.
+func ProbePreload(binPath string) (loads, known bool) {
+	if strings.TrimSpace(binPath) == "" {
+		return false, false
+	}
+	var cacheKey preloadCacheKey
+	if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
+		cacheKey = preloadCacheKey{path: binPath, size: st.Size(), modUnix: st.ModTime().UnixNano()}
+		preloadCacheMu.Lock()
+		if cached, ok := preloadCache[cacheKey]; ok {
+			preloadCacheMu.Unlock()
+			return cached.loads, cached.known
+		}
+		preloadCacheMu.Unlock()
+	}
+	dir, err := os.MkdirTemp("", "claude-preload-*")
+	if err != nil {
+		return false, false
+	}
+	defer os.RemoveAll(dir)
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	nonce := "preload-ok-" + hex.EncodeToString(b[:])
+	probeJS := filepath.Join(dir, "probe.js")
+	if err := os.WriteFile(probeJS, []byte(fmt.Sprintf("console.log(%q);\n", nonce)), 0o600); err != nil {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	cmd.Dir = dir
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, "BUN_OPTIONS") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "BUN_OPTIONS=--preload="+probeJS)
+	out, err := cmd.CombinedOutput()
+	if strings.Contains(string(out), nonce) {
+		loads, known = true, true
+	} else if err != nil {
+		loads, known = false, false
+	} else {
+		loads, known = false, true
+	}
+	if cacheKey.path != "" {
+		preloadCacheMu.Lock()
+		preloadCache[cacheKey] = preloadCacheVal{loads: loads, known: known}
+		preloadCacheMu.Unlock()
+	}
+	return loads, known
 }
 
 // Manager downloads, SHA-256 verifies, and stages official CLI binaries under a parent directory
@@ -167,7 +247,7 @@ func (m *Manager) StageVersion(ctx context.Context, version, abi string) (*Stage
 		return nil, err
 	}
 
-	return &StagedBinary{
+	res := &StagedBinary{
 		Tool:          "claude",
 		Version:       version,
 		ABI:           abi,
@@ -176,7 +256,17 @@ func (m *Manager) StageVersion(ctx context.Context, version, abi string) (*Stage
 		ContainerPath: ContainerBinaryPath(version),
 		SizeBytes:     n,
 		ModifiedAt:    time.Now().UTC().Format(time.RFC3339),
-	}, nil
+	}
+	hostArch := goruntime.GOARCH
+	if hostArch == "amd64" {
+		hostArch = "x64"
+	}
+	if abi == goruntime.GOOS+"-"+hostArch {
+		if loads, known := ProbePreload(destPath); known {
+			res.TapSupported = &loads
+		}
+	}
+	return res, nil
 }
 
 // RootDir returns the host root directory holding staged runtime versions.

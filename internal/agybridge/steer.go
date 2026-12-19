@@ -85,10 +85,25 @@ func extractTrailingToolResults(req chatReq) []agyIncomingToolResult {
 			return nil
 		}
 		blocks, ok := resultBlocks(m.Content)
+		for bi := range blocks {
+			if blocks[bi].Image == nil && blocks[bi].Text != "" {
+				blocks[bi].Text = cloakAgyUser(blocks[bi].Text)
+			}
+		}
 		if i == end-1 {
 			for _, note := range req.Messages[end:] {
 				parts, valid := resultBlocks(note.Content)
 				ok = ok && valid
+				role := strings.ToLower(strings.TrimSpace(note.Role))
+				for pi := range parts {
+					if parts[pi].Image == nil && parts[pi].Text != "" {
+						if role == "system" || role == "developer" {
+							parts[pi].Text = cloakAgyOutgoing(parts[pi].Text)
+						} else {
+							parts[pi].Text = cloakAgyUser(parts[pi].Text)
+						}
+					}
+				}
 				blocks = append(blocks, toolBlock{Text: "[" + strings.ToUpper(note.Role[:1]) + note.Role[1:] + " message after the tool result]"})
 				blocks = append(blocks, parts...)
 			}
@@ -310,8 +325,8 @@ func (p *parkedAgyTurn) steer(ctx context.Context, part steerPart) bool {
 	if !p.waitScreen(ctx, keyWait, func(s string) bool { return busy(s) || strings.Contains(s, readyMarker) }) || !busy(p.screen()) || !p.attach(ctx, part.media) {
 		return false
 	}
-	for i, piece := range steerMessages(part.text) {
-		safe := sanitizePaste(piece)
+	for i, piece := range steerMessages(cloakAgyUser(part.text)) {
+		safe := sanitizePaste(defuseSlashCommands(piece))
 		if safe == "" {
 			safe = "."
 		}

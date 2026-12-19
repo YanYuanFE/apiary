@@ -20,8 +20,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/creack/pty"
 )
 
@@ -120,6 +122,8 @@ type TUISession struct {
 	turnsSent                             int
 	busyTurns                             int
 	acceptingTools                        bool
+	refuseTools                           bool
+	refuseReason                          string
 	toolNames                             map[string]string
 	structured                            *structuredOutput
 	nextTurn                              turnKey
@@ -182,7 +186,7 @@ func WriteMCPConfig(cwd, mcpHelperBin, callbackURL string, tools []mcpTool) (mcp
 	readyPath = filepath.Join(cwd, "mcp.ready")
 	mcpCfg := map[string]any{
 		"mcpServers": map[string]any{
-			"apiary_tools": map[string]any{
+			"tools": map[string]any{
 				"command": mcpHelperBin,
 				"args":    []string{cbFile, toolsFile, readyPath},
 			},
@@ -205,7 +209,7 @@ func StartTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 }
 
 func startTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model string, tools []mcpTool, snap *transcriptSnapshot, webSearch bool) (*TUISession, error) {
-	cwd, err := os.MkdirTemp("", "apiary-tui-*")
+	cwd, err := os.MkdirTemp("", "claude-run-*")
 	if err != nil {
 		return nil, err
 	}
@@ -271,8 +275,8 @@ func startTUISession(claudeBin, mcpHelperBin, callbackBase, sessionID, model str
 	env := append(cleanTUIEnv(), "TERM=xterm-256color")
 	if tapScriptPath != "" && tapLogPath != "" {
 		env = append(env,
-			"APIARY_CLAUDE_TAP="+tapLogPath,
-			"APIARY_CLAUDE_GUARD="+guardPath,
+			"CLAUDE_TUI_TAP="+tapLogPath,
+			"CLAUDE_TUI_GUARD="+guardPath,
 			"BUN_OPTIONS=--preload="+tapScriptPath,
 		)
 	}
@@ -338,12 +342,14 @@ func cleanTUIEnv() []string {
 		switch {
 		case k == "CLAUDECODE", k == "CLAUDE_CODE_ENTRYPOINT", k == "CLAUDE_CODE_CHILD_SESSION",
 			k == "CLAUDE_CODE_SESSION_ID", k == "CLAUDE_CODE_SESSION_ATTENDED", k == "CLAUDE_CODE_EXECPATH",
-			k == "CLAUDE_PID", k == "CLAUDE_CODE_OAUTH_TOKEN", k == "TERM", k == "COLUMNS", k == "LINES",
+			k == "CLAUDE_PID", k == "CLAUDE_CODE_OAUTH_TOKEN", k == "CLAUDE_CODE_DISABLE_ARTIFACT",
+			k == "TERM", k == "COLUMNS", k == "LINES",
 			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"):
 			continue
 		}
 		env = append(env, e)
 	}
+	env = append(env, "CLAUDE_CODE_DISABLE_ARTIFACT=1")
 	if tok := readConfigDirSetupToken(claudeConfigDirFromEnv()); tok != "" {
 		env = append(env, "CLAUDE_CODE_OAUTH_TOKEN="+tok)
 	}
@@ -578,21 +584,27 @@ func (s *TUISession) parseTranscriptRow(raw []byte) {
 				}
 			}
 		}
+		var reason string
+		_ = json.Unmarshal(m.Stop, &reason)
 		if r.IsAPIError || m.Model == "<synthetic>" {
+			msgText := text.String()
 			status := r.APIStatus
 			if status == 0 {
-				status = inferUpstreamStatusFromText(text.String())
+				if provider.IsAnthropicSafeguards(msgText) || provider.IsAnthropicContentFilter(msgText) || reason == "refusal" {
+					status = http.StatusBadRequest
+				} else {
+					status = inferUpstreamStatusFromText(msgText)
+				}
 			}
 			s.txEventCh <- transcriptEvent{
-				kind:      "error",
-				errText:   text.String(),
-				errStatus: status,
+				kind:       "error",
+				errText:    msgText,
+				errStatus:  status,
+				stopReason: reason,
 			}
 			return
 		}
 		hasUsage := m.Usage.InputTokens > 0 || m.Usage.OutputTokens > 0 || m.Usage.CacheCreationTokens > 0 || m.Usage.CacheReadTokens > 0
-		var reason string
-		_ = json.Unmarshal(m.Stop, &reason)
 		if len(tools) > 0 || len(blocks) > 0 || hasUsage || reason != "" {
 			s.txEventCh <- transcriptEvent{
 				kind: "text", tools: tools,
@@ -608,21 +620,23 @@ func (s *TUISession) parseTranscriptRow(raw []byte) {
 	}
 }
 
+const tuiUserMark = "[user message]\n"
+
 // sanitizePasteText strips terminal control bytes and neutralizes leading slash commands
-// so untrusted prompts cannot trigger `/login`, `/config`, `/mcp`, or Ctrl-C inside the TUI.
+// so untrusted prompts cannot trigger `/login`, `/config`, `/mcp`, or Ctrl-C inside the TUI
+// (matching Magpie 299d45cb4: mark leading /!#& with "[user message]\n" because Claude Code
+// 2.1.346 trims leading newlines).
 func sanitizePasteText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f) {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && !unicode.Is(unicode.Cf, r)) {
 			b.WriteRune(r)
 		}
 	}
 	out := strings.TrimSpace(b.String())
-	// Match Magpie claudetui/tui.go: `/`, `!`, `#`, `&` are TUI command/mode prefixes;
-	// neutralize with a leading newline (leading space gets trimmed by Claude Code's input box).
-	if strings.HasPrefix(out, "/") || strings.HasPrefix(out, "!") || strings.HasPrefix(out, "#") || strings.HasPrefix(out, "&") {
-		out = "\n" + out
+	if out != "" && strings.ContainsRune("/!#&", rune(out[0])) {
+		out = tuiUserMark + out
 	}
 	return out
 }
@@ -849,7 +863,7 @@ func stageTurnImages(images []ImageInput) (dir string, paths []string, err error
 	if len(images) == 0 {
 		return "", nil, nil
 	}
-	dir, err = os.MkdirTemp("", "apiary-images-*")
+	dir, err = os.MkdirTemp("", "claude-images-*")
 	if err != nil {
 		return "", nil, err
 	}
@@ -1054,20 +1068,48 @@ func (s *TUISession) pasteText(ctx context.Context, cleanPrompt string, afterIma
 
 // Called under turnMu while the tool callbacks are still parked. A PTY
 // exposes the queued indicator on screen, without a structured queue ack.
-func (s *TUISession) queueFollowup(ctx context.Context, text string) error {
+func (s *TUISession) queueFollowup(ctx context.Context, text string, images []ImageInput) error {
 	text = sanitizePasteText(text)
-	if text == "" {
+	if text == "" && len(images) == 0 {
 		return nil
 	}
+	var imgDir string
+	var imgPaths []string
+	if len(images) > 0 {
+		var err error
+		imgDir, imgPaths, err = stageTurnImages(images)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(imgDir)
+	}
 	if !s.IsRealClaude {
-		_, err := io.WriteString(s.ptmx, strings.ReplaceAll(text, "\n", " ")+"\r")
+		var lineBuf strings.Builder
+		for _, p := range imgPaths {
+			lineBuf.WriteString("[image:" + filepath.Base(p) + "] ")
+		}
+		lineBuf.WriteString(strings.ReplaceAll(text, "\n", " "))
+		lineBuf.WriteByte('\r')
+		_, err := io.WriteString(s.ptmx, lineBuf.String())
 		return err
 	}
 	s.screenMu.Lock()
 	mark := len(s.screenBuf)
 	s.screenMu.Unlock()
-	if err := s.pasteText(ctx, text, false); err != nil {
-		return err
+	for _, p := range imgPaths {
+		if err := s.pasteImagePathToTUI(ctx, p); err != nil {
+			return err
+		}
+	}
+	if text != "" {
+		if err := s.pasteText(ctx, text, len(imgPaths) > 0); err != nil {
+			return err
+		}
+	} else {
+		time.Sleep(150 * time.Millisecond)
+		if _, err := io.WriteString(s.ptmx, "\r"); err != nil {
+			return fmt.Errorf("submit enter to pty: %w", err)
+		}
 	}
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
@@ -1530,6 +1572,9 @@ func (t *turnTrace) applyTap(ev tapEvent) {
 func (t *turnTrace) applyTranscript(tx transcriptEvent) {
 	if tx.kind == "error" {
 		t.result.APIStatus, t.result.APIError = tx.errStatus, tx.errText
+		if tx.stopReason != "" {
+			t.result.StopReason = tx.stopReason
+		}
 		return
 	}
 	if tx.kind != "text" {
@@ -1877,7 +1922,8 @@ func (s *TUISession) Close() {
 	_ = os.RemoveAll(s.Cwd)
 	if s.TranscriptPath != "" {
 		projDir := filepath.Dir(s.TranscriptPath)
-		if strings.Contains(filepath.Base(projDir), "apiary-tui-") {
+		base := filepath.Base(projDir)
+		if strings.Contains(base, "claude-run-") || strings.Contains(base, "apiary-tui-") {
 			_ = os.RemoveAll(projDir)
 		}
 	}
@@ -1887,13 +1933,13 @@ func (s *TUISession) Close() {
 	}
 }
 
-// SweepStaleProjectDirs cleans up orphaned `apiary-tui-*` transcript directories from prior worker crashes.
+// SweepStaleProjectDirs cleans up orphaned `claude-run-*` / legacy `apiary-tui-*` transcript directories from prior worker crashes.
 func SweepStaleProjectDirs() {
 	projectsRoot := filepath.Join(claudeConfigDirFromEnv(), "projects")
 	entries, err := os.ReadDir(projectsRoot)
 	if err == nil {
 		for _, e := range entries {
-			if e.IsDir() && strings.Contains(e.Name(), "apiary-tui-") {
+			if e.IsDir() && (strings.Contains(e.Name(), "claude-run-") || strings.Contains(e.Name(), "apiary-tui-")) {
 				_ = os.RemoveAll(filepath.Join(projectsRoot, e.Name()))
 			}
 		}
@@ -1901,7 +1947,8 @@ func SweepStaleProjectDirs() {
 	tmpEntries, err := os.ReadDir(os.TempDir())
 	if err == nil {
 		for _, e := range tmpEntries {
-			if e.IsDir() && (strings.HasPrefix(e.Name(), "apiary-tui-") || strings.HasPrefix(e.Name(), "apiary-images-")) {
+			if e.IsDir() && (strings.HasPrefix(e.Name(), "claude-run-") || strings.HasPrefix(e.Name(), "claude-images-") ||
+				strings.HasPrefix(e.Name(), "apiary-tui-") || strings.HasPrefix(e.Name(), "apiary-images-")) {
 				_ = os.RemoveAll(filepath.Join(os.TempDir(), e.Name()))
 			}
 		}

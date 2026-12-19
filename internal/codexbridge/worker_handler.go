@@ -339,7 +339,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			progress.observeEnvelope(errBody)
 			progress.writeHeaders(w)
 		}
-		if provider.IsPolicyError(failure.Code) || provider.IsPolicyError(failure.Type) {
+		if provider.IsPolicyRefusal(failure.Code, failure.Type, failure.Message) {
 			resp.StatusCode = http.StatusBadRequest
 		} else if resp.StatusCode == http.StatusUnauthorized && !refreshed && !progress.started {
 			refreshed, forceRefresh = true, true
@@ -355,7 +355,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 				continue
 			}
 		}
-		for k, v := range provider.ResponseErrorHeaders(resp.Header) {
+		for k, v := range provider.ResponseErrorHeaders(provider.WithCarriedWait(resp.Header, errBody)) {
 			w.Header().Set(k, v)
 		}
 		w.Header().Set("Content-Type", "application/json")

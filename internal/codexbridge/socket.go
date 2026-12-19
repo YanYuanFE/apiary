@@ -247,7 +247,7 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 			continue
 		case "error":
 			e := provider.DecodeStreamError(frame)
-			if provider.IsPolicyError(e.Code) || provider.IsPolicyError(e.Type) {
+			if provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
 				stream.Close()
 				headers.Set("Content-Type", "application/json")
 				return &http.Response{StatusCode: http.StatusBadRequest, Header: headers, Body: io.NopCloser(bytes.NewReader(frame))}, nil
@@ -258,9 +258,10 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 			if (reused || e.Code == "websocket_connection_limit_reached" || e.Code == "previous_response_not_found") && !provider.ResponseStarted(frame) {
 				return failed(nil)
 			}
+			ev.addHeaders(headers)
 			if status := ev.errorStatus(); status != 0 {
 				stream.Close()
-				ev.addHeaders(headers)
+				headers = provider.WithCarriedWait(headers, frame)
 				headers.Set("Content-Type", "application/json")
 				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(bytes.NewReader(frame))}, nil
 			}

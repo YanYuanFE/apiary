@@ -6,11 +6,101 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/apiary-dev/apiary/internal/provider"
 )
+
+var agyTierPlans = map[string]string{
+	"g1-ultra-tier":      "Google AI Ultra",
+	"g1-ultra-lite-tier": "Google AI Ultra",
+	"g1-pro-tier":        "Google AI Pro",
+}
+
+func agyTierNameOf(name string) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(name)), " ")
+	runes := []rune(collapsed)
+	if len(runes) > 80 {
+		return string(runes[:80])
+	}
+	return collapsed
+}
+
+// agyTierPlan mirrors Magpie agy-tui 0.1.82 tierPlan(tier, name).
+func agyTierPlan(tier, name string) string {
+	tier = strings.TrimSpace(tier)
+	if tier == "" {
+		return ""
+	}
+	given := agyTierNameOf(name)
+	if plan, ok := agyTierPlans[tier]; ok {
+		if given != "" && strings.HasPrefix(given, plan) {
+			rest := given[len(plan):]
+			if rest == "" {
+				return plan
+			}
+			r, _ := utf8.DecodeRuneInString(rest)
+			if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+				return given
+			}
+		}
+		return plan
+	}
+	return given
+}
+
+func servedIneligibleNote(plan string) string {
+	if strings.TrimSpace(plan) == "" {
+		return ""
+	}
+	return "agy acp reports an active tier (" + plan + ") for this account, but agy usage still reports it as ineligible for Antigravity."
+}
+
+type agyModelsDiskCache struct {
+	FetchedAt time.Time              `json:"fetched_at,omitempty"`
+	Tier      string                 `json:"tier,omitempty"`
+	TierName  string                 `json:"tier_name,omitempty"`
+	Models    []provider.ModelOption `json:"models,omitempty"`
+}
+
+func agyModelsCachePath(home string) string {
+	if strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".apiary-agy-models.json")
+}
+
+func readAgyModelsCache(home string) agyModelsDiskCache {
+	path := agyModelsCachePath(home)
+	if path == "" {
+		return agyModelsDiskCache{}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return agyModelsDiskCache{}
+	}
+	var c agyModelsDiskCache
+	if json.Unmarshal(b, &c) != nil {
+		return agyModelsDiskCache{}
+	}
+	return c
+}
+
+func writeAgyModelsCache(home string, c agyModelsDiskCache) {
+	path := agyModelsCachePath(home)
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return
+	}
+	_ = writePrivateFile(path, b)
+}
 
 type acpOption struct {
 	ID, Category, Value, Name, ModelID string
@@ -19,7 +109,12 @@ type acpOption struct {
 
 type acpSession struct {
 	Meta struct {
-		Antigravity struct{ Tier struct{ ID string } }
+		Antigravity struct {
+			Tier struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"tier"`
+		} `json:"antigravity"`
 	} `json:"_meta"`
 	ConfigOptions []acpOption
 	Models        struct{ AvailableModels []acpOption }
@@ -62,11 +157,21 @@ func (session acpSession) offered() (out []provider.ModelOption) {
 // Some paid accounts also have an ineligible free tier. Only an ACP
 // session with a serving tier and actual model choices can override that refusal.
 func acpModels(ctx context.Context, bin string, env []string) []provider.ModelOption {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	models, _, _ := probeAcpSession(ctx, bin, env, 15*time.Second)
+	return models
+}
+
+// probeAcpSession launches a short-lived `agy acp` session to extract both offered models
+// and _meta.antigravity.tier ({id, name}), matching Magpie agy-tui 0.1.82 probeAcpSession.
+func probeAcpSession(ctx context.Context, bin string, env []string, timeout time.Duration) ([]provider.ModelOption, string, string) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "apiary-agy-models-*")
 	if err != nil {
-		return nil
+		return nil, "", ""
 	}
 	defer os.RemoveAll(dir)
 	cmd := exec.CommandContext(ctx, bin, "acp")
@@ -74,15 +179,15 @@ func acpModels(ctx context.Context, bin string, env []string) []provider.ModelOp
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil
+		return nil, "", ""
 	}
 	defer stdin.Close()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil
+		return nil, "", ""
 	}
 	if cmd.Start() != nil {
-		return nil
+		return nil, "", ""
 	}
 	defer func() { cancel(); _ = cmd.Wait() }()
 	// Close the pipe on timeout even if a helper inherited the write end.
@@ -116,11 +221,11 @@ func acpModels(ctx context.Context, bin string, env []string) []provider.ModelOp
 	}
 	params := map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "agy-tui", "version": "1"}, "clientCapabilities": map[string]any{"terminal": false, "fs": map[string]bool{"readTextFile": false, "writeTextFile": false}}}
 	if !rpc(1, "initialize", params, &init) {
-		return nil
+		return nil, "", ""
 	}
 	var session acpSession
 	if !rpc(2, "session/new", map[string]any{"cwd": dir, "mcpServers": []any{}}, &session) {
-		return nil
+		return nil, "", ""
 	}
 	caps := init.AgentCapabilities
 	if session.SessionID != "" && (caps.Session.Close != nil && caps.Session.Close != false || caps.Legacy.Close != nil && caps.Legacy.Close != false) {
@@ -128,5 +233,7 @@ func acpModels(ctx context.Context, bin string, env []string) []provider.ModelOp
 		defer timer.Stop()
 		rpc(3, "session/close", map[string]string{"sessionId": session.SessionID}, new(any))
 	}
-	return session.offered()
+	tier := strings.TrimSpace(session.Meta.Antigravity.Tier.ID)
+	tierName := agyTierNameOf(session.Meta.Antigravity.Tier.Name)
+	return session.offered(), tier, tierName
 }

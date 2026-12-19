@@ -1,7 +1,11 @@
 package agybridge
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -9,14 +13,20 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
 	agyMB               = 1024 * 1024
 	agyMaxImageBytes    = 10 * agyMB
 	agyMaxVideoBytes    = 50 * agyMB
+	agyPDFType          = "application/pdf"
+	agyMaxPDFBytes      = 20 * agyMB
+	agyMaxPDFCount      = 10
 	agyPasteLines       = 20
 	agyMediaSupportedTx = "agy's prompt attaches images (PNG, JPEG, GIF, WebP, BMP, TIFF, SVG) and videos (MP4, MOV, WebM, AVI) only"
+	agyOlderPDFNote     = "[an earlier PDF, not attached again]"
+	agyCurrentPDFNote   = "[an attached PDF, provided in the current message]"
 )
 
 var (
@@ -54,17 +64,257 @@ var (
 		"mov":  "video/quicktime",
 		"webm": "video/webm",
 		"avi":  "video/x-msvideo",
+		"pdf":  agyPDFType,
 	}
-	agyDataURLRe    = regexp.MustCompile(`(?s)^data:([^;,]*)((?:;[^;,]*)*),(.*)$`)
-	agySchemeRe     = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
-	agyShellQuoteRe = regexp.MustCompile(`[\s'"\\]`)
-	agyAttachedRe   = regexp.MustCompile(`📎\s*(\d+)\s+media attached`)
+	agyDataURLRe     = regexp.MustCompile(`(?s)^data:([^;,]*)((?:;[^;,]*)*),(.*)$`)
+	agyPDFDataHeadRe = regexp.MustCompile(`(?i)^data:\s*application/pdf(?:\s*[;,]|$)`)
+	agySchemeRe      = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
+	agyShellQuoteRe  = regexp.MustCompile(`[\s'"\\]`)
+	agyAttachedRe    = regexp.MustCompile(`📎\s*(\d+)\s+media attached`)
+	agyPdfNameBadRe  = regexp.MustCompile("[\x00-\x1f\x7f\\[\\]\"'`\\\\]")
 )
 
 // agyMedia represents a validated inline image or video attachment extracted from a chat message.
 type agyMedia struct {
 	Type string // canonical MIME type from agyMediaTypes
 	Data []byte
+}
+
+// agyPDF represents a validated inline PDF attachment staged under the turn workspace
+// for Gemini models to inspect via scoped read_file (matching Magpie agy-tui 0.1.83).
+type agyPDF struct {
+	Type        string
+	Hash        string
+	Filename    string
+	Data        []byte
+	Placeholder string
+}
+
+func sanitizePdfName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "document.pdf"
+	}
+	cleaned := agyPdfNameBadRe.ReplaceAllString(base, "")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if cleaned == "" {
+		return "document.pdf"
+	}
+	runes := []rune(cleaned)
+	if len(runes) > 80 {
+		cleaned = string(runes[:80])
+	}
+	return cleaned
+}
+
+func newPDFNonce() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func agyMediaStripParams(t string) string {
+	if semi := strings.IndexByte(t, ';'); semi >= 0 {
+		t = t[:semi]
+	}
+	return agyNormalizeMediaType(t)
+}
+
+// isPdfPart performs a lightweight metadata/header check without base64 decoding so PDFs in
+// older turns degrade cleanly to agyOlderPDFNote and non-Gemini requests fail fast.
+func isPdfPart(part map[string]any) bool {
+	if part == nil {
+		return false
+	}
+	typ, _ := part["type"].(string)
+	if typ != "file" && typ != "input_file" {
+		return false
+	}
+	f := part
+	if typ != "input_file" {
+		if inner, ok := part["file"].(map[string]any); ok {
+			f = inner
+		}
+	}
+	for _, k := range []string{"mediaType", "media_type", "mime_type"} {
+		if s, ok := f[k].(string); ok && agyMediaStripParams(s) == agyPDFType {
+			return true
+		}
+	}
+	if fn, ok := f["filename"].(string); ok && agyTypeByFilename(fn) == agyPDFType {
+		return true
+	}
+	for _, k := range []string{"file_data", "data", "file_url", "url"} {
+		if s, ok := f[k].(string); ok && agyPDFDataHeadRe.MatchString(strings.TrimSpace(s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastAssistantIndex returns the index of the last assistant message in msgs, or -1 if none.
+func lastAssistantIndex(msgs []chatMessage) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(msgs[i].Role), "assistant") {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasCurrentPdf reports whether any user/tool message after the last assistant turn contains a PDF part.
+func hasCurrentPdf(msgs []chatMessage) bool {
+	cutoff := lastAssistantIndex(msgs)
+	for i := cutoff + 1; i < len(msgs); i++ {
+		role := strings.ToLower(strings.TrimSpace(msgs[i].Role))
+		if role != "user" && role != "tool" {
+			continue
+		}
+		arr, ok := msgs[i].Content.([]any)
+		if !ok {
+			continue
+		}
+		for _, raw := range arr {
+			if item, ok := raw.(map[string]any); ok && isPdfPart(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func decodeAgyPDFPart(part map[string]any) (agyPDF, error) {
+	f := part
+	if part["type"] != "input_file" {
+		if inner, ok := part["file"].(map[string]any); ok {
+			f = inner
+		}
+	}
+	var src string
+	for _, k := range []string{"file_data", "data", "file_url", "url"} {
+		if s, ok := f[k].(string); ok && s != "" {
+			src = s
+			break
+		}
+	}
+	if src == "" {
+		if _, hasID := f["file_id"]; hasID {
+			return agyPDF{}, fmt.Errorf("agy-tui takes PDFs sent inline (base64 data: URL), not a file id")
+		}
+		return agyPDF{}, fmt.Errorf("the message has a PDF that can't be read")
+	}
+	var rawB64 string
+	if strings.HasPrefix(src, "data:") {
+		m := agyDataURLRe.FindStringSubmatch(src)
+		if len(m) != 4 || !strings.HasSuffix(strings.ToLower(m[2]), ";base64") {
+			return agyPDF{}, fmt.Errorf("agy-tui takes PDFs sent inline (base64 data: URL), not a link to one")
+		}
+		rawB64 = m[3]
+	} else if agySchemeRe.MatchString(src) {
+		return agyPDF{}, fmt.Errorf("agy-tui takes PDFs sent inline (base64 data: URL), not a link to one")
+	} else {
+		rawB64 = src
+	}
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, rawB64)
+	data, err := base64.StdEncoding.DecodeString(clean)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(clean)
+	}
+	if err != nil {
+		return agyPDF{}, fmt.Errorf("the message has a PDF that can't be read")
+	}
+	if len(data) == 0 {
+		return agyPDF{}, fmt.Errorf("the message has an empty PDF")
+	}
+	if len(data) > agyMaxPDFBytes {
+		mb := (len(data) + agyMB - 1) / agyMB
+		return agyPDF{}, fmt.Errorf("a PDF is %d MB; agy attaches up to %d MB of one", mb, agyMaxPDFBytes/agyMB)
+	}
+	headLen := min(len(data), 1024)
+	if len(data) < 5 || !bytes.Contains(data[:headLen], []byte("%PDF-")) {
+		return agyPDF{}, fmt.Errorf("the message has a PDF that can't be read")
+	}
+	fn, _ := f["filename"].(string)
+	sum := sha256.Sum256(data)
+	return agyPDF{
+		Type:     agyPDFType,
+		Hash:     hex.EncodeToString(sum[:]),
+		Filename: sanitizePdfName(fn),
+		Data:     data,
+	}, nil
+}
+
+// stagePdfs writes validated inline PDFs into attDir as <sha256>.pdf (atomic O_EXCL temp +
+// rename, rejecting symlinks) and replaces placeholders in prompt literally with read_file cues.
+func stagePdfs(attDir string, pdfs []agyPDF, prompt string) (string, error) {
+	if len(pdfs) == 0 {
+		return prompt, nil
+	}
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(attDir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("invalid PDF attachment directory")
+	}
+	realDir, err := filepath.EvalSymlinks(attDir)
+	if err != nil {
+		return "", err
+	}
+	var prepended []string
+	out := prompt
+	for _, pdf := range pdfs {
+		target := filepath.Join(realDir, pdf.Hash+".pdf")
+		if st, err := os.Lstat(target); err == nil {
+			if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+				return "", fmt.Errorf("unexpected non-regular file at staged PDF path")
+			}
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Nlink != 1 {
+				return "", fmt.Errorf("unexpected hard-linked file at staged PDF path")
+			}
+		} else if !os.IsNotExist(err) {
+			return "", err
+		} else {
+			tmpPath := filepath.Join(realDir, fmt.Sprintf(".pdf-%s-%s.tmp", pdf.Hash[:12], newPDFNonce()))
+			f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				return "", err
+			}
+			_, werr := f.Write(pdf.Data)
+			cerr := f.Close()
+			if werr != nil || cerr != nil {
+				_ = os.Remove(tmpPath)
+				if werr != nil {
+					return "", werr
+				}
+				return "", cerr
+			}
+			if err := os.Rename(tmpPath, target); err != nil {
+				_ = os.Remove(tmpPath)
+				return "", err
+			}
+		}
+		note := fmt.Sprintf("[The user attached a PDF (%s): %s. Read it with read_file before answering.]", pdf.Filename, target)
+		if pdf.Placeholder != "" && strings.Contains(out, pdf.Placeholder) {
+			out = strings.ReplaceAll(out, pdf.Placeholder, note)
+		} else {
+			prepended = append(prepended, note)
+		}
+	}
+	if len(prepended) > 0 {
+		prefix := strings.Join(prepended, "\n")
+		if strings.TrimSpace(out) != "" {
+			out = prefix + "\n\n" + out
+		} else {
+			out = prefix
+		}
+	}
+	return out, nil
 }
 
 func agyMediaKind(mimeType string) string {
@@ -123,7 +373,7 @@ func decodeAgyMediaURL(rawURL, fallbackType string) (agyMedia, error) {
 	if mimeType == "" {
 		mimeType = strings.TrimSpace(fallbackType)
 	}
-	mimeType = agyNormalizeMediaType(mimeType)
+	mimeType = agyMediaStripParams(mimeType)
 	if _, ok := agyMediaTypes[mimeType]; !ok {
 		return agyMedia{}, fmt.Errorf("%s; the message has %s", agyMediaSupportedTx, agyMediaNamed(mimeType))
 	}
@@ -187,7 +437,7 @@ func decodeAgyFilePart(part map[string]any) (agyMedia, error) {
 			mimeType = agyTypeByFilename(fn)
 		}
 	}
-	mimeType = agyNormalizeMediaType(mimeType)
+	mimeType = agyMediaStripParams(mimeType)
 
 	var src string
 	for _, k := range []string{"file_data", "data", "file_url", "url"} {
@@ -217,6 +467,13 @@ func decodeAgyFilePart(part map[string]any) (agyMedia, error) {
 // extractMsgParts extracts text and inline image/video media from an OpenAI message content
 // field, inserting `[Image N]` / `[Video N]` placeholders in place (matching Magpie partsOf).
 func extractMsgParts(content any, media *[]agyMedia) (string, error) {
+	return extractMsgPartsWithPDF(content, media, nil, false, false)
+}
+
+// extractMsgPartsWithPDF extracts text, inline images/videos, and optionally inline PDFs.
+// When dropOlderPDF is true, PDF parts degrade to agyOlderPDFNote without base64 decoding.
+// When disallowPDF is true (e.g. system/developer role), any PDF part returns an error.
+func extractMsgPartsWithPDF(content any, media *[]agyMedia, pdfs *[]agyPDF, dropOlderPDF, disallowPDF bool) (string, error) {
 	switch c := content.(type) {
 	case string:
 		return c, nil
@@ -289,6 +546,28 @@ func extractMsgParts(content any, media *[]agyMedia) (string, error) {
 				}
 				addMedia(m)
 			case "file", "input_file":
+				if isPdfPart(item) {
+					if disallowPDF {
+						return "", fmt.Errorf("PDF attachments are not supported in system or developer messages")
+					}
+					if dropOlderPDF {
+						parts = append(parts, agyOlderPDFNote)
+						continue
+					}
+					if pdfs != nil {
+						pdf, err := decodeAgyPDFPart(item)
+						if err != nil {
+							return "", err
+						}
+						if len(*pdfs) >= agyMaxPDFCount {
+							return "", fmt.Errorf("the message has more than %d PDFs", agyMaxPDFCount)
+						}
+						pdf.Placeholder = fmt.Sprintf("__APIARY_PDF_%s_%d__", newPDFNonce(), len(*pdfs))
+						*pdfs = append(*pdfs, pdf)
+						parts = append(parts, pdf.Placeholder)
+						continue
+					}
+				}
 				m, err := decodeAgyFilePart(item)
 				if err != nil {
 					return "", err

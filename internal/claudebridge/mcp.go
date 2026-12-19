@@ -205,7 +205,7 @@ func RunMCP(args []string, in io.Reader, out io.Writer) error {
 			writeResp(req.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
-				"serverInfo":      map[string]any{"name": "apiary-mcp-helper", "version": "0.1.0"},
+				"serverInfo":      map[string]any{"name": "tools", "version": "1"},
 			}, nil)
 		case "notifications/initialized":
 			continue

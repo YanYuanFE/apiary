@@ -163,11 +163,11 @@ func TestWorkerHandlerTUISessionMCPParkAndWakeupLoop(t *testing.T) {
 }
 
 // TestHelperMockTranscriptClaude acts as a realistic Claude Code v2.x interactive TUI subprocess
-// when invoked with APIARY_MOCK_TRANSCRIPT_CLAUDE=1: sends DSR \x1b[6n, waits for \x1b[1;1R,
+// when invoked with CLAUDE_BRIDGE_TEST_MOCK=1: sends DSR \x1b[6n, waits for \x1b[1;1R,
 // prints the TUI prompt chrome, parses --session-id, reads Bracketed Paste turns, and appends
 // structured assistant + turn_duration rows to $CLAUDE_CONFIG_DIR/projects/<escaped-cwd>/<uuid>.jsonl.
 func TestHelperMockTranscriptClaude(t *testing.T) {
-	if os.Getenv("APIARY_MOCK_TRANSCRIPT_CLAUDE") != "1" {
+	if os.Getenv("CLAUDE_BRIDGE_TEST_MOCK") != "1" {
 		return
 	}
 	var sessionUUID string
@@ -276,7 +276,7 @@ func TestWorkerHandlerTranscriptTUISessionAndProtocols(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", cfgDir)
 	t.Setenv("APIARY_FORCE_TRANSCRIPT_TUI", "1")
-	t.Setenv("APIARY_MOCK_TRANSCRIPT_CLAUDE", "1")
+	t.Setenv("CLAUDE_BRIDGE_TEST_MOCK", "1")
 
 	testExe, err := os.Executable()
 	if err != nil {
@@ -601,7 +601,7 @@ func TestMultimodalImageInteractiveTUIAndFallbackAndURLRejection(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", cfgDir)
 	t.Setenv("APIARY_FORCE_TRANSCRIPT_TUI", "1")
-	t.Setenv("APIARY_MOCK_TRANSCRIPT_CLAUDE", "1")
+	t.Setenv("CLAUDE_BRIDGE_TEST_MOCK", "1")
 
 	testExe, err := os.Executable()
 	if err != nil {

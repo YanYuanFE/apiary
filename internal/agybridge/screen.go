@@ -3,6 +3,7 @@ package agybridge
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +12,80 @@ import (
 )
 
 const eligibilityGrace = 8 * time.Second
+
+var (
+	agySpinnerPrefixRe   = regexp.MustCompile(`^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s`)
+	agyRetryingSpinnerRe = regexp.MustCompile(`(?i)^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+.*\bretrying in (?:\d+(?:\.\d+)?(?:h|ms|m|s|µs|us|ns))+`)
+	agyTipLineRe         = regexp.MustCompile(`(?i)^└\s*Tip:`)
+	agyHorizRuleRe       = regexp.MustCompile(`^[─━]{4,}`)
+)
+
+// retryingDraw detects agy's active upstream retry countdown spinner (e.g.
+// "⠋ Model unavailable (attempt 1/9), retrying in 1m4s...") while ignoring Tip footers and
+// queued-steer lines so retry animations do not extend the stream idle timeout
+// (matching Magpie agy-tui 0.1.86 retryingDraw).
+func retryingDraw(rawScreen string) bool {
+	s := stripAgyANSI(rawScreen)
+	lines := strings.Split(s, "\n")
+	end := -1
+	rules := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if agyHorizRuleRe.MatchString(strings.TrimSpace(lines[i])) {
+			rules++
+			if rules == 2 {
+				end = i
+				break
+			}
+		}
+	}
+	if end < 0 {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.Contains(lines[i], busyMarker) {
+				end = i
+				break
+			}
+		}
+	}
+	if end <= 0 {
+		return false
+	}
+	var pending []string
+	seen := 0
+	for i := end - 1; i >= 0 && seen < 16; i-- {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			if len(pending) > 0 {
+				break
+			}
+			continue
+		}
+		seen++
+		if agyTipLineRe.MatchString(trimmed) ||
+			trimmed == "Press up to edit queued messages" ||
+			sendingLine.MatchString(trimmed) {
+			pending = nil
+			continue
+		}
+		if strings.HasPrefix(trimmed, "▸ ") {
+			pending = nil
+			continue
+		}
+		if agySpinnerPrefixRe.MatchString(trimmed) {
+			joined := trimmed
+			if len(pending) > 0 {
+				joined = trimmed + " " + strings.Join(pending, " ")
+			}
+			return agyRetryingSpinnerRe.MatchString(joined)
+		}
+		if strings.HasPrefix(raw, "  ") && len(pending) < 4 {
+			pending = append([]string{trimmed}, pending...)
+			continue
+		}
+		return false
+	}
+	return false
+}
 
 type eligibilityCheck struct{ since time.Time }
 
@@ -53,9 +128,22 @@ func (term *agyLiveTerminal) readScreen() {
 			}
 			_, _ = vt.Write(buf[:end])
 			used = copy(buf, buf[end:used])
+			next := vt.String()
 			term.screenMu.Lock()
-			term.screenBuf.Reset()
-			term.screenBuf.WriteString(vt.String())
+			prev := term.screenBuf.String()
+			if next != prev {
+				term.screenBuf.Reset()
+				term.screenBuf.WriteString(next)
+				if strings.Contains(next, busyMarker) {
+					if retryingDraw(next) {
+						term.retryingScreen = true
+					} else if !term.retryingScreen {
+						term.drawnAt = time.Now()
+					}
+				} else {
+					term.retryingScreen = false
+				}
+			}
 			term.screenMu.Unlock()
 			select {
 			case term.redraw <- struct{}{}:
@@ -74,6 +162,24 @@ func (term *agyLiveTerminal) screen() string {
 	term.screenMu.Lock()
 	defer term.screenMu.Unlock()
 	return term.screenBuf.String()
+}
+
+func (term *agyLiveTerminal) drawState() (time.Time, bool) {
+	if term == nil || term.screenMu == nil {
+		return time.Time{}, false
+	}
+	term.screenMu.Lock()
+	defer term.screenMu.Unlock()
+	return term.drawnAt, term.retryingScreen
+}
+
+func (term *agyLiveTerminal) clearRetrying() {
+	if term == nil || term.screenMu == nil {
+		return
+	}
+	term.screenMu.Lock()
+	term.retryingScreen = false
+	term.screenMu.Unlock()
 }
 
 func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string) {

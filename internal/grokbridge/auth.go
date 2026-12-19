@@ -521,8 +521,18 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 	if IsUnifiedBuild(grokBin) {
 		return "", nil, errors.New("staged grok binary is unified agent-host build which cannot write xAI auth.json; stage native grok 1.x")
 	}
+	_, statErr := os.Stat(grokHome)
+	createdHome := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(grokHome, 0o700); err != nil {
 		return "", nil, err
+	}
+	cleanupCreatedHome := func() {
+		if !createdHome {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(grokHome, "auth.json")); errors.Is(err, os.ErrNotExist) {
+			_ = os.RemoveAll(grokHome)
+		}
 	}
 	cmd := exec.CommandContext(ctx, grokBin, "login", "--device-auth")
 	extra := []string{"NO_COLOR=1"}
@@ -532,21 +542,33 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 	cmd.Env = cleanGrokEnv(os.Environ(), grokHome, proxyURL, extra...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cleanupCreatedHome()
 		return "", nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		cleanupCreatedHome()
 		return "", nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupCreatedHome()
 		return "", nil, fmt.Errorf("start grok login: %w", err)
 	}
 
 	urlCh := make(chan string, 1)
+	var tailMu sync.Mutex
+	var lastLine string
+	var pipesWG sync.WaitGroup
 	scanPipe := func(r io.Reader) {
+		defer pipesWG.Done()
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
-			line := ansiStripRe.ReplaceAllString(sc.Text(), "")
+			line := strings.TrimSpace(ansiStripRe.ReplaceAllString(sc.Text(), ""))
+			if line != "" {
+				tailMu.Lock()
+				lastLine = line
+				tailMu.Unlock()
+			}
 			if failedLineRe.MatchString(line) {
 				continue
 			}
@@ -558,27 +580,59 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 			}
 		}
 	}
+	pipesWG.Add(2)
 	go scanPipe(stdout)
 	go scanPipe(stderr)
 
 	doneCh := make(chan error, 1)
-	go func() { doneCh <- cmd.Wait() }()
+	go func() {
+		pipesWG.Wait()
+		doneCh <- cmd.Wait()
+	}()
+
+	getTail := func() string {
+		tailMu.Lock()
+		defer tailMu.Unlock()
+		return lastLine
+	}
+
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 
 	select {
 	case u := <-urlCh:
 		return u, func() (*Credential, error) {
 			if werr := <-doneCh; werr != nil {
+				cleanupCreatedHome()
+				if tail := getTail(); tail != "" {
+					return nil, fmt.Errorf("grok login exited with error (%s): %w", tail, werr)
+				}
 				return nil, fmt.Errorf("grok login exited with error: %w", werr)
 			}
 			return ReadCredential(grokHome)
 		}, nil
 	case werr := <-doneCh:
+		cleanupCreatedHome()
+		if tail := getTail(); tail != "" {
+			return "", nil, fmt.Errorf("grok login exited before printing URL (%s): %w", tail, werr)
+		}
 		return "", nil, fmt.Errorf("grok login exited before printing URL: %w", werr)
-	case <-time.After(30 * time.Second):
-		_ = cmd.Process.Kill()
+	case <-timer.C:
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-doneCh
+		cleanupCreatedHome()
+		if tail := getTail(); tail != "" {
+			return "", nil, fmt.Errorf("timed out waiting for grok login URL (%s)", tail)
+		}
 		return "", nil, errors.New("timed out waiting for grok login URL")
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-doneCh
+		cleanupCreatedHome()
 		return "", nil, ctx.Err()
 	}
 }

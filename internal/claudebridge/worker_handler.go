@@ -17,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/runtime"
 )
 
 // WorkerConfig configures the in-pod apiary-worker HTTP handler.
@@ -138,7 +141,7 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	sess := h.tuiPool.Get(sessionID)
-	if sess == nil || !sess.acceptsCallback() {
+	if sess == nil || (!sess.acceptsCallback() && !(sess.IsWaitingTurn() && sess.isRefuseTools())) {
 		http.Error(w, "no active waiting turn for session", http.StatusConflict)
 		return
 	}
@@ -159,6 +162,19 @@ func (h *WorkerHandler) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sess.IsWaitingTurn() && sess.handleStructuredOutput(w, params.Name, params.Arguments) {
+		return
+	}
+	if refuse, reason := sess.refuseToolsInfo(); refuse {
+		if strings.TrimSpace(reason) == "" {
+			reason = "Tool calls are not allowed for this turn."
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"isError": true,
+			"content": []map[string]any{{"type": "text", "text": reason}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
 		return
 	}
 	callID := ""
@@ -217,17 +233,30 @@ func (h *WorkerHandler) resolveClaudeBin() string {
 			return h.cfg.ClaudeBin
 		}
 	}
-	if p, err := exec.LookPath("claude"); err == nil {
-		return p
-	}
+	var candidates []string
 	if matches, err := filepath.Glob("/runtimes/claude/*/claude"); err == nil && len(matches) > 0 {
 		for i := len(matches) - 1; i >= 0; i-- {
 			if st, err := os.Stat(matches[i]); err == nil && !st.IsDir() {
-				return matches[i]
+				candidates = append(candidates, matches[i])
 			}
 		}
 	}
-	return ""
+	if p, err := exec.LookPath("claude"); err == nil {
+		candidates = append(candidates, p)
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	// Prefer a Claude Code binary that honors BUN_OPTIONS=--preload so tap.js loads
+	// (guarding against Claude Code 2.1.339+ silently ignoring BUN_OPTIONS, Magpie fe2032dc5).
+	if len(candidates) > 1 {
+		for _, c := range candidates {
+			if loads, known := runtime.ProbePreload(c); known && loads {
+				return c
+			}
+		}
+	}
+	return candidates[0]
 }
 
 func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -342,8 +371,9 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 					if tools == nil && turn.beforeTools != (turnKey{}) {
 						tools = []mcpTool{}
 					}
+					sess.setRefuseTools(turn.refuseTools, turn.refuseReason)
 					sess.UpdateTools(tools)
-					if err := sess.queueFollowup(r.Context(), turn.latest); err != nil {
+					if err := sess.queueFollowup(r.Context(), turn.latest, turn.followupImages); err != nil {
 						return err
 					}
 					finish(true)
@@ -414,7 +444,7 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// 3. Primary execution path: interactive claudetui PTY session (1x quota — including Base64 images via PTY file-path paste!).
 	if wantMode == ModeInteractiveTUI {
 		cliModel := normalizeClaudeCLIModel(turn.Model, len(turn.Prompt))
-		if isEphemeral {
+		if isEphemeral || replayedFromExpiredPark {
 			turn.prefixKey = turn.prefix(r.Header.Get("X-Apiary-Gateway-Key-Id"), r.Header.Get("X-Apiary-Conversation"))
 		}
 		var sess *TUISession
@@ -430,6 +460,7 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 			sess, serr = h.tuiPool.acquireOrStart(r.Context(), claudeBin, h.cfg.MCPHelperBin, h.cfg.CallbackBase, sessionID, cliModel, turn.interactiveTools(), snap, turn.WebSearch)
 		}
 		if serr == nil {
+			sess.setRefuseTools(turn.refuseTools, turn.refuseReason)
 			tuiTurn := turn
 			if live || sess.resumed {
 				tuiTurn.Prompt = turn.latest
@@ -495,14 +526,23 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 		}
 	}
 	fail := func(status int, code, msg string) {
-		turn.batch.fail(status, "api_error", code, msg)
+		errType := "api_error"
+		switch status {
+		case http.StatusBadRequest:
+			errType = "invalid_request_error"
+		case http.StatusTooManyRequests:
+			errType = "rate_limit_error"
+		case 529:
+			errType = "overloaded_error"
+		}
+		turn.batch.fail(status, errType, code, msg)
 		if ctx.Err() != nil {
 			return
 		}
 		if sw != nil && sw.started {
 			sw.Fail(status, code, msg)
 		} else {
-			writeWorkerErr(w, status, "api_error", code, msg)
+			writeWorkerErr(w, status, errType, code, msg)
 		}
 	}
 	var res *TurnResult
@@ -594,7 +634,8 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 	}
 	if ctx.Err() == nil && res.StopReason == "end_turn" && turn.prefixKey != (turnKey{}) {
 		sess.remember(turn, res)
-		h.tuiPool.saveSnapshot(sess)
+		oneOff := len(turn.Tools) == 0 && len(turn.history) == 0 && len(turn.ToolResults) == 0
+		h.tuiPool.saveSnapshot(sess, oneOff)
 	}
 	if turn.batch != nil {
 		turn.batch.result = res
@@ -620,7 +661,7 @@ func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWri
 	}
 	defer releaseProc()
 
-	cwd, err := os.MkdirTemp("", "apiary-turn-*")
+	cwd, err := os.MkdirTemp("", "claude-turn-*")
 	if err != nil {
 		writeWorkerErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
 		return
@@ -708,13 +749,19 @@ func (h *WorkerHandler) runPrintFallback(ctx context.Context, w http.ResponseWri
 			writeWorkerErr(w, 400, "invalid_request_error", "invalid_json_schema", "Claude rejected the JSON schema")
 			return
 		}
-		if res.APIStatus == 429 {
+		if res.APIStatus == 429 || res.APIStatus == 400 {
 			code = claudeFailureCode(&res.TurnResult)
+		}
+		errType := "api_error"
+		if res.APIStatus == 400 {
+			errType = "invalid_request_error"
+		} else if res.APIStatus == 429 {
+			errType = "rate_limit_error"
 		}
 		if sw != nil {
 			sw.Fail(res.APIStatus, code, res.APIError)
 		} else {
-			writeWorkerErr(w, res.APIStatus, "api_error", code, res.APIError)
+			writeWorkerErr(w, res.APIStatus, errType, code, res.APIError)
 		}
 		return
 	}
@@ -762,6 +809,7 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 	out.StopReason = "end_turn"
 	var textBuf strings.Builder
 	var awaitingResult bool
+	var syntheticRefusal bool
 
 	emitDelta := func(delta string) {
 		if delta == "" {
@@ -804,6 +852,7 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 				continue
 			}
 			var m struct {
+				Model      string `json:"model"`
 				StopReason string `json:"stop_reason"`
 				Content    []struct {
 					Type string `json:"type"`
@@ -812,6 +861,11 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 				Usage UsageMetrics `json:"usage"`
 			}
 			if json.Unmarshal(row.Message, &m) == nil {
+				if m.Model == "<synthetic>" && m.StopReason == "refusal" {
+					syntheticRefusal = true
+				} else if m.Model != "<synthetic>" {
+					syntheticRefusal = false
+				}
 				awaitingResult = m.StopReason == "" || m.StopReason == "tool_use"
 				if !awaitingResult {
 					out.StopReason = m.StopReason
@@ -840,7 +894,15 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 				out.APIError = row.Result
 				out.APIStatus = row.APIStatus
 				if out.APIStatus == 0 {
-					out.APIStatus = inferUpstreamStatusFromText(row.Result)
+					if provider.IsAnthropicSafeguards(row.Result) {
+						out.APIStatus = http.StatusBadRequest
+						out.StopReason = "safeguards"
+					} else if syntheticRefusal || row.StopReason == "refusal" {
+						out.APIStatus = http.StatusBadRequest
+						out.StopReason = "refusal"
+					} else {
+						out.APIStatus = inferUpstreamStatusFromText(row.Result)
+					}
 				}
 			} else if textBuf.Len() == 0 && row.Result != "" {
 				emitDelta(row.Result)
@@ -899,10 +961,27 @@ func interactiveModeRefused(msg string) bool {
 
 func policyRejected(msg string) bool {
 	low := strings.ToLower(msg)
-	return strings.Contains(low, "content_policy_violation") || strings.Contains(low, "safety_violations")
+	return strings.Contains(low, "content_policy_violation") ||
+		strings.Contains(low, "safety_violations") ||
+		provider.IsAnthropicSafeguards(msg) ||
+		provider.IsAnthropicContentFilter(msg)
 }
 
 func claudeFailureCode(res *TurnResult) string {
+	if res.APIStatus == http.StatusBadRequest {
+		switch {
+		case provider.IsAnthropicSafeguards(res.APIError) || res.StopReason == "safeguards":
+			return "safeguards"
+		case provider.IsAnthropicContentFilter(res.APIError):
+			return "content_filter"
+		case res.StopReason == "refusal":
+			return "refusal"
+		case policyRejected(res.APIError):
+			return "content_policy_violation"
+		default:
+			return "invalid_request_error"
+		}
+	}
 	if res.APIStatus != 429 {
 		return "upstream_error"
 	}
@@ -972,16 +1051,14 @@ func filteredWorkerEnv() []string {
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
 		upper := strings.ToUpper(name)
-		if strings.HasPrefix(upper, "APIARY_MASTER_") ||
-			strings.HasPrefix(upper, "APIARY_ADMIN_") ||
-			strings.HasPrefix(upper, "APIARY_SEMANTIC_") ||
-			strings.HasPrefix(upper, "APIARY_ACCESS_") ||
-			strings.HasPrefix(upper, "ANTHROPIC_") {
+		if strings.HasPrefix(upper, "APIARY_") ||
+			strings.HasPrefix(upper, "ANTHROPIC_") ||
+			upper == "CLAUDE_CODE_DISABLE_ARTIFACT" {
 			continue
 		}
 		env = append(env, entry)
 	}
-	env = append(env, "DISABLE_AUTOUPDATER=1")
+	env = append(env, "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_ARTIFACT=1")
 	return env
 }
 

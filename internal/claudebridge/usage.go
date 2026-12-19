@@ -133,7 +133,7 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseProc()
 
-	cwd, err := os.MkdirTemp("", "apiary-usage-*")
+	cwd, err := os.MkdirTemp("", "claude-usage-*")
 	if err != nil {
 		writeWorkerErr(w, http.StatusInternalServerError, "api_error", "tempdir_error", err.Error())
 		return
