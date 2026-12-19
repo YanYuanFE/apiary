@@ -158,3 +158,38 @@ func TestDiscoverClaudeVolumeDetectsLateCatalogWithoutStateChange(t *testing.T) 
 		t.Fatalf("expected late *-cc.json catalog to be detected without .claude.json change, got %+v", got2.ExtraModels)
 	}
 }
+
+func TestTokenCatalogUsesNewestMembership(t *testing.T) {
+	dir := t.TempDir()
+	cat := filepath.Join(dir, "cache", "model-catalog")
+	if err := os.MkdirAll(cat, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put := func(name, b string) {
+		if err := os.WriteFile(name, []byte(b), 0600); err != nil {
+			t.Fatal(err)
+		}
+		PurgeVolumeMemo(dir)
+	}
+	put(filepath.Join(dir, ".setup_token"), "sk-ant-oat-test")
+	put(filepath.Join(dir, ".claude.json"), "{}")
+	put(filepath.Join(cat, "tok-abc-cc.badges.json"), `{"version":2,"fetchedAt":20,"catalog":{"surface":"cc","config":{"models":[{"id":"claude-mythos-5-2"}]}}}`)
+	if got := DiscoverClaudeVolume(dir).ExtraModels; len(got) != 1 || got[0].ID != "claude-mythos-5-2" {
+		t.Fatal(got)
+	}
+	put(filepath.Join(cat, "tok-def-cc.json"), `{"version":2,"fetchedAt":10,"catalog":{"surface":"cc","config":{"models":[{"id":"claude-mythos-5-2","name":"Mythos"},{"id":"claude-stale"}]}}}`)
+	if got := DiscoverClaudeVolume(dir).ExtraModels; len(got) != 1 || got[0].Name != "Mythos" {
+		t.Fatal(got)
+	}
+	if err := os.Remove(filepath.Join(dir, ".setup_token")); err != nil {
+		t.Fatal(err)
+	}
+	put(filepath.Join(dir, "settings.json"), `{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"sk-ant-oat-test"}}`)
+	if got := DiscoverClaudeVolume(dir).ExtraModels; len(got) != 1 || got[0].ID != "claude-mythos-5-2" {
+		t.Fatal(got)
+	}
+	put(filepath.Join(dir, ".credentials.json"), "{}")
+	if got := DiscoverClaudeVolume(dir).ExtraModels; len(got) != 0 {
+		t.Fatal(got)
+	}
+}

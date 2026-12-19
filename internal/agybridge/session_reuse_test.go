@@ -65,8 +65,8 @@ func TestAgySessionReuseCacheAndLegacyModelAliases(t *testing.T) {
 		t.Fatalf("legacy gemini alias: got %q, want gemini-4-neon-high", got)
 	}
 	// Real unfolded models (e.g. gemini-4-argon) must NEVER fall back across quota pools to gemini-4-neon.
-	if got := h.resolveModelForTurn(context.Background(), "gemini-4-argon", ""); got != "gemini-4-argon-high" {
-		t.Fatalf("unfolded argon model must stay in argon pool: got %q, want gemini-4-argon-high", got)
+	if got := h.resolveModelForTurn(context.Background(), "gemini-4-argon", ""); got != "gemini-4-argon" {
+		t.Fatalf("unfolded argon model must stay in argon pool: got %q, want gemini-4-argon", got)
 	}
 	// If the live catalog explicitly lists a model verbatim, run it verbatim rather than legacy-aliasing it.
 	h.rawModelIDs = map[string]bool{"claude-sonnet-4-6": true}

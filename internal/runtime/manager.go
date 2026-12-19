@@ -141,6 +141,7 @@ func ProbePreload(binPath string) (loads, known bool) {
 // Manager downloads, SHA-256 verifies, and stages official CLI binaries under a parent directory
 // mounted read-only into all Hive Pods so version upgrades/rollbacks never require container rebuilds.
 type Manager struct {
+	claudeMu    sync.Mutex
 	rootDir     string
 	releaseBase string
 	client      *http.Client
@@ -444,4 +445,45 @@ func (m *Manager) ListStagedTool(tool, activeBin string) ([]StagedBinary, error)
 		out[0].Active = true
 	}
 	return out, nil
+}
+
+// AutoClaude selects an unpinned container runtime. On cross-ABI hosts the
+// worker has the last word, since only it can execute the preload probe.
+func (m *Manager) AutoClaude(ctx context.Context, active string) (string, error) {
+	m.claudeMu.Lock()
+	defer m.claudeMu.Unlock()
+	staged, err := m.ListStaged(active)
+	if err != nil || len(staged) == 0 {
+		return "", err
+	}
+	const fallback = "2.1.337"
+	sort.SliceStable(staged, func(i, j int) bool { return staged[i].Active && !staged[j].Active })
+	unknown, hasFallback := false, false
+	for _, s := range staged {
+		hasFallback = hasFallback || s.Version == fallback
+		loads, known := ProbePreload(s.BinaryPath)
+		if known && loads {
+			return s.ContainerPath, nil
+		}
+		if !known {
+			unknown = true
+		}
+	}
+	if hasFallback {
+		if unknown {
+			return "", nil
+		}
+		return "", fmt.Errorf("no staged Claude runtime supports preload")
+	}
+	s, err := m.StageVersion(ctx, fallback, DetectContainerABI())
+	if err != nil {
+		return "", fmt.Errorf("stage preload-compatible Claude %s: %w", fallback, err)
+	}
+	if s.TapSupported != nil && !*s.TapSupported {
+		return "", fmt.Errorf("Claude %s failed preload check", fallback)
+	}
+	if unknown {
+		return "", nil
+	}
+	return s.ContainerPath, nil
 }

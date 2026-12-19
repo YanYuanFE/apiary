@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func TestGrokTransientRenewalFailureReturns503Not401(t *testing.T) {
+func TestGrokFailedRenewalKeepsSignIn(t *testing.T) {
 	home := t.TempDir()
 	// Write a still-valid credential that upstream turns away with 401; fake grok CLI exits 1
 	// simulating transient network/subprocess renewal failure (not ErrAuthExpired).
@@ -43,11 +43,11 @@ func TestGrokTransientRenewalFailureReturns503Not401(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.handleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"grok-4.5","input":"hi"}`)))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 on transient renewal failure (must not mark AUTH_EXPIRED), got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on refused token and failed renewal (must not mark AUTH_EXPIRED), got %d: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "grok_renew_unavailable") {
-		t.Fatalf("expected grok_renew_unavailable code, got %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "sign_in_unrenewed") {
+		t.Fatalf("expected sign_in_unrenewed code, got %s", rec.Body.String())
 	}
 }
 

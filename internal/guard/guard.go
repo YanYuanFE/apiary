@@ -2,7 +2,6 @@ package guard
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,7 +18,8 @@ import (
 )
 
 const (
-	MaxInspectBytes      = 16 << 20
+	MaxInspectBytes      = 16 << 20  // ordinary worker and reasoning cache bound
+	MaxRequestBytes      = 512 << 20 // Magpie decoded request limit, including inline media
 	MinSemanticTextRunes = 6
 	MaxSemanticHeadRunes = 800
 	MaxSemanticMidRunes  = 400
@@ -214,27 +214,6 @@ func SampleHeadTail(s string) string {
 		string(runes[midStart:midStart+MaxSemanticMidRunes]) +
 		"\n...\n" +
 		string(runes[len(runes)-MaxSemanticTailRunes:])
-}
-
-// DecodeBody decompresses gzip bodies for inspection without mutating upstream payloads.
-func DecodeBody(raw []byte, contentEncoding string) ([]byte, bool) {
-	enc := strings.ToLower(strings.TrimSpace(contentEncoding))
-	if enc == "" || enc == "identity" {
-		return raw, true
-	}
-	if enc == "gzip" {
-		gr, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, false
-		}
-		defer gr.Close()
-		decoded, err := io.ReadAll(io.LimitReader(gr, MaxInspectBytes+1))
-		if err != nil || int64(len(decoded)) > MaxInspectBytes {
-			return nil, false
-		}
-		return decoded, true
-	}
-	return nil, false
 }
 
 // inspectEnvelope uses Go's case-insensitive struct unmarshaling so Guard matches Worker's exact
@@ -788,7 +767,7 @@ func parseVerdict(body []byte) string {
 			} `json:"message"`
 		} `json:"choices"`
 		OutputText string `json:"output_text"`
-		Output []struct {
+		Output     []struct {
 			Type    string `json:"type"`
 			Content []struct {
 				Type string `json:"type"`

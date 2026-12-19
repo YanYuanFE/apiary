@@ -157,6 +157,15 @@ func (t *ResponseTail) Observe(seq *int64, meta ResponseIdentity) {
 }
 
 func (t ResponseIdentity) Failure(err StreamError) map[string]any {
+	if (err.inferredCode || err.Code == "") && !IsPolicyRefusal(err.Code, err.Type, err.Message) {
+		err.Code = responsesCodeFor(err.Status, err.Message)
+		if err.Type == "api_error" && err.Status == 400 {
+			err.Type = "invalid_request_error"
+		}
+		if err.Type == "api_error" && err.Status == 429 {
+			err.Type = "rate_limit_error"
+		}
+	}
 	if t.ID == "" {
 		t.ID = "resp_" + uuid.NewString()
 	}

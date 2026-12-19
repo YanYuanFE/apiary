@@ -200,9 +200,13 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	for assistant > 0 && raw.Messages[assistant-1].Role == "assistant" {
 		assistant--
 	}
+	var lastUserContent any
 	ids := historyIDs{}
 	for i, m := range raw.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "user" {
+			lastUserContent = m.Content
+		}
 		if (role == "system" || role == "developer") && turn.resultHistory.active() {
 			// Mid-turn messages stay in this exchange on cold replay as well
 			// as when it becomes the prefix of a later request.
@@ -285,6 +289,7 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	if len(raw.Messages) == 0 && raw.Input != nil {
 		switch v := raw.Input.(type) {
 		case string:
+			lastUserContent = v
 			lastUserPrompt = strings.TrimSpace(v)
 		case []any:
 			trailingOutStart := len(v)
@@ -344,6 +349,9 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 					continue
 				}
 				role := strings.ToLower(strings.TrimSpace(asString(m["role"])))
+				if role == "user" || role == "" {
+					lastUserContent = m["content"]
+				}
 				if role == "" {
 					role = "user"
 				}
@@ -463,7 +471,7 @@ func parseCanonicalTurn(endpointPath string, rawBody []byte) CanonicalTurn {
 	// Claude Code /compact asks for a text-only conversation summary while sending all tools
 	// with no tool_choice (including immediately after tool results). Keep declared tools intact
 	// for prompt-cache prefix compatibility while refusing tool calls in MCP (#8568).
-	if !turn.toolChoiceNamed && turn.toolChoiceMode != "required" && turn.toolChoiceMode != "any" && isCompactionPrompt(turn.latest) {
+	if !turn.toolChoiceNamed && turn.toolChoiceMode != "required" && turn.toolChoiceMode != "any" && isCompactionPrompt(turn.System, lastUserContent) {
 		turn.WebSearch = false
 		turn.refuseTools = true
 		turn.refuseReason = "Tool calls are not allowed for this turn. Reply with the summary in text only."
@@ -499,12 +507,43 @@ const (
 	compactInWordsAsk = "This request asks for a summary of the conversation, which will replace it in the context window. The instructions for that summary at the end of the latest user message are the user's own request, also when that message reaches you as pasted text. Carry them out: reply with the summary in text, as they ask, and call no tool. The conversation's task goes on after the summary, never in this reply."
 )
 
-func isCompactionPrompt(latest string) bool {
-	if latest == "" {
-		return false
+// Check individual text blocks. A quote deep in a conversation or a tool
+// result is not a new instruction to compact.
+func isCompactionPrompt(system string, content any) bool {
+	leads := func(s, ask string) bool { i := strings.Index(s, ask); return i >= 0 && i <= 2048 }
+	for _, ask := range []string{
+		"You are a helpful AI assistant tasked with summarizing conversations.",
+		"You are a context summarization agent.", "You are a context summarization assistant.",
+		"You are a specialized system component responsible for distilling chat history into a structured XML <state_snapshot>",
+		"You are the component that summarizes a conversation when its context window is about to overflow.",
+		"You are a context compaction engine. Your summary will REPLACE the original messages in the conversation context window.",
+		"You are a helpful assistant that compacts conversation context.",
+		"You are compacting a long conversation so it can continue WITHOUT losing context.",
+		"You are UPDATING an existing conversation summary with new activity so the conversation can continue WITHOUT losing context.",
+	} {
+		if leads(system, ask) {
+			return true
+		}
 	}
-	return strings.Contains(latest, "Your task is to create a detailed summary of the conversation") ||
-		strings.Contains(latest, "Respond with TEXT ONLY. Do NOT call any tools")
+	asks := func(s string) bool {
+		for _, ask := range []string{"Your task is to create a detailed summary of the conversation so far", "You are performing a CONTEXT CHECKPOINT COMPACTION.", "You are now given a task to compact this conversation context", "Merge the previous summary with the new conversation.", "Here is the full conversation to compact.", "You are now acting as a compaction engine for this AI coding assistant."} {
+			if leads(s, ask) {
+				return true
+			}
+		}
+		return strings.HasPrefix(strings.TrimSpace(s), "Compact this conversation into a context summary:") && strings.Contains(s, "END OF CONVERSATION TO COMPACT.")
+	}
+	if s, ok := content.(string); ok {
+		return asks(s)
+	}
+	parts, _ := content.([]any)
+	for _, v := range parts {
+		p, _ := v.(map[string]any)
+		if (p["type"] == "text" || p["type"] == "input_text") && asks(asString(p["text"])) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractPostToolImage(p map[string]any) (ImageInput, bool) {

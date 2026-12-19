@@ -373,13 +373,11 @@ func main() {
 		containerRuntimeBin := ""
 		if acc.RuntimeVersion != "" {
 			containerRuntimeBin = apruntime.ContainerToolBinaryPath("claude", acc.RuntimeVersion)
-		} else if staged, err := runtimeMgr.ListStagedTool("claude", claudeBin); err == nil && len(staged) > 0 {
-			containerRuntimeBin = staged[0].ContainerPath
-			for _, s := range staged {
-				if s.Active {
-					containerRuntimeBin = s.ContainerPath
-					break
-				}
+		} else {
+			containerRuntimeBin, err = runtimeMgr.AutoClaude(ctx, claudeBin)
+			if err != nil {
+				_ = netdClient.CloseGate(ctx, accountID, "no compatible Claude runtime")
+				return "", "", "", err
 			}
 		}
 		memLimitM, pidsLimit := hive.PodLimitsForConcurrency(acc.MaxActiveConcurrency)
@@ -570,6 +568,22 @@ func main() {
 							return
 						}
 						updated := usage.poll(rctx, accs, func(a store.HiveAccount) bool {
+							if a.Provider == provider.ProviderAgy && a.Status == hive.StatusAuthExpired {
+								unlock := lockAccountOp(a.ID)
+								defer unlock()
+								current, err := st.GetHiveAccount(rctx, a.ID)
+								if err != nil || current.Status != hive.StatusAuthExpired || !hasRequiredEgress(*current) {
+									return false
+								}
+								_, started, err := startProbeWorker(rctx, a.ID)
+								if err != nil {
+									return false
+								}
+								if started {
+									defer stopTemporaryWorker(rctx, a.ID)
+								}
+								a = *current
+							}
 							return refreshWorkerUsage(rctx, dataDir, st, cooldownTracker, a)
 						})
 						if updated {
@@ -931,7 +945,7 @@ func main() {
 			resolvePool := func() string {
 				pool := provider.ModelFamily(model)
 				if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
-					pool = provider.ModelPool(acc.Provider, model)
+					pool = accountModelPool(*acc, model)
 				}
 				return pool
 			}
@@ -947,6 +961,9 @@ func main() {
 				// Match Magpie claude_auth.go: ignore stale 401 if credentials were refreshed/re-authed
 				// within the last 15 seconds while this request was in flight.
 				if acc, gerr := st.GetHiveAccount(ctx, accountID); gerr == nil && acc != nil {
+					if acc.Provider == provider.ProviderGrok && errCode == "sign_in_unrenewed" {
+						return
+					}
 					if credentialsRecentlyUpdated(acc.Provider, resolveVolumeDir(*acc), 15*time.Second) {
 						return
 					}
@@ -983,7 +1000,7 @@ func main() {
 		OnUpstreamForbidden: func(ctx context.Context, accountID, model string, class gateway.ForbiddenClass) {
 			pool := provider.ModelFamily(model)
 			if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
-				pool = provider.ModelPool(acc.Provider, model)
+				pool = accountModelPool(*acc, model)
 			}
 			switch class {
 			case gateway.ForbiddenVerify:
@@ -1007,7 +1024,7 @@ func main() {
 		OnUnforbid: func(ctx context.Context, accountID, model string) {
 			pool := provider.ModelFamily(model)
 			if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
-				pool = provider.ModelPool(acc.Provider, model)
+				pool = accountModelPool(*acc, model)
 			}
 			cooldownTracker.UndoFailure(accountID, pool)
 			if cleared, err := st.ClearFamilyCooldown(ctx, accountID, pool); err == nil && cleared {
@@ -1687,7 +1704,7 @@ func main() {
 			defer uResp.Body.Close()
 			uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 			if uResp.StatusCode != http.StatusOK {
-				if uResp.StatusCode == http.StatusUnauthorized {
+				if uResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(acc.Provider, uResp) {
 					cooldownTracker.ClearAccount(accountID)
 					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "usage_probe", `{"reason":"usage_401"}`)
 					eventBus.Broadcast("refresh")
@@ -1733,6 +1750,9 @@ func main() {
 			}
 			if rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0) {
 				if merr := st.MergeHiveQuotaReport(r.Context(), accountID, acc.Provider, &rep); merr == nil {
+					if hasRequiredEgress(*acc) && restoreAgyUsage(r.Context(), st, *acc, &rep) {
+						loadTracker.Signal()
+					}
 					if persisted, gerr := st.GetHiveAccount(r.Context(), accountID); gerr == nil && persisted != nil {
 						rep.Quota5hUsedPct = persisted.Quota5hUsedPct
 						rep.Quota7dUsedPct = persisted.Quota7dUsedPct
@@ -1850,7 +1870,7 @@ func main() {
 				if msg == "" {
 					msg = strings.TrimSpace(string(tBody))
 				}
-				if tResp.StatusCode == http.StatusUnauthorized {
+				if tResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(acc.Provider, tResp) {
 					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "admin", `{"via":"test_401"}`)
 				} else if tResp.StatusCode == http.StatusForbidden {
 					if gateway.ClassifyForbidden("", msg, string(tBody)) == gateway.ForbiddenRestricted {

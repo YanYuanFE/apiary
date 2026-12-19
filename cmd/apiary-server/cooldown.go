@@ -8,7 +8,6 @@ import (
 )
 
 const (
-	vendorOverloadCooldown    = 5 * time.Second
 	overloadRestMost          = 10 * time.Minute
 	overloadCooldownDuration  = 30 * time.Second
 	rateLimitRestMost         = 30 * time.Minute
@@ -27,7 +26,7 @@ type cooldownEntry struct {
 }
 
 // accountCooldownTracker implements Magpie-style error-classified per-(account, pool) backoff:
-//   - overload/rate-limit (429, 503, 529): fixed 30s rest, never climbs an exponential ladder.
+//   - rate-limit (429, 503): short rest. Vendor overloads belong to the gateway per model.
 //   - upstream/bridge failures (500, 502, 504): exponential 30s -> 60s -> 120s -> 240s -> 300s cap,
 //     and failures occurring while already inside a cooldown window do NOT increment the ladder
 //     (matching Magpie's `again := backingOff(...)` guard).
@@ -99,7 +98,7 @@ func (t *accountCooldownTracker) RecordFailure(accountID, pool string, statusCod
 }
 
 // RecordFailureWithWait computes the cooldown duration while honoring an upstream-carried
-// retryAfter hint (e.g. ChatGPT server_is_overloaded retry-after: 371, #9332) up to a safe cap.
+// rate-limit retryAfter hint up to a safe cap.
 func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, statusCode int, retryAfter time.Duration, now time.Time) (time.Duration, bool) {
 	if t == nil || accountID == "" {
 		return 0, false
@@ -128,24 +127,6 @@ func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, s
 		if e == nil {
 			t.entries[key] = &cooldownEntry{until: until, updated: now}
 			return creditExhaustedCooldown, true
-		}
-		e.updated = now
-		if until.After(e.until) {
-			e.until = until
-		}
-		return e.until.Sub(now), true
-
-	case 529:
-		// Upstream server overload (e.g. Codex server_is_overloaded): default 5s rest,
-		// or honor the carried Retry-After / Retry-After-Ms up to 10m (Magpie overloadRestMost #9332).
-		dur := vendorOverloadCooldown
-		if retryAfter > dur {
-			dur = min(retryAfter, overloadRestMost)
-		}
-		until := now.Add(dur)
-		if e == nil {
-			t.entries[key] = &cooldownEntry{until: until, updated: now}
-			return dur, true
 		}
 		e.updated = now
 		if until.After(e.until) {

@@ -245,7 +245,7 @@ func (w *telemetryResponseWriter) inspectEvent(payload []byte) bool {
 		}
 	}
 	// Do not time headers, role-only chunks, metadata, or buffered JSON.
-	switch ev.Type {
+	switch responseEventKind(ev.Type) {
 	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.refusal.delta":
 		if len(ev.Delta) > 2 && ev.Delta[0] == '"' {
 			w.recordContent(strings.HasPrefix(ev.Type, "response.reasoning"))

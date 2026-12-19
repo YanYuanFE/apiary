@@ -159,7 +159,7 @@ func buildSeedStepsWithMediaAndPDF(req chatReq, budget int, allowPDF bool) (step
 		groups = append(groups, agySeedStep{Role: role, Text: text})
 	}
 
-	replayed := replayToolHistory(req.Messages)
+	replayed := replayToolHistory(budgetMedia(req.Messages))
 	lastAsst := lastAssistantIndex(replayed)
 	var pdfSink *[]agyPDF
 	if allowPDF {

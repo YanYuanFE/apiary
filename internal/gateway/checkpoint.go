@@ -7,12 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/codexbridge"
+	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 	"github.com/apiary-dev/apiary/internal/store"
 )
@@ -82,19 +86,103 @@ func (w *historyWriter) observeCheckpoint(raw []byte) {
 	}
 }
 
-// The original writer's permissions can change between compaction and
-// replay. Stickiness, balancing, and a queued retry cannot override them.
-func canReadCheckpoint(writer store.CheckpointWriter, seats []scheduler.Seat, req scheduler.RequestContext, key *store.GatewayKey, explicit bool) bool {
+type checkpointReaderKey struct{}
+type checkpointPair struct{ writer, reader string }
+type checkpointRefusals struct {
+	sync.Mutex
+	pairs map[checkpointPair]time.Time
+}
+
+// A refusal concerns a directed pair, never the health of either account.
+func (c *checkpointRefusals) note(writer, reader string, now time.Time) {
+	c.Lock()
+	defer c.Unlock()
+	if c.pairs == nil {
+		c.pairs = make(map[checkpointPair]time.Time)
+	}
+	c.pairs[checkpointPair{writer, reader}] = now
+	if len(c.pairs) > 1024 {
+		var oldest checkpointPair
+		var at time.Time
+		for k, t := range c.pairs {
+			if at.IsZero() || t.Before(at) {
+				oldest, at = k, t
+			}
+		}
+		delete(c.pairs, oldest)
+	}
+}
+
+// Only a ChatGPT account may read a sibling's seal. Carry the allowlist
+// through queue waits, cooldown probes and retries. Eligibility (including
+// model and group checks) is re-evaluated on each new snapshot.
+func (gw *Gateway) routeCheckpoint(writer store.CheckpointWriter, seats []scheduler.Seat, req *scheduler.RequestContext, key *store.GatewayKey, explicit bool) bool {
 	if explicit && writer.Provider != req.Provider || req.IsToolWakeup && writer.AccountID != req.StickyPodID {
 		return false
 	}
 	if len(key.AllowedProviders) > 0 && !slices.Contains(key.AllowedProviders, string(writer.Provider)) {
 		return false
 	}
-	req.RequireCatalog = writer.Provider != req.Provider
-	req.Provider = writer.Provider
-	owner, ok := scheduler.FindSeat(seats, writer.AccountID)
-	return ok && owner.CanServe(req)
+	owner, found := scheduler.FindSeat(seats, writer.AccountID)
+	if writer.GroupKnown && writer.GroupID != req.RequiredGroupID || !found && !writer.GroupKnown || found && (owner.GroupID != req.RequiredGroupID || owner.Provider != writer.Provider) {
+		return false
+	}
+	check := *req
+	check.RequireCatalog = writer.Provider != req.Provider
+	check.Provider = writer.Provider
+	if writer.Provider != provider.ProviderCodex || req.IsToolWakeup {
+		if !found || !owner.CanServe(check) {
+			return false
+		}
+		req.RequiredAccountID = writer.AccountID
+		return true
+	}
+	readers := make(map[string]bool)
+	gw.refusals.Lock()
+	defer gw.refusals.Unlock()
+	for _, s := range seats {
+		if !s.CanServe(check) {
+			continue
+		}
+		if t, ok := gw.refusals.pairs[checkpointPair{writer.AccountID, s.AccountID}]; ok && req.Now.Sub(t) < 30*24*time.Hour {
+			continue
+		}
+		readers[s.AccountID] = true
+	}
+	if len(readers) == 0 {
+		return false
+	}
+	req.CheckpointReaders = readers
+	req.StickyPodID = writer.AccountID
+	return true
+}
+
+func checkpointBusy(w http.ResponseWriter, id string, seats []scheduler.Seat, req scheduler.RequestContext) bool {
+	owner, ok := scheduler.FindSeat(seats, id)
+	if !ok || !owner.CanServe(req) || owner.Eligible(req) {
+		return false
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(checkpointWait(owner, req)))
+	writeErr(w, 429, "rate_limit_error", "compaction_account_busy", "The account that compacted this conversation is temporarily unavailable. Other accounts could not read its compaction.")
+	return true
+}
+
+func checkpointWait(owner scheduler.Seat, req scheduler.RequestContext) int {
+	pool := provider.ModelPool(req.Provider, req.Model)
+	s := owner.ForPool(pool)
+	until := s.RestingUntil
+	for _, t := range []time.Time{s.OverloadUntil, s.CooldownUntil, s.FamilyCooldowns[pool], s.ExhaustedPools[pool]} {
+		if t.After(until) {
+			until = t
+		}
+	}
+	if s.Quota5hUsedPct >= 100 && s.Reset5hAt.After(until) {
+		until = s.Reset5hAt
+	}
+	if s.Quota7dUsedPct >= 100 && s.Reset7dAt.After(until) {
+		until = s.Reset7dAt
+	}
+	return max(2, int(math.Ceil(time.Until(until).Seconds())))
 }
 
 // An auxiliary Codex call can use a model the conversation's writer cannot
@@ -134,7 +222,7 @@ func (gw *Gateway) recordCheckpoint(ctx context.Context, digest string, seat sch
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	writer := store.CheckpointWriter{AccountID: seat.AccountID, Provider: seat.Provider}
+	writer := store.CheckpointWriter{AccountID: seat.AccountID, Provider: seat.Provider, GroupKnown: true, GroupID: seat.GroupID}
 	if err := gw.Store.RecordCheckpoint(ctx, digest, writer); err != nil {
 		slog.Error("could not save compaction writer", "error", err)
 	}

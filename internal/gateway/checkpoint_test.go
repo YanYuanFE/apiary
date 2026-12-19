@@ -7,13 +7,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
+	"github.com/apiary-dev/apiary/internal/store"
 )
 
-func TestCompactionPinsWriter(t *testing.T) {
+func TestCompactionPrefersWriter(t *testing.T) {
 	const seal = `{"type":"compaction_summary","encrypted_content":"owned"}`
 	const use = `{"model":"gpt-5","input":[` + seal + `,{"type":"compaction","encrypted_content":"unknown"},{"role":"user","content":"next"}]}`
 	for _, path := range []string{"/v1/responses/compact", "/responses/compact", "/v1/responses"} {
@@ -21,7 +23,7 @@ func TestCompactionPinsWriter(t *testing.T) {
 			calls, reject := 0, false
 			g, key, _ := parityGateway(t, provider.ProviderCodex, func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
 				calls++
-				if seat.AccountID != "a" {
+				if seat.AccountID != "a" && !reject {
 					t.Fatalf("sent sealed history to %s", seat.AccountID)
 				}
 				if calls == 1 {
@@ -42,7 +44,7 @@ data: {"type":"response.completed","response":{"id":"cmp","output":[]}}
 				if ctx.Value(checkpointKey{}) != true || !strings.Contains(string(body), "owned") || strings.Contains(string(body), "old input") {
 					t.Fatalf("bad checkpoint replay %s", body)
 				}
-				if reject {
+				if reject && seat.AccountID == "a" {
 					return 502, true
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -77,21 +79,21 @@ data: {"type":"response.completed","response":{"id":"cmp","output":[]}}
 			}
 			reject = true
 			before := calls
-			if r := parityPost(g, key, "/v1/responses", use); r.Code != 502 || calls != before+1 {
+			if r := parityPost(g, key, "/v1/responses", use); r.Code != 200 || calls != before+2 {
 				t.Fatal(r.Code, r.Body.String(), calls)
 			}
 			a.Quota5hUsedPct = 100
-			if r := parityPost(g, key, "/v1/responses", use); r.Code != 429 || calls != before+1 {
+			if r := parityPost(g, key, "/v1/responses", use); r.Code != 200 || calls != before+3 {
 				t.Fatal(r.Code, r.Body.String(), calls)
 			}
 			a.Quota5hUsedPct = 0
 			a.GroupID = "other"
-			if r := parityPost(g, key, "/v1/responses", use); r.Code != 400 || !strings.Contains(r.Body.String(), "compaction_account_unavailable") || calls != before+1 {
+			if r := parityPost(g, key, "/v1/responses", use); r.Code != 400 || !strings.Contains(r.Body.String(), "compaction_account_unavailable") || calls != before+3 {
 				t.Fatal(r.Code, r.Body.String(), calls)
 			}
 			a.GroupID = ""
 			a.Status = hive.StatusPaused
-			if r := parityPost(g, key, "/v1/responses", use); r.Code != 400 || calls != before+1 {
+			if r := parityPost(g, key, "/v1/responses", use); r.Code != 200 || calls != before+4 {
 				t.Fatal(r.Code, r.Body.String(), calls)
 			}
 		})
@@ -134,6 +136,7 @@ func TestOnlyAuxiliaryCallMayLeaveOutKnownCompaction(t *testing.T) {
 	if r := parityPost(g, key, "/v1/responses/compact", `{"model":"gpt-5","input":"old"}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body.String())
 	}
+	g.refusals.note("a", "b", time.Now())
 	g.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) {
 		return []scheduler.Seat{{AccountID: "b", Provider: provider.ProviderCodex, Status: hive.StatusReady}}, nil
 	}
@@ -151,6 +154,48 @@ func TestOnlyAuxiliaryCallMayLeaveOutKnownCompaction(t *testing.T) {
 		}
 	}
 	if calls != 5 {
+		t.Fatal(calls)
+	}
+}
+
+func TestCheckpointReaderRefusalScopedToPair(t *testing.T) {
+	const input = `{"model":"gpt-5","input":[{"type":"compaction","encrypted_content":"seal"}]}`
+	var calls []string
+	g, key, _ := parityGateway(t, provider.ProviderCodex, func(ctx context.Context, s scheduler.Seat, r *http.Request, b []byte, w http.ResponseWriter) (int, bool) {
+		calls = append(calls, s.AccountID)
+		if !strings.Contains(string(b), "seal") || ctx.Value(checkpointKey{}) != true {
+			t.Fatal("checkpoint was dropped")
+		}
+		if s.AccountID == "b" {
+			getErrorCallback(ctx)("invalid_encrypted_content", "unreadable", "")
+			return 400, true
+		}
+		fmt.Fprint(w, `{"status":"completed","output":[]}`)
+		return 200, false
+	})
+	g.SeatsFunc = func(ctx context.Context) ([]scheduler.Seat, error) {
+		return []scheduler.Seat{
+			{AccountID: "other", GroupID: "foreign", Provider: provider.ProviderCodex, Status: hive.StatusReady},
+			{AccountID: "denied", DeniedModels: []string{"gpt-5"}, Provider: provider.ProviderCodex, Status: hive.StatusReady},
+			{AccountID: "b", Provider: provider.ProviderCodex, Status: hive.StatusReady},
+			{AccountID: "c", Provider: provider.ProviderCodex, Status: hive.StatusReady},
+		}, nil
+	}
+	g.OnUpstreamStatus = func(_ context.Context, account, model string, code int) {
+		if code != 200 {
+			t.Errorf("reader penalized: %s %d", account, code)
+		}
+	}
+	digests, _ := checkpointInput([]byte(input))
+	for _, writer := range []string{"a", "a", "d"} {
+		if err := g.Store.RecordCheckpoint(t.Context(), digests[0], store.CheckpointWriter{AccountID: writer, Provider: provider.ProviderCodex, GroupKnown: true}); err != nil {
+			t.Fatal(err)
+		}
+		if r := parityPost(g, key, "/v1/responses", input); r.Code != 200 {
+			t.Fatal(r.Code, r.Body.String())
+		}
+	}
+	if strings.Join(calls, ",") != "b,c,c,b,c" {
 		t.Fatal(calls)
 	}
 }

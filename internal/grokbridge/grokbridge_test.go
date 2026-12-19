@@ -137,7 +137,12 @@ func TestWorkerHandlerHeadersAndTransient401(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	cli := filepath.Join(t.TempDir(), "grok")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	h := NewWorkerHandler(Config{
+		GrokBin:    cli,
 		VolumeDir:  volDir,
 		BaseURL:    srv.URL + "/v1",
 		HTTPClient: srv.Client(),

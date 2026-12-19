@@ -733,6 +733,11 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 }
 
 func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, resp *http.Response, onCompleted func([]byte), prepared ...*preparedResponses) {
+	for _, key := range []string{"Retry-After", "Retry-After-Ms"} {
+		if v := resp.Header.Get(key); v != "" {
+			w.Header().Set(key, v)
+		}
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(resp.StatusCode)
@@ -791,7 +796,10 @@ func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Res
 	}
 	terminal := collectTerminal(ctx, resp.Body, w, prepared...)
 	if terminal.failed {
-		provider.DecodeStreamError([]byte(terminal.data)).WriteHTTP(w)
+		e := provider.DecodeStreamError([]byte(terminal.data))
+		headers := provider.WithWaitHeaders(resp.Header, e.RetryAfter, e.RetryAfterMs)
+		e.RetryAfter, e.RetryAfterMs = headers.Get("Retry-After"), headers.Get("Retry-After-Ms")
+		e.WriteHTTP(w)
 		return
 	}
 	if len(terminal.Response) == 0 {

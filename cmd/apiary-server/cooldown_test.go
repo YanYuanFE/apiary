@@ -64,13 +64,8 @@ func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
 		t.Fatalf("post-undo plain 403 should restart at 30s, got dur=%v ok=%v", dur, ok)
 	}
 
-	// 6. 529 overloaded honors carried retry-after up to 10m cap (Magpie #9332).
-	dur, ok = tr.RecordFailureWithWait("acc-codex-529", "default", 529, 371*time.Second, cur)
-	if !ok || dur != 371*time.Second {
-		t.Fatalf("529 with 371s retry-after: got dur=%v ok=%v, want 371s", dur, ok)
-	}
-	dur, ok = tr.RecordFailureWithWait("acc-codex-529-cap", "default", 529, 2*time.Hour, cur)
-	if !ok || dur != 10*time.Minute {
-		t.Fatalf("529 with 2h retry-after must cap at 10m: got dur=%v ok=%v", dur, ok)
+	// Overload belongs to one model. Do not also rest the whole quota pool.
+	if _, ok := tr.RecordFailureWithWait("acc-codex-529", "gpt", 529, 371*time.Second, cur); ok {
+		t.Fatal("529 caused duplicate pool rest")
 	}
 }

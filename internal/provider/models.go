@@ -444,14 +444,15 @@ func AccountServesClaudeModel(allowedModels, extraModels, deniedModels, knownGat
 }
 
 type volumeMemoEntry struct {
-	gen         uint64
-	checkedAt   time.Time
-	modTimeNano int64
-	size        int64
-	catPath     string
-	catModNano  int64
-	catSize     int64
-	parsed      ClaudeVolumeModels
+	gen          uint64
+	checkedAt    time.Time
+	modTimeNano  int64
+	size         int64
+	tokenCatalog bool
+	catPath      string
+	catModNano   int64
+	catSize      int64
+	parsed       ClaudeVolumeModels
 }
 
 var (
@@ -527,8 +528,21 @@ func DiscoverClaudeVolume(volumeDir string) ClaudeVolumeModels {
 		return cloneVolumeModels(entry.parsed)
 	}
 
+	tokenCatalog := isTokenVolume(cleanDir)
 	statePath := filepath.Join(cleanDir, ".claude.json")
 	st, err := os.Stat(statePath)
+	if os.IsNotExist(err) && tokenCatalog {
+		var out ClaudeVolumeModels
+		addTokenModels(cleanDir, func(id, name string) {
+			if name == "" {
+				name = id
+			}
+			if !IsBuiltinClaudeModel(id) {
+				out.ExtraModels = append(out.ExtraModels, ModelOption{ID: id, Name: name, Family: ModelFamily(id), Gated: true})
+			}
+		})
+		return commitMemo(volumeMemoEntry{checkedAt: now, tokenCatalog: true, parsed: out})
+	}
 	if err != nil {
 		entry := volumeMemoEntry{checkedAt: now}
 		if ok && !os.IsNotExist(err) {
@@ -542,7 +556,7 @@ func DiscoverClaudeVolume(volumeDir string) ClaudeVolumeModels {
 	sz := st.Size()
 
 	// Fast path: neither .claude.json nor its resolved model-catalog file (if any) changed in mtime or size!
-	if ok && cached.modTimeNano == modNano && cached.size == sz {
+	if ok && !tokenCatalog && !cached.tokenCatalog && cached.modTimeNano == modNano && cached.size == sz {
 		curCatMod, curCatSz := statOptionalFile(cached.catPath)
 		if curCatMod == cached.catModNano && curCatSz == cached.catSize {
 			cached.checkedAt = now
@@ -557,13 +571,14 @@ func DiscoverClaudeVolume(volumeDir string) ClaudeVolumeModels {
 	}
 
 	return commitMemo(volumeMemoEntry{
-		checkedAt:   now,
-		modTimeNano: modNano,
-		size:        sz,
-		catPath:     catPath,
-		catModNano:  catMod,
-		catSize:     catSz,
-		parsed:      parsed,
+		checkedAt:    now,
+		modTimeNano:  modNano,
+		tokenCatalog: tokenCatalog,
+		size:         sz,
+		catPath:      catPath,
+		catModNano:   catMod,
+		catSize:      catSz,
+		parsed:       parsed,
 	})
 }
 
@@ -669,7 +684,13 @@ func parseClaudeVolumeFiles(volumeDir, statePath string) (ClaudeVolumeModels, st
 	var catMod, catSz int64
 	org := strings.TrimSpace(raw.Account.Org)
 	acct := strings.TrimSpace(raw.Account.Account)
-	if org != "" && acct != "" && filepath.Base(org) == org && org != "." && org != ".." && !strings.ContainsAny(org, `/\`) {
+	if isTokenVolume(volumeDir) {
+		addTokenModels(volumeDir, func(id, name string) {
+			if !deniedSet[id] {
+				addExtra(id, name)
+			}
+		})
+	} else if org != "" && acct != "" && filepath.Base(org) == org && org != "." && org != ".." && !strings.ContainsAny(org, `/\`) {
 		sum := sha256.Sum256([]byte(acct))
 		catName := org + "-" + hex.EncodeToString(sum[:])[:12] + "-cc.json"
 		catPath = filepath.Join(volumeDir, "cache", "model-catalog", catName)
@@ -785,4 +806,70 @@ func AgyContextLength(id string) int {
 		return 1000000
 	}
 	return 1048576
+}
+
+// Restrict token catalogs to dedicated account volumes. Claude also accepts
+// the setup token via settings.json when no .setup_token file exists.
+func isTokenVolume(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, ".credentials.json")); !os.IsNotExist(err) {
+		return false
+	}
+	st, err := os.Lstat(filepath.Join(dir, ".setup_token"))
+	if err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+		return true
+	}
+	b, _, err := readBoundedFile(filepath.Join(dir, "settings.json"), maxClaudeStateMB)
+	var settings struct{ Env map[string]string }
+	return err == nil && json.Unmarshal(b, &settings) == nil && strings.HasPrefix(strings.TrimSpace(settings.Env["CLAUDE_CODE_OAUTH_TOKEN"]), "sk-ant-oat")
+}
+
+// Setup-token volumes belong to one account. A newer badges file is
+// authoritative for membership, but the full catalog supplies display names.
+func addTokenModels(dir string, add func(string, string)) {
+	type model struct{ ID, Name string }
+	type catalog struct {
+		Version   int
+		FetchedAt float64
+		Catalog   struct {
+			Surface string
+			Config  struct{ Models []model }
+		}
+	}
+	newest := func(pattern string) *catalog {
+		var best *catalog
+		matches, _ := filepath.Glob(filepath.Join(dir, "cache", "model-catalog", pattern))
+		for _, p := range matches {
+			st, err := os.Lstat(p)
+			if err != nil || !st.Mode().IsRegular() {
+				continue
+			}
+			b, _, err := readBoundedFile(p, maxClaudeStateMB)
+			var c catalog
+			if err == nil && json.Unmarshal(b, &c) == nil && c.Version == 2 && c.Catalog.Surface == "cc" && c.Catalog.Config.Models != nil && (best == nil || c.FetchedAt > best.FetchedAt) {
+				best = &c
+			}
+		}
+		return best
+	}
+	full, ids := newest("tok-*-cc.json"), newest("tok-*-cc.badges.json")
+	names := map[string]string{}
+	if full != nil {
+		for _, m := range full.Catalog.Config.Models {
+			names[CanonicalClaudeAPIID(m.ID)] = m.Name
+		}
+		if ids == nil || ids.FetchedAt <= full.FetchedAt {
+			ids = full
+		}
+	}
+	if ids == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, m := range ids.Catalog.Config.Models {
+		id := CanonicalClaudeAPIID(m.ID)
+		if id != "" && !seen[id] {
+			add(id, names[id])
+			seen[id] = true
+		}
+	}
 }

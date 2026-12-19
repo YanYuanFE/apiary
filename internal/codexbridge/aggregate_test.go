@@ -222,3 +222,20 @@ func TestBufferedProgressSurvivesFailureOrCut(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerPreservesHTTPWaitOnStreamFailure(t *testing.T) {
+	const wire = "data: " + `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","status":529,"message":"overloaded","headers":{"retry-after-ms":"1000"}}}}` + "\n\n"
+	for _, stream := range []bool{true, false} {
+		h := &WorkerHandler{}
+		w := httptest.NewRecorder()
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Retry-After": {"371"}}, Body: io.NopCloser(strings.NewReader(wire))}
+		if stream {
+			h.relaySSE(t.Context(), w, resp, nil)
+		} else {
+			h.aggregateSSEToJSON(w, resp, nil)
+		}
+		if w.Header().Get("Retry-After") != "371" || w.Header().Get("Retry-After-Ms") != "" {
+			t.Fatal(stream, w.Header(), w.Body.String())
+		}
+	}
+}

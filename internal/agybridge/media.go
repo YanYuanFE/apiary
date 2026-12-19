@@ -164,8 +164,8 @@ func lastAssistantIndex(msgs []chatMessage) int {
 
 // hasCurrentPdf reports whether any user/tool message after the last assistant turn contains a PDF part.
 func hasCurrentPdf(msgs []chatMessage) bool {
-	cutoff := lastAssistantIndex(msgs)
-	for i := cutoff + 1; i < len(msgs); i++ {
+	cutoff, end := mediaBoundary(msgs)
+	for i := max(0, cutoff); i < len(msgs); i++ {
 		role := strings.ToLower(strings.TrimSpace(msgs[i].Role))
 		if role != "user" && role != "tool" {
 			continue
@@ -174,7 +174,10 @@ func hasCurrentPdf(msgs []chatMessage) bool {
 		if !ok {
 			continue
 		}
-		for _, raw := range arr {
+		for j, raw := range arr {
+			if i == cutoff && j < end {
+				continue
+			}
 			if item, ok := raw.(map[string]any); ok && isPdfPart(item) {
 				return true
 			}
@@ -649,4 +652,98 @@ func countAgyAttached(rawScreen string) int {
 	}
 	n, _ := strconv.Atoi(matches[len(matches)-1][1])
 	return n
+}
+
+const compactionSummaryPrefix = "Another language model started to solve this problem and produced a summary of its thinking process."
+
+// Parts before this boundary are history. Codex may keep only user
+// messages before its summary, including parts in the summary message.
+func mediaBoundary(msgs []chatMessage) (int, int) {
+	last := lastAssistantIndex(msgs)
+	summary := func(text string) bool { return strings.HasPrefix(strings.TrimSpace(text), compactionSummaryPrefix) }
+	for i := len(msgs) - 1; i > last; i-- {
+		if !strings.EqualFold(msgs[i].Role, "user") {
+			continue
+		}
+		if s, ok := msgs[i].Content.(string); ok && summary(s) {
+			return i, 0
+		}
+		parts, _ := msgs[i].Content.([]any)
+		for j := len(parts) - 1; j >= 0; j-- {
+			p, _ := parts[j].(map[string]any)
+			s, _ := p["text"].(string)
+			if (p["type"] == "text" || p["type"] == "input_text") && summary(s) {
+				return i, j
+			}
+		}
+	}
+	if last < 0 {
+		return -1, 0
+	}
+	parts, _ := msgs[last].Content.([]any)
+	return last, len(parts)
+}
+
+// Keep a contiguous suffix of at most three prior attachments and 4 MiB.
+// Do not modify the input used for session matching or stage an older PDF.
+func budgetMedia(msgs []chatMessage) []chatMessage {
+	last, end := mediaBoundary(msgs)
+	if last < 0 {
+		return msgs
+	}
+	out := append([]chatMessage(nil), msgs...)
+	count, size := 0, 0
+	full := false
+	for i := last; i >= 0; i-- {
+		parts, _ := msgs[i].Content.([]any)
+		n := len(parts)
+		if i == last {
+			n = min(n, end)
+		}
+		if n == 0 {
+			continue
+		}
+		copyParts := append([]any(nil), parts...)
+		out[i].Content = copyParts
+		for j := n - 1; j >= 0; j-- {
+			p, _ := parts[j].(map[string]any)
+			typ, _ := p["type"].(string)
+			var note string
+			switch typ {
+			case "file", "input_file":
+				if isPdfPart(p) {
+					if msgs[i].Role == "system" || msgs[i].Role == "developer" {
+						continue
+					}
+					note = agyOlderPDFNote
+				}
+			case "image", "image_url", "input_image", "video_url", "input_video":
+			default:
+				continue
+			}
+			if note == "" {
+				kind := "image"
+				if strings.Contains(typ, "video") {
+					kind = "video"
+				}
+				if !full {
+					var media []agyMedia
+					_, err := extractMsgParts([]any{p}, &media)
+					if err != nil || len(media) != 1 {
+						continue
+					}
+					kind = agyMediaKind(media[0].Type)
+					size += len(media[0].Data)
+					count++
+					if count <= 3 && size <= 4*agyMB {
+						continue
+					}
+					full = true
+				}
+				note = "[an earlier " + kind + ", not attached again]"
+			}
+			copyParts[j] = map[string]any{"type": "text", "text": note}
+		}
+	}
+	return out
 }

@@ -37,7 +37,8 @@ func (p *usagePoller) poll(ctx context.Context, accounts []store.HiveAccount, re
 	start := p.next
 	for i := range accounts {
 		a := accounts[(start+i)%len(accounts)]
-		if a.Status != hive.StatusReady || provider.UsesContainer(a.Provider) {
+		renewAgy := a.Provider == provider.ProviderAgy && a.Status == hive.StatusAuthExpired
+		if !renewAgy && a.Status != hive.StatusReady || provider.UsesContainer(a.Provider) {
 			done[i] = true
 			continue
 		}
@@ -98,7 +99,7 @@ func refreshWorkerUsage(rctx context.Context, dataDir string, st *store.Store, c
 	uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 	uResp.Body.Close()
 	uCancel()
-	if uResp.StatusCode == http.StatusUnauthorized {
+	if uResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(a.Provider, uResp) {
 		cooldownTracker.ClearAccount(a.ID)
 		_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusAuthExpired, "usage_poller", `{"reason":"usage_401"}`)
 		return true
@@ -133,8 +134,35 @@ func refreshWorkerUsage(rctx context.Context, dataDir string, st *store.Store, c
 	var rep provider.UsageReport
 	if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
 		if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
+			restoreAgyUsage(rctx, st, a, &rep)
 			return true
 		}
 	}
 	return false
+}
+
+func accountModelPool(a store.HiveAccount, model string) string {
+	pool := provider.ModelPool(a.Provider, model)
+	if a.Provider != provider.ProviderAgy || pool != "Gemini 4 Argon" {
+		return pool
+	}
+	var limits map[string]string
+	var quotas map[string]provider.PoolQuota
+	if json.Unmarshal([]byte(a.FamilyLimitsJSON), &limits) == nil {
+		_ = json.Unmarshal([]byte(limits[provider.PoolQuotaMetadata]), &quotas)
+	}
+	return provider.ResolvePool(pool, quotas)
+}
+
+// Caller owns the account lock and has verified egress and a live usage
+// reply from this account's worker. Never revive paused or restricted hives.
+func restoreAgyUsage(ctx context.Context, st *store.Store, a store.HiveAccount, rep *provider.UsageReport) bool {
+	if a.Provider != provider.ProviderAgy || a.Status != hive.StatusAuthExpired || rep.UsageScope != "full" || len(rep.Windows) == 0 {
+		return false
+	}
+	return st.RestoreAgySignIn(ctx, a.ID) == nil
+}
+
+func keepsSignIn(p provider.ProviderName, r *http.Response) bool {
+	return p == provider.ProviderGrok && r.Header.Get("X-Apiary-Sign-In") == "kept"
 }

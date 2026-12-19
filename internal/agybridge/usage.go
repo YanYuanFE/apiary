@@ -80,11 +80,11 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	args := []string{"usage", "--output-format", "json"}
 	var earlier string
 	if dir := usageOnlyDir(homeDir, tmpDir, time.Now()); dir != "" {
-		_ = run(append([]string{"--gemini_dir", dir}, args...)...)
+		probeErr := run(append([]string{"--gemini_dir", dir}, args...)...)
 		if runCtx.Err() != nil {
 			return nil, runCtx.Err()
 		}
-		if report, err := ParseUsageJSON(stdout.Bytes()); err == nil && len(report.Windows) > 0 {
+		if report, err := ParseUsageJSON(stdout.Bytes()); probeErr == nil && err == nil && len(report.Windows) > 0 {
 			return report, nil
 		}
 		earlier = stderr.String()
@@ -103,6 +103,9 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 			return nil, fmt.Errorf("agy usage failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
 		}
 		return nil, errors.New("agy usage returned empty output")
+	}
+	if runErr != nil {
+		return nil, fmt.Errorf("agy usage failed: %w", runErr)
 	}
 	return ParseUsageJSON([]byte(rawOut))
 }
@@ -248,7 +251,7 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 			Family   string   `json:"family"`
 			Pool     string   `json:"pool"`
 			Models   []string `json:"models"`
-			Used     float64  `json:"used"`
+			Used     *float64 `json:"used"`
 			Span     int64    `json:"span"`
 			ResetsAt string   `json:"resetsAt"`
 			Aside    bool     `json:"aside"`
@@ -283,7 +286,10 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 	}
 
 	// Official `agy usage --output-format json` format: command.data.groups[].buckets[].
-	if parsed.Command != nil && len(parsed.Command.Data.Groups) > 0 {
+	if parsed.Command != nil {
+		if parsed.Command.Name != "usage" || parsed.Status != "SUCCESS" {
+			return nil, errors.New("not a successful agy usage report")
+		}
 		for _, g := range parsed.Command.Data.Groups {
 			pool := firstNonEmpty(g.DisplayName, g.DisplayNameSnake, g.Name, "Quota")
 			pool = agyPoolModelsSuffixRe.ReplaceAllString(pool, "")
@@ -323,11 +329,17 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 				trackSummary(key, used, resetsAt)
 			}
 		}
+		if len(rep.Windows) == 0 {
+			return nil, errors.New("agy usage has no measurable buckets")
+		}
 		return rep, nil
 	}
 
 	// Fallback: flat windows format.
 	for _, w := range parsed.Windows {
+		if w.Used == nil || *w.Used < 0 || *w.Used > 100 || firstNonEmpty(w.Pool, w.Name, w.Model, w.Family) == "" {
+			continue
+		}
 		key := "7d"
 		if w.Span > 0 && w.Span < 24*3600 {
 			key = "5h"
@@ -339,47 +351,17 @@ func ParseUsageJSON(raw []byte) (*provider.UsageReport, error) {
 			Family:      w.Family,
 			Pool:        w.Pool,
 			Models:      w.Models,
-			Utilization: w.Used,
+			Utilization: *w.Used,
 			SpanSeconds: w.Span,
 			ResetsAt:    w.ResetsAt,
 		}
 		rep.Windows = append(rep.Windows, uw)
-		trackSummary(key, w.Used, w.ResetsAt)
+		trackSummary(key, *w.Used, w.ResetsAt)
+	}
+	if len(rep.Windows) == 0 {
+		return nil, errors.New("agy usage has no measurable windows")
 	}
 	return rep, nil
-}
-
-// ResolveAgyModel maps a requested model + optional reasoning_effort into agy's model flag
-// (aligning with opencode-agy-tui-auth's efforts.mjs: default high when effort omitted).
-func ResolveAgyModel(model, effort string) string {
-	m := strings.TrimSpace(model)
-	if m == "" {
-		m = "claude-sonnet-5-5"
-	}
-	// If caller already specified an explicit variant suffix, keep it.
-	low := strings.ToLower(m)
-	for _, suf := range []string{"-low", "-medium", "-high", "-xhigh"} {
-		if strings.HasSuffix(low, suf) {
-			return m
-		}
-	}
-	eff := strings.ToLower(strings.TrimSpace(effort))
-	if eff == "" {
-		eff = "high"
-	}
-	switch eff {
-	case "minimal":
-		eff = "low"
-	case "max":
-		eff = "high"
-	}
-	if strings.Contains(low, "gpt-oss") {
-		return m + "-medium"
-	}
-	if eff == "xhigh" && !strings.Contains(low, "hydrogen") {
-		eff = "high"
-	}
-	return m + "-" + eff
 }
 
 // Quota reads need the sign-in, never a second backend scanning live conversations.

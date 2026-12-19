@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/apiary-dev/apiary/internal/provider"
@@ -102,8 +103,14 @@ func (c *irCollector) responseSnapshot(key string, item map[string]any) {
 			field = "summary"
 		}
 		parts, _ := item[field].([]any)
+		if thought && !slices.ContainsFunc(parts, func(v any) bool { p, _ := v.(map[string]any); s, _ := p["text"].(string); return s != "" }) {
+			parts, _ = item["content"].([]any)
+		}
 		for idx, raw := range parts {
 			part, _ := raw.(map[string]any)
+			if thought && part["type"] != nil && part["type"] != "summary_text" && part["type"] != "reasoning_text" && part["type"] != "text" {
+				continue
+			}
 			text, _ := part["text"].(string)
 			if part["type"] == "refusal" {
 				text, _ = part["refusal"].(string)
@@ -156,6 +163,7 @@ func (c *irCollector) cancelledResponse() {
 }
 
 func (c *irCollector) feedResponse(typ string, m map[string]any) {
+	typ = responseEventKind(typ)
 	item, _ := m["item"].(map[string]any)
 	resp, _ := m["response"].(map[string]any)
 	c.replyID(resp)
@@ -169,7 +177,7 @@ func (c *irCollector) feedResponse(typ string, m map[string]any) {
 	case "response.output_text.delta", "response.output_text.done", "response.refusal.delta", "response.refusal.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_text.delta", "response.reasoning_text.done":
 		thought := strings.HasPrefix(typ, "response.reasoning")
 		index := "content_index"
-		if thought {
+		if strings.HasPrefix(typ, "response.reasoning_summary") {
 			index = "summary_index"
 		}
 		key := fmt.Sprintf("%s/%d", c.incoming.key(m, nil), jsonInt64(m[index]))

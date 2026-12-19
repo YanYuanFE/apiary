@@ -126,6 +126,16 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
 		return fmt.Errorf("apply schema v1: %w", err)
 	}
+	// A NULL group marks pre-pooling checkpoints. Their writer must still be present.
+	var hasGroup int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('response_checkpoints') WHERE name='group_id'`).Scan(&hasGroup); err != nil {
+		return err
+	}
+	if hasGroup == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE response_checkpoints ADD COLUMN group_id TEXT`); err != nil {
+			return err
+		}
+	}
 	// Idempotent upgrade: add local_port column to existing egress_nodes tables and backfill stable ports.
 	var hasLocalPort int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('egress_nodes') WHERE name = 'local_port'`).Scan(&hasLocalPort); err == nil && hasLocalPort == 0 {
@@ -365,7 +375,35 @@ func (s *Store) TransitionHiveStatus(ctx context.Context, accountID string, to h
 	if err := tx.QueryRowContext(ctx, `SELECT status FROM hive_accounts WHERE id = ?`, accountID).Scan(&current); err != nil {
 		return fmt.Errorf("read hive status %s: %w", accountID, err)
 	}
-	from := hive.Status(current)
+	if err := transitionHiveTx(ctx, tx, accountID, hive.Status(current), to, actor, detailJSON, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RestoreAgySignIn commits both transitions and their audit rows together.
+// A cancelled poll must never leave an account stranded in PROBE_EGRESS.
+func (s *Store) RestoreAgySignIn(ctx context.Context, id string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var state hive.Status
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM hive_accounts WHERE id=? AND provider=? AND status=?`, id, provider.ProviderAgy, hive.StatusAuthExpired).Scan(&state); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, to := range []hive.Status{hive.StatusProbeEgress, hive.StatusReady} {
+		if err := transitionHiveTx(ctx, tx, id, state, to, "usage_probe", `{"reason":"agy_usage_renewed"}`, now); err != nil {
+			return err
+		}
+		state = to
+	}
+	return tx.Commit()
+}
+
+func transitionHiveTx(ctx context.Context, tx *sql.Tx, accountID string, from, to hive.Status, actor, detailJSON, now string) error {
 	if err := hive.ValidateTransition(from, to); err != nil {
 		return err
 	}
@@ -379,7 +417,7 @@ func (s *Store) TransitionHiveStatus(ctx context.Context, accountID string, to h
 	); err != nil {
 		return fmt.Errorf("insert transition audit: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func decodeAllowedModelsJSON(raw string) []string {

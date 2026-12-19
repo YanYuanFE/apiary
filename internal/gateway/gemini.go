@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/provider"
 )
 
@@ -326,14 +328,11 @@ func (gw *Gateway) handleGeminiModelCall(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, guard.MaxInspectBytes+1))
-	if err != nil || int64(len(rawBody)) > guard.MaxInspectBytes {
-		writeGeminiErr(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 16MiB")
-		return
-	}
-	inspectable, ok := guard.DecodeBody(rawBody, r.Header.Get("Content-Encoding"))
-	if !ok {
-		writeGeminiErr(w, http.StatusBadRequest, "invalid_encoding", "unsupported content encoding")
+	hold := bodyReservation{gw: gw}
+	defer hold.release()
+	inspectable, failure := hold.readHTTP(w, r)
+	if failure != nil {
+		writeGeminiErr(w, failure.status, failure.code, failure.msg)
 		return
 	}
 	camelBody := geminiCamel(inspectable)
@@ -370,9 +369,13 @@ func (gw *Gateway) handleGeminiModelCall(w http.ResponseWriter, r *http.Request)
 	proxyReq.Header.Del("Content-Encoding")
 	proxyReq.Header.Set("Content-Type", "application/json")
 	proxyReq.ContentLength = int64(len(openAIBody))
-	proxyReq.Body = io.NopCloser(bytes.NewReader(openAIBody))
+	proxyReq.Body = newBytesReadCloser(openAIBody, &hold)
 
 	adapter := newGeminiResponseAdapter(r.Context(), w, model, stream, altSSE, hideThoughts)
+	if stream {
+		timer := time.AfterFunc(10*time.Second, adapter.keepAlive)
+		defer timer.Stop()
+	}
 	gw.handleTurn(adapter, proxyReq)
 	adapter.Finish()
 }
@@ -1109,6 +1112,7 @@ func geminiFileDataPart(mimeType, fileURI string) map[string]any {
 }
 
 type geminiResponseAdapter struct {
+	mu           sync.Mutex // serialize the one delayed header flush with writes
 	ctx          context.Context
 	dst          http.ResponseWriter
 	flusher      http.Flusher
@@ -1157,7 +1161,24 @@ func newGeminiResponseAdapter(ctx context.Context, dst http.ResponseWriter, mode
 
 func (a *geminiResponseAdapter) Header() http.Header { return a.hdr }
 
+func (a *geminiResponseAdapter) keepAlive() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.finished || a.streamBegun || a.streamErrEmitted || a.status >= 400 || a.jsonFallback || a.ctx.Err() != nil {
+		return
+	}
+	a.beginStream()
+	if a.flusher != nil {
+		a.flusher.Flush()
+	}
+}
+
 func (a *geminiResponseAdapter) WriteHeader(code int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.writeHeader(code)
+}
+func (a *geminiResponseAdapter) writeHeader(code int) {
 	if a.wroteHeader {
 		return
 	}
@@ -1172,14 +1193,21 @@ func (a *geminiResponseAdapter) WriteHeader(code int) {
 }
 
 func (a *geminiResponseAdapter) Flush() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.flusher != nil && a.streamBegun {
 		a.flusher.Flush()
 	}
 }
 
 func (a *geminiResponseAdapter) Write(p []byte) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.streamErrEmitted {
+		return len(p), nil
+	}
 	if !a.wroteHeader {
-		a.WriteHeader(http.StatusOK)
+		a.writeHeader(http.StatusOK)
 	}
 	if !a.stream || a.status >= 400 || a.jsonFallback {
 		return a.buf.Write(p)
@@ -1325,7 +1353,44 @@ func (a *geminiResponseAdapter) drainSSELines() {
 	}
 }
 
+// Before the first part, the error owns the HTTP response. Once the
+// stream has begun the same information belongs in a Google RPC event.
+func (a *geminiResponseAdapter) fail(e provider.StreamError, reason string) {
+	if a.streamErrEmitted {
+		return
+	}
+	a.streamErrEmitted = true
+	h := provider.WithWaitHeaders(a.hdr, e.RetryAfter, e.RetryAfterMs)
+	wait := provider.ParseRetryAfter(provider.ResponseErrorHeaders(h), time.Now())
+	secs := int(math.Ceil(wait.Seconds()))
+	if secs <= 0 {
+		secs = e.ResetsInSeconds
+	}
+	if !a.streamBegun {
+		if secs > 0 {
+			a.dst.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
+		writeGeminiErr(a.dst, e.Status, reason, e.Message)
+		return
+	}
+	errorObj := map[string]any{"code": e.Status, "message": e.Message, "status": geminiStatus(e.Status)}
+	var details []any
+	if reason != "" {
+		details = append(details, map[string]any{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason})
+	}
+	if secs > 0 {
+		details = append(details, map[string]any{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": strconv.Itoa(secs) + "s"})
+	}
+	if len(details) > 0 {
+		errorObj["details"] = details
+	}
+	a.emitStreamObj(map[string]any{"error": errorObj})
+}
+
 func (a *geminiResponseAdapter) handleStreamJSON(payload string) {
+	if a.streamErrEmitted {
+		return
+	}
 	var chunk struct {
 		ID    string       `json:"id"`
 		Model string       `json:"model"`
@@ -1361,31 +1426,12 @@ func (a *geminiResponseAdapter) handleStreamJSON(payload string) {
 		a.model = chunk.Model
 	}
 	if chunk.Error != nil {
-		errStatus := http.StatusBadGateway
-		errReason := ""
-		switch v := chunk.Error.Code.(type) {
-		case string:
-			errReason = strings.TrimSpace(v)
-		case float64:
-			if int(v) >= 400 && int(v) < 600 {
-				errStatus = int(v)
-			}
+		e := provider.DecodeStreamError([]byte(payload))
+		if v, ok := chunk.Error.Code.(float64); ok && v >= 400 && v < 600 {
+			e.Status = int(v)
 		}
-		errObj := map[string]any{
-			"code":    errStatus,
-			"message": chunk.Error.Message,
-			"status":  geminiStatus(errStatus),
-		}
-		if errReason != "" {
-			errObj["details"] = []any{
-				map[string]any{
-					"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
-					"reason": errReason,
-				},
-			}
-		}
-		a.streamErrEmitted = true
-		a.emitStreamObj(map[string]any{"error": errObj})
+		reason, _ := chunk.Error.Code.(string)
+		a.fail(e, reason)
 		return
 	}
 	if chunk.Usage != nil {
@@ -1430,13 +1476,15 @@ func (a *geminiResponseAdapter) handleStreamJSON(payload string) {
 }
 
 func (a *geminiResponseAdapter) Finish() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.finished {
 		return
 	}
 	a.finished = true
 
 	// Copy Retry-After header on 429/503 if present.
-	if ra := a.hdr.Get("Retry-After"); ra != "" {
+	if ra := a.hdr.Get("Retry-After"); !a.streamBegun && !a.streamErrEmitted && ra != "" {
 		a.dst.Header().Set("Retry-After", ra)
 	}
 
@@ -1451,7 +1499,12 @@ func (a *geminiResponseAdapter) Finish() {
 
 	if a.status >= 400 {
 		code, msg := parseUpstreamErrorBody(a.buf.Bytes())
-		writeGeminiErr(a.dst, a.status, code, msg)
+		e := provider.DecodeStreamError(a.buf.Bytes())
+		e.Status, e.Message = a.status, msg
+		a.fail(e, code)
+		if !a.altSSE && a.streamBegun {
+			_, _ = a.dst.Write([]byte("]"))
+		}
 		return
 	}
 

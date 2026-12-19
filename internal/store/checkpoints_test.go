@@ -15,8 +15,8 @@ func TestCheckpointRetentionAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := CheckpointWriter{"a", provider.ProviderCodex}
-	last := CheckpointWriter{"b", provider.ProviderCodex}
+	first := CheckpointWriter{AccountID: "a", Provider: provider.ProviderCodex, GroupKnown: true, GroupID: "group"}
+	last := CheckpointWriter{AccountID: "b", Provider: provider.ProviderCodex}
 	for digest, writer := range map[string]CheckpointWriter{"first": first, "last": last} {
 		if err := s.RecordCheckpoint(ctx, digest, writer); err != nil {
 			t.Fatal(err)
@@ -43,7 +43,7 @@ func TestCheckpointRetentionAndRestart(t *testing.T) {
 	}
 	find(first)
 	if _, err := s.writeDB.ExecContext(ctx, `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1024)
-		INSERT INTO response_checkpoints SELECT 'digest-'||i, 'b', 'codex', ?+i FROM n`, time.Now().UnixNano()); err != nil {
+		INSERT INTO response_checkpoints(digest, account_id, provider, created_at) SELECT 'digest-'||i, 'b', 'codex', ?+i FROM n`, time.Now().UnixNano()); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RecordCheckpoint(ctx, "fresh", first); err != nil {

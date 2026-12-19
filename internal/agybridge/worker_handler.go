@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/provider"
 )
 
@@ -367,7 +368,7 @@ func (h *WorkerHandler) resolveModelForTurn(ctx context.Context, model, reasonin
 			return target
 		}
 	}
-	return ResolveAgyModel(m, reasoningEffort)
+	return m
 }
 
 func matchLegacyAgyModelRoute(asked string, routes map[string]agyEffortRoute) (agyEffortRoute, bool) {
@@ -696,9 +697,13 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusServiceUnavailable, "api_error", "agy_binary_missing", "official agy binary not staged in /runtimes/agy")
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, guard.MaxRequestBytes+1))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "read_body_error", err.Error())
+		return
+	}
+	if len(rawBody) > guard.MaxRequestBytes {
+		writeErr(w, 413, "invalid_request_error", "request_too_large", "request body exceeds 512 MiB")
 		return
 	}
 	var req chatReq
@@ -834,7 +839,7 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 				if isGeminiModel {
 					rPDFSink = &rPDFs
 				}
-				lastPart, rerr := extractMsgPartsWithPDF(req.Messages[len(req.Messages)-1].Content, &rMedia, rPDFSink, false, false)
+				lastPart, rerr := extractMsgPartsWithPDF(budgetMedia(req.Messages)[len(req.Messages)-1].Content, &rMedia, rPDFSink, false, false)
 				lastText := strings.TrimSpace(cloakAgyUser(lastPart))
 				if rerr == nil && (lastText != "" || len(rMedia) > 0 || len(rPDFs) > 0) && len(lastText) <= maxPasteBytes {
 					if len(rPDFs) > 0 {
@@ -1797,6 +1802,7 @@ func buildTranscriptPromptWithMediaAndPDF(req chatReq, allowPDF bool) (string, [
 	if allowPDF {
 		pdfSink = &pdfs
 	}
+	req.Messages = budgetMedia(req.Messages)
 	if len(req.Messages) == 1 && strings.EqualFold(req.Messages[0].Role, "user") {
 		txt, err := extractMsgPartsWithPDF(req.Messages[0].Content, &media, pdfSink, false, false)
 		return cloakAgyUser(txt), media, pdfs, err

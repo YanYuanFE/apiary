@@ -147,9 +147,13 @@ func arrayItems(raw []byte) []byte {
 }
 
 var errMissingResponse = errors.New("previous_response_id not found or expired; resend full conversation input")
-var errHistoryLarge = errors.New("combined conversation exceeds 16 MiB")
+var errHistoryLarge = errors.New("combined conversation exceeds 512 MiB")
 
 func (h *responseHistory) prepare(scope historyScope, body []byte, warmup bool) ([]byte, *historyTurn, error) {
+	return h.prepareReserved(scope, body, warmup, nil)
+}
+
+func (h *responseHistory) prepareReserved(scope historyScope, body []byte, warmup bool, hold *bodyReservation) ([]byte, *historyTurn, error) {
 	var q map[string]json.RawMessage
 	if json.Unmarshal(body, &q) != nil || q == nil {
 		return nil, nil, errors.New("expected Responses JSON object")
@@ -181,26 +185,53 @@ func (h *responseHistory) prepare(scope historyScope, body []byte, warmup bool) 
 		if t.parent == nil {
 			return nil, nil, errMissingResponse
 		}
-		var merged []byte
-		for _, chunk := range t.parent.chunks {
-			if len(merged)+len(chunk.items) > int(guard.MaxInspectBytes) {
-				return nil, nil, errHistoryLarge
-			}
-			if len(merged) > 0 {
-				merged = append(merged, ',')
-			}
-			merged = append(merged, chunk.items...)
-		}
-		merged = joinItems(merged, t.input)
-		q["input"] = append(append([]byte{'['}, merged...), ']')
+		// The chunks and current input are validated JSON array contents.
+		// Size the combined envelope first, then assemble it in a single allocation.
+		delete(q, "input")
 		delete(q, "previous_response_id")
-		var err error
-		body, err = json.Marshal(q)
+		rest, err := json.Marshal(q)
 		if err != nil {
 			return nil, nil, err
 		}
+		const prefix = `{"input":[`
+		size := int64(len(prefix) + len(t.input) + 2)
+		if len(q) > 0 {
+			size += int64(len(rest) - 1)
+		}
+		for _, chunk := range t.parent.chunks {
+			size += int64(len(chunk.items) + 1)
+		}
+		if len(t.input) == 0 && len(t.parent.chunks) > 0 {
+			size--
+		}
+		if size > guard.MaxRequestBytes {
+			return nil, nil, errHistoryLarge
+		}
+		if hold != nil {
+			if err := hold.reserve(size); err != nil {
+				return nil, nil, err
+			}
+		}
+		body = make([]byte, 0, size)
+		body = append(body, prefix...)
+		for i, chunk := range t.parent.chunks {
+			if i > 0 {
+				body = append(body, ',')
+			}
+			body = append(body, chunk.items...)
+		}
+		if len(t.parent.chunks) > 0 && len(t.input) > 0 {
+			body = append(body, ',')
+		}
+		body = append(body, t.input...)
+		body = append(body, ']')
+		if len(q) > 0 {
+			body = append(body, ',')
+			body = append(body, rest[1:len(rest)-1]...)
+		}
+		body = append(body, '}')
 	}
-	if int64(len(body)) > guard.MaxInspectBytes {
+	if int64(len(body)) > guard.MaxRequestBytes {
 		return nil, nil, errHistoryLarge
 	}
 	if !warmup && scope.socket == "" && string(q["store"]) == "false" {
@@ -209,8 +240,17 @@ func (h *responseHistory) prepare(scope historyScope, body []byte, warmup bool) 
 	return body, t, nil
 }
 
+func historyErrorType(err error) string {
+	if err == errBodyBusy {
+		return "server_error"
+	}
+	return "invalid_request_error"
+}
+
 func historyError(err error) (int, string) {
 	switch err {
+	case errBodyBusy:
+		return 503, "body_busy"
 	case errMissingResponse:
 		return 400, "previous_response_not_found"
 	case errHistoryLarge:

@@ -51,3 +51,18 @@ func TestAgySeparateQuotaWindows(t *testing.T) {
 		t.Fatal(limits)
 	}
 }
+
+func TestArgonExhaustionFollowsAccountBuckets(t *testing.T) {
+	for _, dedicated := range []bool{false, true} {
+		limits := map[string]string{provider.PoolQuotaMetadata: `{"Gemini":{}}`}
+		pool := "Gemini"
+		if dedicated {
+			pool = "Gemini 4 Argon"
+			limits[provider.PoolQuotaMetadata] = `{"Gemini":{},"Gemini 4 Argon":{}}`
+		}
+		mergeAgyWindows(limits, &provider.UsageReport{UsageScope: "partial", Windows: []provider.UsageWindow{{Pool: "Gemini 4 Argon", Utilization: 100}}}, time.Now())
+		if limits["quota:"+pool] == "" || dedicated && limits["quota:Gemini"] != "" {
+			t.Fatal(limits)
+		}
+	}
+}

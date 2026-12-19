@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS response_checkpoints (
 	digest     TEXT PRIMARY KEY,
 	account_id TEXT NOT NULL,
 	provider   TEXT NOT NULL,
+	group_id TEXT,
 	created_at INTEGER NOT NULL
 );
 

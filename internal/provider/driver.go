@@ -113,6 +113,18 @@ type PoolQuota struct {
 	Reset5h, Reset7d time.Time
 }
 
+// ResolvePool maps a model to the account's reported quota bucket. Some
+// Agy plans share Argon with Gemini, others have a dedicated Argon bucket.
+func ResolvePool(pool string, quotas map[string]PoolQuota) string {
+	if pool == "Gemini 4 Argon" {
+		_, dedicated := quotas[pool]
+		if _, shared := quotas["Gemini"]; shared && !dedicated {
+			return "Gemini"
+		}
+	}
+	return pool
+}
+
 const PoolQuotaMetadata = "meta:pool_quota"
 
 // UsageReport is the canonical quota snapshot returned by every Hive Worker's /_internal/usage.

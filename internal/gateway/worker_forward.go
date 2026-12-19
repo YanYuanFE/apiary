@@ -17,6 +17,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
 	"github.com/apiary-dev/apiary/internal/codexbridge"
+	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 )
@@ -165,6 +166,14 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			writeErr(w, http.StatusBadRequest, "invalid_request_error", "protocol_translate_error", terr.Error())
 			return http.StatusBadRequest, false
 		}
+		limit := guard.MaxInspectBytes
+		if seat.Provider == provider.ProviderAgy {
+			limit = guard.MaxRequestBytes
+		}
+		if len(sendBody) > limit {
+			writeErr(w, 413, "invalid_request_error", "request_too_large", "Translated request exceeds the worker body limit")
+			return 413, false
+		}
 		targetPath := origReq.URL.Path
 		if compact {
 			targetPath = "/v1/responses/compact"
@@ -269,6 +278,23 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if part, _ := ctx.Value(wakeupPartKey{}).(*wakeupPart); part != nil {
 			part.shared = sharedTurn
 		}
+		// Only a foreign reader may fail over on an unreadable seal. Inspect
+		// without consuming other client errors or replaying billable output.
+		reader := ctx.Value(checkpointReaderKey{}) == true && resp.Header.Get("X-Apiary-No-Retry") != "1"
+		if reader && resp.StatusCode >= 400 {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			e := provider.DecodeStreamError(raw)
+			if err == nil && provider.RejectedHistory(e) && !provider.ResponseStarted(raw) {
+				if cb := getErrorCallback(ctx); cb != nil {
+					cb(e.Code, e.Message, "")
+				}
+				return resp.StatusCode, true
+			}
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+		}
 		// Retryable per-account or upstream failures before any response bytes are committed:
 		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
 		// 400 client/safety policy errors are NEVER retried.
@@ -300,6 +326,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				return resp.StatusCode, false
 			}
 			eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
+			if seat.Provider == provider.ProviderGrok && resp.StatusCode == 401 && resp.Header.Get("X-Apiary-Sign-In") == "kept" {
+				eCode = "sign_in_unrenewed"
+			}
 			if seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 && resp.Header.Get("X-Apiary-Quota") == "" {
 				secs, _ := strconv.Atoi(strings.TrimSpace(headers["retry-after"]))
 				if secs <= 0 && decodedErr.ResetsInSeconds > 0 {
@@ -374,28 +403,23 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				// An account refusal forbids retrying that identity. Gateway failover
 				// selects an untried account, just as for an HTTP refusal.
 				accountRefused := seat.Provider == provider.ProviderAgy && peek.status == 403 && ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
+				if reader && !peek.started && peek.failure != nil && provider.RejectedHistory(*peek.failure) {
+					if cb := getErrorCallback(ctx); cb != nil {
+						cb(peek.errCode, peek.errMsg, "")
+					}
+					return peek.status, true
+				}
 				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
 					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
-						headers := provider.ResponseErrorHeaders(resp.Header)
-						if peek.failure != nil {
-							if peek.failure.RetryAfterMs != "" && headers["retry-after-ms"] == "" {
-								if headers == nil {
-									headers = make(map[string]string)
-								}
-								headers["retry-after-ms"] = peek.failure.RetryAfterMs
+						h := resp.Header
+						if e := peek.failure; e != nil {
+							ra := e.RetryAfter
+							if ra == "" && e.ResetsInSeconds > 0 {
+								ra = strconv.Itoa(e.ResetsInSeconds)
 							}
-							if peek.failure.RetryAfter != "" && headers["retry-after"] == "" {
-								if headers == nil {
-									headers = make(map[string]string)
-								}
-								headers["retry-after"] = peek.failure.RetryAfter
-							} else if peek.failure.ResetsInSeconds > 0 && headers["retry-after"] == "" {
-								if headers == nil {
-									headers = make(map[string]string)
-								}
-								headers["retry-after"] = strconv.Itoa(peek.failure.ResetsInSeconds)
-							}
+							h = provider.WithWaitHeaders(h, ra, e.RetryAfterMs)
 						}
+						headers := provider.ResponseErrorHeaders(h)
 						*dst = headers
 					}
 					if onErr := getErrorCallback(ctx); onErr != nil {

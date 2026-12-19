@@ -44,6 +44,7 @@ type Seat struct {
 	ExtraModels       []string             // gated/extra models offered by this account's .claude.json / catalog
 	DeniedModels      []string             // models explicitly marked entitled=false in .claude.json
 	KnownGatedModels  []string             // pool-wide gated models discovered across accounts
+	OverloadUntil     time.Time            // vendor wait, not eligible for speculative probes
 	RestingUntil      time.Time
 	CooldownUntil     time.Time
 	TTFTMs            float64
@@ -58,9 +59,10 @@ type RequestContext struct {
 	Drain             *DrainState
 	Probes            *SpeedProbes
 	Provider          provider.ProviderName
-	RequireCatalog    bool   // bare model resolved to a different provider
-	RequiredAccountID string // strict writer affinity for native compaction, including on retries
-	RequiredGroupID   string // when non-empty, strictly restricts eligibility (including wakeups) to matching Seat.GroupID
+	RequireCatalog    bool // bare model resolved to a different provider
+	RequiredAccountID string
+	CheckpointReaders map[string]bool // nil unless replaying a pooled native compaction
+	RequiredGroupID   string          // when non-empty, strictly restricts eligibility (including wakeups) to matching Seat.GroupID
 	Model             string
 	StickyPodID       string
 	IsToolWakeup      bool // true when carrying tool_result for a parked MCP call
@@ -91,7 +93,7 @@ func (s Seat) Eligible(req RequestContext) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if s.Provider != req.Provider || s.NoEgress || req.RequiredAccountID != "" && s.AccountID != req.RequiredAccountID {
+	if s.Provider != req.Provider || s.NoEgress || req.CheckpointReaders != nil && !req.CheckpointReaders[s.AccountID] || req.RequiredAccountID != "" && s.AccountID != req.RequiredAccountID {
 		return false
 	}
 	// Strict group isolation in both directions: bound keys only use their group's hives and
@@ -144,7 +146,7 @@ func (s Seat) Eligible(req RequestContext) bool {
 			return false
 		}
 	}
-	if s.RestingUntil.After(now) {
+	if s.RestingUntil.After(now) || s.OverloadUntil.After(now) {
 		return false
 	}
 	pool := provider.ModelPool(req.Provider, effectiveModel)
@@ -157,18 +159,8 @@ func (s Seat) Eligible(req RequestContext) bool {
 	return true
 }
 
-// resolvePool maps a requested pool onto an account's reported quota buckets.
-// For Agy accounts without a dedicated "Gemini 4 Argon" bucket (e.g. Google AI Ultra
-// where Argon shares the Gemini pool), fall back to "Gemini" (matching agy-tui 0.1.95).
 func (s Seat) resolvePool(pool string) string {
-	if pool == "Gemini 4 Argon" && len(s.PoolQuotas) > 0 {
-		if _, hasArgon := s.PoolQuotas[pool]; !hasArgon {
-			if _, hasGemini := s.PoolQuotas["Gemini"]; hasGemini {
-				return "Gemini"
-			}
-		}
-	}
-	return pool
+	return provider.ResolvePool(pool, s.PoolQuotas)
 }
 
 // ForPool returns a copy with model-specific utilization for ranking.
@@ -243,12 +235,13 @@ func (s Seat) CooldownProbeEligible(req RequestContext) (time.Time, bool) {
 	}
 	cp.CooldownUntil = time.Time{}
 	cp.RestingUntil = time.Time{}
+	cp.OverloadUntil = time.Time{}
 	cp.FamilyCooldowns = nil
 	if !cp.Eligible(req) {
 		return time.Time{}, false
 	}
-	var until time.Time
-	if s.CooldownUntil.After(now) {
+	until := s.OverloadUntil
+	if s.CooldownUntil.After(now) && s.CooldownUntil.After(until) {
 		until = s.CooldownUntil
 	}
 	if s.RestingUntil.After(now) && s.RestingUntil.After(until) {
@@ -256,8 +249,10 @@ func (s Seat) CooldownProbeEligible(req RequestContext) (time.Time, bool) {
 	}
 	pool := provider.ModelPool(req.Provider, strings.TrimSpace(req.Model))
 	if pool != "" && s.FamilyCooldowns != nil {
-		if fu, ok := s.FamilyCooldowns[pool]; ok && fu.After(now) && fu.After(until) {
-			until = fu
+		for _, p := range []string{pool, s.resolvePool(pool)} {
+			if fu := s.FamilyCooldowns[p]; fu.After(now) && fu.After(until) {
+				until = fu
+			}
 		}
 	}
 	if until.IsZero() {
@@ -313,6 +308,7 @@ func (s Seat) CanServe(req RequestContext) bool {
 	s.ActiveConcurrency = 0
 	s.CooldownUntil = time.Time{}
 	s.RestingUntil = time.Time{}
+	s.OverloadUntil = time.Time{}
 	s.FamilyCooldowns = nil
 	s.ExhaustedPools = nil
 	s.PoolQuotas = nil

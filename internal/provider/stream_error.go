@@ -13,6 +13,7 @@ import (
 
 // StreamError keeps the provider's machine-readable error across wire formats.
 type StreamError struct {
+	inferredCode    bool
 	ResetsInSeconds int             `json:"resets_in_seconds,omitempty"`
 	RetryAfter      string          `json:"-"`
 	RetryAfterMs    string          `json:"-"`
@@ -25,9 +26,14 @@ type StreamError struct {
 }
 
 func (e StreamError) WriteHTTP(w http.ResponseWriter) {
+	// An internal JSON hop must not turn an inferred placeholder into an
+	// explicit vendor code. The downstream protocol chooses the fallback.
+	if e.inferredCode && !IsPolicyRefusal(e.Code, e.Type, e.Message) {
+		e.Code = ""
+	}
 	if e.RetryAfter != "" {
 		w.Header().Set("Retry-After", e.RetryAfter)
-	} else if e.ResetsInSeconds > 0 {
+	} else if e.RetryAfterMs == "" && e.ResetsInSeconds > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(e.ResetsInSeconds))
 	}
 	if e.RetryAfterMs != "" {
@@ -125,7 +131,13 @@ func WithCarriedWait(header http.Header, body []byte) http.Header {
 		}
 		break
 	}
-	if ra == "" && rams == "" {
+	return WithWaitHeaders(header, ra, rams)
+}
+
+// WithWaitHeaders treats HTTP wait headers as one authoritative source.
+// A shorter embedded millisecond delay must not override an HTTP date or seconds.
+func WithWaitHeaders(header http.Header, ra, rams string) http.Header {
+	if ra == "" && rams == "" || strings.TrimSpace(header.Get("Retry-After")) != "" || strings.TrimSpace(header.Get("Retry-After-Ms")) != "" {
 		return header
 	}
 	out := make(http.Header, len(header)+2)
@@ -214,6 +226,7 @@ func DecodeStreamError(data []byte) StreamError {
 		e.Type = ""
 	}
 	if e.Code == "" {
+		e.inferredCode = true
 		e.Code = e.Type
 	}
 	if e.Code == "" {
@@ -493,4 +506,26 @@ func reportedUsage(usage map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// A held Responses request has already sent its HTTP status. Codex needs
+// a terminal provider code to distinguish a bad prompt from a broken stream.
+var contextTooLong = regexp.MustCompile(`(?i)context[_ ](length|window)[_ ](is )?(exceeded|full)|context limit exceeded|(exceed\w*|beyond|over) (the )?(model'?s? )?(maximum )?context|maximum context length|too many (input |prompt )?tokens|(input|prompt)( is)? too long|token limit exceeded|reduce the length of the messages|maximum allowed input length|上下文(长度)?(超|过长)|超[出过].{0,8}上下文|(内容|文本|消息|输入|提示词)(长度)?(太长|过长|超长)`)
+var notContextLimit = regexp.MustCompile(`(?i)max_(output_|completion_)?tokens|rate.?limit|per (minute|hour|day)|please wait|try again later|throttl|速率|频繁|限流|并发`)
+
+func responsesCodeFor(status int, msg string) string {
+	switch {
+	case status >= 400 && status < 500 && status != 429 && contextTooLong.MatchString(msg) && !notContextLimit.MatchString(msg):
+		return "context_length_exceeded"
+	case status == 529 || status >= 500 && StreamFailureStatus("", msg) == 529:
+		return "server_is_overloaded"
+	case status == 429:
+		return "rate_limit_exceeded"
+	case status == 402:
+		return "insufficient_quota"
+	case status == 400:
+		return "invalid_prompt"
+	default:
+		return "server_error"
+	}
 }

@@ -35,6 +35,9 @@ func mergeAgyWindows(limits map[string]string, rep *provider.UsageReport, now ti
 		if reset.IsZero() && w.Utilization >= 100 {
 			reset = now.Add(30 * time.Minute)
 		}
+		if rep.UsageScope == "partial" {
+			name = provider.ResolvePool(name, pools)
+		}
 		q := pools[name]
 		var used *float64
 		var at *time.Time

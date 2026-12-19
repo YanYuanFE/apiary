@@ -221,7 +221,7 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		if strings.HasPrefix(typ, "codex.") || typ == "response.metadata" || typ == "keepalive" {
 			return false, false, "", ""
 		}
-		switch typ {
+		switch responseEventKind(typ) {
 		case "response.completed":
 			if provider.EmptyCompletion(env.Response) {
 				return true, true, "empty_response", "Upstream completed without output or tokens"

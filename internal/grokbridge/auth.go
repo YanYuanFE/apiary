@@ -33,20 +33,23 @@ const (
 	renewBackoffCap      = time.Hour
 )
 
-// ErrAuthExpired indicates Grok OAuth refresh failed terminally (ManualLogin / invalid_grant)
-// and requires re-login via `grok login --device-auth`.
+var errUnchanged = errors.New("grok models left the rejected token unchanged")
+var errTransient401 = errors.New("Grok temporarily refused a current sign-in")
+var errRenewTimeout = errors.New("timed out waiting for Grok credential renewal")
+
+// ErrAuthExpired means Grok explicitly ended the sign-in.
 var ErrAuthExpired = errors.New("grok authentication expired")
 
 var (
-	grokCLIBases    = []string{"https://x.ai/cli", "https://storage.googleapis.com/grok-build-public-artifacts/cli"}
-	grokVersionRe   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$`)
-	grokSemverFind  = regexp.MustCompile(`\b([0-9]+\.[0-9]+\.[0-9]+)\b`)
-	unifiedBuild    = regexp.MustCompile(`(?i)^agent-host(?:-|$)`)
-	ansiStripRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
-	linkRe          = regexp.MustCompile(`https://\S+`)
-	failedLineRe    = regexp.MustCompile(`(?i)\berror\b`)
-	manualLoginRe   = regexp.MustCompile(`(?i)(?:Failed\(ManualLogin\)|Failed\(ProviderLogin\)|RefreshTokenRejected|auth\.refresh\.permanent_failure|invalid_grant|refresh token (?:is )?(?:invalid|expired|revoked))`)
-	selfHealingRe   = regexp.MustCompile(`(?i)Failed\(SelfHealing\)`)
+	grokCLIBases   = []string{"https://x.ai/cli", "https://storage.googleapis.com/grok-build-public-artifacts/cli"}
+	grokVersionRe  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$`)
+	grokSemverFind = regexp.MustCompile(`\b([0-9]+\.[0-9]+\.[0-9]+)\b`)
+	unifiedBuild   = regexp.MustCompile(`(?i)^agent-host(?:-|$)`)
+	ansiStripRe    = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	linkRe         = regexp.MustCompile(`https://\S+`)
+	failedLineRe   = regexp.MustCompile(`(?i)\berror\b`)
+	manualLoginRe  = regexp.MustCompile(`(?i)(?:Failed\(ManualLogin\)|Failed\(ProviderLogin\)|RefreshTokenRejected|auth\.refresh\.permanent_failure|invalid_grant|refresh token (?:is )?(?:invalid|expired|revoked))`)
+	selfHealingRe  = regexp.MustCompile(`(?i)Failed\(SelfHealing\)`)
 )
 
 // Credential mirrors Grok Build CLI's <GROK_HOME>/auth.json entry.
@@ -134,10 +137,10 @@ func ReadCredential(grokHome string) (*Credential, error) {
 // away from our isolated per-account GROK_HOME (matching Magpie).
 func cleanGrokEnv(base []string, grokHome, proxyURL string, extra ...string) []string {
 	drop := map[string]bool{
-		"GROK_HOME":                       true,
-		"GROK_AUTH_PATH":                  true,
-		"GROK_AUTH_PROVIDER_COMMAND":      true,
-		"GROK_AUTH_EXPIRED":               true,
+		"GROK_HOME":                         true,
+		"GROK_AUTH_PATH":                    true,
+		"GROK_AUTH_PROVIDER_COMMAND":        true,
+		"GROK_AUTH_EXPIRED":                 true,
 		"GROK_AUTH_EARLY_INVALIDATION_SECS": true,
 	}
 	out := make([]string, 0, len(base)+len(extra)+8)
@@ -259,6 +262,7 @@ type AuthManager struct {
 	renewFailures  int
 	renewBackoffTo time.Time
 	terminalAuth   bool
+	lastRenewErr   error
 	renewInFlight  chan struct{}
 
 	verMu      sync.Mutex
@@ -342,6 +346,24 @@ func (m *AuthManager) Credential(ctx context.Context, forceRenew bool) (*Credent
 // When forceRenew is true and rejectedKey is non-empty, a concurrent renewal that already replaced
 // rejectedKey is reused immediately without spawning a redundant `grok models`.
 func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew bool, rejectedKey string) (*Credential, error) {
+	return m.credential(ctx, forceRenew, rejectedKey, true)
+}
+
+// On a non-judgmental 401 let the CLI decide whether to rotate. Never
+// force early invalidation for a still-current credential in this case.
+func (m *AuthManager) afterRefusal(ctx context.Context, old *Credential, said []byte) (*Credential, error) {
+	if old == nil {
+		return m.Credential(ctx, false)
+	}
+	judged := turnedAwayRe.Match(said)
+	c, err := m.credential(ctx, true, old.Key, judged)
+	if !judged && (old.ExpiresAt.IsZero() || time.Now().Before(old.ExpiresAt)) && (errors.Is(err, errUnchanged) || errors.Is(err, errRenewTimeout)) {
+		return nil, fmt.Errorf("%w: %.200s", errTransient401, said)
+	}
+	return c, err
+}
+
+func (m *AuthManager) credential(ctx context.Context, forceRenew bool, rejectedKey string, judged bool) (*Credential, error) {
 	m.mu.Lock()
 
 	// If another goroutine already has a detached `grok models` in flight, wait for it (up to 15s)
@@ -358,7 +380,7 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 			if !forceRenew && fallback != nil && (fallback.ExpiresAt.IsZero() || fallback.ExpiresAt.After(time.Now())) {
 				return fallback, nil
 			}
-			return nil, errors.New("timed out waiting for in-flight grok credential renewal")
+			return nil, errRenewTimeout
 		case <-ctx.Done():
 			waitTimer.Stop()
 			return nil, ctx.Err()
@@ -396,6 +418,9 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 		if !forceRenew && cred != nil && (cred.ExpiresAt.IsZero() || cred.ExpiresAt.After(time.Now())) {
 			return cred, nil
 		}
+		if m.lastRenewErr != nil {
+			return nil, m.lastRenewErr
+		}
 		return nil, fmt.Errorf("grok renew backing off until %s", m.renewBackoffTo.UTC().Format(time.RFC3339))
 	}
 	if strings.TrimSpace(m.cfg.GrokBin) == "" {
@@ -409,7 +434,7 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 	}
 
 	var extraEnv []string
-	if forceRenew {
+	if forceRenew && judged {
 		if early := grokEarlyInvalidationSecs(cred, time.Now()); early > 0 {
 			extraEnv = append(extraEnv, "GROK_AUTH_EARLY_INVALIDATION_SECS="+strconv.Itoa(early))
 		}
@@ -458,7 +483,7 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 				outcome.err = readErr
 			} else if forceRenew && ((rejectedKey != "" && fresh.Key == rejectedKey) || (cred != nil && fresh.Key == cred.Key)) {
 				m.recordRenewFailureLocked()
-				outcome.err = errors.New("grok models did not replace rejected credential")
+				outcome.err = errUnchanged
 			} else {
 				m.lastGood = fresh
 				m.renewFailures = 0
@@ -467,6 +492,7 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 				outcome.cred = fresh
 			}
 		}
+		m.lastRenewErr = outcome.err
 		if m.renewInFlight == inFlight {
 			m.renewInFlight = nil
 		}
@@ -484,7 +510,7 @@ func (m *AuthManager) CredentialWithRejected(ctx context.Context, forceRenew boo
 	case outcome = <-resCh:
 		waitTimer.Stop()
 	case <-waitTimer.C:
-		waitErr = errors.New("timed out waiting for grok models credential renewal")
+		waitErr = errRenewTimeout
 	case <-ctx.Done():
 		waitTimer.Stop()
 		waitErr = ctx.Err()
@@ -584,8 +610,13 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 	go scanPipe(stdout)
 	go scanPipe(stderr)
 
+	// Descendants may inherit the CLI pipes. Close our readers on
+	// cancellation even when the direct child already exited.
+	closePipes := func() { _ = stdout.Close(); _ = stderr.Close() }
+	stopClose := context.AfterFunc(ctx, closePipes)
 	doneCh := make(chan error, 1)
 	go func() {
+		defer stopClose()
 		pipesWG.Wait()
 		doneCh <- cmd.Wait()
 	}()
@@ -621,6 +652,7 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		closePipes()
 		<-doneCh
 		cleanupCreatedHome()
 		if tail := getTail(); tail != "" {
@@ -631,6 +663,7 @@ func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (aut
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		closePipes()
 		<-doneCh
 		cleanupCreatedHome()
 		return "", nil, ctx.Err()

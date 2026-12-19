@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/apiary-dev/apiary/internal/agybridge"
 	"io"
 	"math"
 	"net/http"
@@ -14,8 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
@@ -468,30 +469,31 @@ func (t *PodLoadTracker) PurgeAccount(accountID string) {
 
 // Gateway serves /v1/messages, /v1/chat/completions, /v1/responses, and /v1/models.
 type Gateway struct {
-	history               responseHistory
-	reasoningCarry        reasoningCarry
-	Store                 *store.Store
-	Guard                 *guard.Guard
-	Strategy              scheduler.Strategy
-	SeatsFunc             func(ctx context.Context) ([]scheduler.Seat, error)
-	ModelsFunc            func(ctx context.Context) ([]provider.ModelOption, error)
-	ModelsForGroupFunc    func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
-	Forward               Forwarder
-	OnPurgeAccount        func(accountID string)
-	LoadTracker           *PodLoadTracker
-	Traffic               *TrafficMeter
-	QueueLimit            int           // default 64 (< 0 disables bounded wait queue)
-	QueueWait             time.Duration // default 30s
-	CooldownProbeInterval time.Duration // default 30s (< 0 disables speculative cooldown probing)
-	OverloadPatience      time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
-	OverloadRetryBase     time.Duration // default 1s (Magpie retryPause)
-	OverloadMaxRounds     int           // default 1 (1 fast pool pass + at most 1 short patience round)
+	refusals               checkpointRefusals
+	history                responseHistory
+	reasoningCarry         reasoningCarry
+	Store                  *store.Store
+	Guard                  *guard.Guard
+	Strategy               scheduler.Strategy
+	SeatsFunc              func(ctx context.Context) ([]scheduler.Seat, error)
+	ModelsFunc             func(ctx context.Context) ([]provider.ModelOption, error)
+	ModelsForGroupFunc     func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
+	Forward                Forwarder
+	OnPurgeAccount         func(accountID string)
+	LoadTracker            *PodLoadTracker
+	Traffic                *TrafficMeter
+	QueueLimit             int           // default 64 (< 0 disables bounded wait queue)
+	QueueWait              time.Duration // default 30s
+	CooldownProbeInterval  time.Duration // default 30s (< 0 disables speculative cooldown probing)
+	OverloadPatience       time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
+	OverloadRetryBase      time.Duration // default 1s (Magpie retryPause)
+	OverloadMaxRounds      int           // default 1 (1 fast pool pass + at most 1 short patience round)
 	OnUpstreamStatus       func(ctx context.Context, accountID, model string, statusCode int)
 	OnUpstreamStatusDetail func(ctx context.Context, accountID, model string, statusCode int, errCode string, retryAfter time.Duration)
 	OnUpstreamForbidden    func(ctx context.Context, accountID, model string, class ForbiddenClass)
-	OnAccountAlert        func(ctx context.Context, accountID, alertCode, alertMessage string)
-	OnUnforbid            func(ctx context.Context, accountID, model string)
-	OnQuotaUpdate         func(ctx context.Context, accountID string, report *provider.UsageReport)
+	OnAccountAlert         func(ctx context.Context, accountID, alertCode, alertMessage string)
+	OnUnforbid             func(ctx context.Context, accountID, model string)
+	OnQuotaUpdate          func(ctx context.Context, accountID string, report *provider.UsageReport)
 
 	trackerOnce    sync.Once
 	defaultTracker *PodLoadTracker
@@ -505,6 +507,9 @@ type Gateway struct {
 	rateMu    sync.Mutex
 	keyLimits map[string]*keyRateState
 
+	largeBodyBytes    atomic.Int64
+	overloadMu        sync.Mutex
+	overloads         map[overloadKey]overloadRun
 	probeMu           sync.Mutex
 	lastCooldownProbe map[string]time.Time // accountID|pool -> last speculative cooldown probe timestamp
 }
@@ -999,14 +1004,19 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, guard.MaxInspectBytes+1))
-	if err != nil || int64(len(rawBody)) > guard.MaxInspectBytes {
-		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "request body exceeds 16MiB")
-		return
+	hold := &bodyReservation{gw: gw}
+	if local, ok := r.Body.(*bytesReadCloser); ok {
+		hold = local.hold
+	} else {
+		defer hold.release()
 	}
-	inspectable, ok := guard.DecodeBody(rawBody, r.Header.Get("Content-Encoding"))
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_encoding", "unsupported content encoding")
+	inspectable, failure := hold.readHTTP(w, r)
+	if failure != nil {
+		kind := "invalid_request_error"
+		if failure.status == http.StatusServiceUnavailable {
+			kind = "server_error"
+		}
+		writeErr(w, failure.status, kind, failure.code, failure.msg)
 		return
 	}
 
@@ -1020,10 +1030,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		if ws, ok := w.(*wsSSEBridgeWriter); ok {
 			scope.socket = ws.socketID
 		}
-		inspectable, history, err = gw.history.prepare(scope, inspectable, false)
+		inspectable, history, err = gw.history.prepareReserved(scope, inspectable, false, hold)
 		if err != nil {
 			status, code := historyError(err)
-			writeErr(w, status, "invalid_request_error", code, err.Error())
+			writeErr(w, status, historyErrorType(err), code, err.Error())
 			return
 		}
 	}
@@ -1121,7 +1131,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		stickyPod = gw.peekSessionAffinity(keyRec.ID, affKey)
 	}
 
-	seats, err := gw.SeatsFunc(r.Context())
+	seats, err := gw.seatsForModel(r.Context(), meta.Model)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "api_error", "scheduler_error", err.Error())
 		return
@@ -1144,7 +1154,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if checkpoint.AccountID != "" && !canReadCheckpoint(checkpoint, seats, reqCtx, keyRec, explicitProv) {
+	if checkpoint.AccountID != "" && !gw.routeCheckpoint(checkpoint, seats, &reqCtx, keyRec, explicitProv) {
 		var trimmed []byte
 		if !watchCheckpoint && compactionAside(r.Header, inspectable, meta.Model) {
 			trimmed, _ = withoutCompaction(inspectable)
@@ -1156,7 +1166,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		inspectable, checkpoint = trimmed, store.CheckpointWriter{}
 		if history != nil {
 			// The auxiliary response branches from exactly what it saw.
-			_, history, err = gw.history.prepare(history.scope, inspectable, false)
+			_, history, err = gw.history.prepareReserved(history.scope, inspectable, false, hold)
 			if err != nil {
 				status, code := historyError(err)
 				writeErr(w, status, "invalid_request_error", code, err.Error())
@@ -1177,6 +1187,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Other workers have smaller request readers. Never truncate a large
+	// media turn or dispatch it to a provider that cannot accept it.
+	if prov != provider.ProviderAgy && len(inspectable) > guard.MaxInspectBytes {
+		writeErr(w, 413, "invalid_request_error", "request_too_large", "request exceeds the provider limit of 16 MiB")
+		return
+	}
 	// A rotated, expired or model-incompatible route cannot authorize
 	// a result-only cold turn. Check the declarations before any new seat
 	// can be claimed, even when the live route has disappeared.
@@ -1196,7 +1212,6 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	defer gw.releaseKeyConcurrency(keyRec.ID)
 
-	reqCtx.RequiredAccountID = checkpoint.AccountID
 	reqCtx.Provider, reqCtx.RequireCatalog = prov, prov != preferred
 	tr := gw.tracker()
 	reqCtx.Drain = &tr.drain
@@ -1261,7 +1276,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 					claimedSeat, claimedRelease, haveClaim = sSeat, sRel, true
 				} else {
 					// The original seat may have gone offline during the wait.
-					seats, err = gw.SeatsFunc(r.Context())
+					seats, err = gw.seatsForModel(r.Context(), meta.Model)
 					if err != nil {
 						writeErr(w, 500, "api_error", "scheduler_error", err.Error())
 						return
@@ -1290,7 +1305,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2b. Normal Atomic Pick + Bounded Wait Queue (with anti-barging and zero thundering-herd over-allocation).
-	// Also wait for seats in brief cooldown (<= 10s, e.g. 5s vendor overload rest) matching Magpie's
+	// Also wait for seats in brief cooldown (<= 10s) matching Magpie's
 	// patience behavior so single-account groups don't burst 429s during transient overload rests.
 	const shortCooldownWaitCap = 10 * time.Second
 	if !haveClaim {
@@ -1325,7 +1340,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	// 2c. Magpie-style speculative cooldown probe: re-read fresh seats so a key that waited in the
 	// queue never probes an account whose group/auth/quota changed while waiting.
 	if !haveClaim {
-		if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
+		if freshSeats, serr := gw.seatsForModel(r.Context(), meta.Model); serr == nil {
 			seats = freshSeats
 		}
 		reqCtx.Now = time.Now()
@@ -1335,6 +1350,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !haveClaim {
+		if wait := overloadWait(seats, reqCtx); wait > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+			writeErr(w, 529, "overloaded_error", "server_is_overloaded", "All available accounts are waiting for the upstream overload to clear.")
+			return
+		}
+		if checkpoint.AccountID != "" && checkpointBusy(w, checkpoint.AccountID, seats, reqCtx) {
+			return
+		}
 		reason := scheduler.DiagnoseUnavailable(seats, reqCtx)
 		w.Header().Set("Retry-After", "2")
 		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "no_available_hive",
@@ -1364,11 +1387,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		defer held.finish()
 	}
 	tried := make(map[string]bool, 4)
-	busy529Seats := make(map[string]time.Duration, 4)
+	busy529Seats := make(map[string]time.Time, 4)
 	var plainForbiddenSeats []string
 	var patienceDeadline time.Time
-	lastCode := http.StatusServiceUnavailable
-	var retryHeaders map[string]string
+	lastCode := 0
+	var retryHeaders, lastHeaders map[string]string
 	overloadRounds := 0
 
 	for {
@@ -1399,6 +1422,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		if checkpoint.AccountID != "" {
 			turnCtx = context.WithValue(turnCtx, checkpointKey{}, true)
+			if seat.AccountID != checkpoint.AccountID {
+				turnCtx = context.WithValue(turnCtx, checkpointReaderKey{}, true)
+			}
 		}
 		turnCtx = gw.withReasoningCarry(turnCtx, seat, keyRec.ID, keyRec.BoundGroupID, affKey)
 		turnCtx = context.WithValue(turnCtx, retryHeadersKey{}, &retryHeaders)
@@ -1595,102 +1621,25 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			patience = 10 * time.Second
 		}
 		isBusyRetryable := isPatienceBusyStatus(code, errCode, errMsg) || isPatienceBusyStatus(statusForPolicy, errCode, errMsg)
-		if isBusyRetryable && (carriedWait == 0 || (patience > 0 && carriedWait < patience)) {
-			busy529Seats[seat.AccountID] = carriedWait
+		unreadable := retryable && checkpoint.AccountID != "" && seat.AccountID != checkpoint.AccountID && provider.RejectedHistory(provider.StreamError{Code: errCode, Message: errMsg})
+		if unreadable {
+			gw.refusals.note(checkpoint.AccountID, seat.AccountID, time.Now())
+			delete(reqCtx.CheckpointReaders, seat.AccountID)
 		}
-
-		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
-		// so a 429/529 rescued by failover counts as 1 successful user request (while preserving each
-		// per-account attempt in request_logs).
-		var (
-			nextSeat scheduler.Seat
-			nextRel  func()
-			nextOK   bool
-		)
-		canFailover := code != http.StatusBadRequest && retryable && !plainForbiddenAlike && r.Context().Err() == nil
-		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
-		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
-			if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
-				reqCtx.Now = time.Now()
-				reqCtx.IsToolWakeup = false
-				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
-				// When already inside a patience round, finish walking remaining untried busy seats
-				// within the patience deadline before sleeping again.
-				if !nextOK && overloadRounds > 0 && (patienceDeadline.IsZero() || time.Now().Before(patienceDeadline)) {
-					nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats, tried)
-				}
+		// Persist each rest before fetching the next snapshot, including the
+		// last seat in a round. Never clear unrelated account/family cooldowns.
+		if isBusyRetryable && r.Context().Err() == nil {
+			until := gw.noteOverload(seat, meta.Model, time.Now(), carriedWait)
+			if patience > 0 {
+				busy529Seats[seat.AccountID] = until
 			}
-			// Bounded overload patience retry: when every seat in the pool failed with 529/overload
-			// before any output, wait briefly (default 1s, max 1 round within 10s budget) and re-walk
-			// overloaded seats without multiplying into multi-minute stalls under upstream retries.
-			if !nextOK && isBusyRetryable && len(busy529Seats) > 0 && r.Context().Err() == nil {
-				base := gw.OverloadRetryBase
-				if base <= 0 {
-					base = time.Second
-				}
-				maxRounds := gw.OverloadMaxRounds
-				if maxRounds <= 0 {
-					maxRounds = 1
-				}
-				if patience > 0 && overloadRounds < maxRounds {
-					if patienceDeadline.IsZero() {
-						patienceDeadline = time.Now().Add(patience)
-					}
-					minSeatWait := time.Duration(0)
-					firstWait := true
-					for _, sw := range busy529Seats {
-						if firstWait || sw < minSeatWait {
-							minSeatWait = sw
-							firstWait = false
-						}
-					}
-					wait := max(base<<min(overloadRounds, 4), minSeatWait)
-					if time.Now().Add(wait).Before(patienceDeadline) {
-						overloadRounds++
-						timer := time.NewTimer(wait)
-						select {
-						case <-r.Context().Done():
-							timer.Stop()
-						case <-timer.C:
-							if freshSeats, serr := gw.SeatsFunc(r.Context()); serr == nil {
-								// Start a fresh round over all seats in the pool.
-								tried = make(map[string]bool, 4)
-								reqCtx.Now = time.Now()
-								reqCtx.IsToolWakeup = false
-								nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, nil)
-								if !nextOK {
-									nextSeat, nextRel, nextOK = pickOverloadRetrySeatAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, busy529Seats, nil)
-								}
-							}
-						}
-					}
-				}
+		} else {
+			delete(busy529Seats, seat.AccountID)
+			if statusForPolicy >= 200 && statusForPolicy < 300 {
+				gw.servedModel(seat, meta.Model)
 			}
 		}
-
-		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
 		acctCtx, acctCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-		if gw.Store != nil {
-			if !nextOK {
-				_ = gw.Store.RecordUsageRollupWithTiming(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, ttftMs, code, isErr)
-			}
-			_ = gw.Store.RecordRequestLog(acctCtx, store.RequestLogRecord{
-				RequestID:           reqID,
-				AccountID:           seat.AccountID,
-				GatewayKeyID:        keyRec.ID,
-				Provider:            string(prov),
-				Model:               meta.Model,
-				StatusCode:          code,
-				InputTokens:         turnIn,
-				OutputTokens:        turnOut,
-				CacheCreationTokens: turnCC,
-				CacheReadTokens:     turnCR,
-				LatencyMs:           latencyMs,
-				TTFTMs:              ttftMs,
-				ErrorCode:           errCode,
-				ErrorMessage:        errMsg,
-			})
-		}
 		// Never penalize or cool down healthy upstream accounts when the client cancelled the request (499),
 		// when the prompt itself hit a policy/safeguards refusal, or when an intermediate proxy mangled the TLS stream.
 		reportStatus := func(ctx context.Context, accID, mdl string, st int) {
@@ -1700,7 +1649,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				gw.OnUpstreamStatus(ctx, accID, mdl, st)
 			}
 		}
-		if code != 499 && r.Context().Err() == nil && !provider.IsPolicyRefusal(errCode, "", errMsg) && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
+		// The account callback applies pool-wide restrictions. Model overload
+		// was recorded above and must never also rest unrelated models.
+		if !isBusyRetryable && !unreadable && code != 499 && r.Context().Err() == nil && !provider.IsPolicyRefusal(errCode, "", errMsg) && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
 			if plainForbiddenAlike {
 				if gw.OnUnforbid != nil {
 					for _, prevAccID := range plainForbiddenSeats {
@@ -1735,8 +1686,95 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		acctCancel()
+		// Decide whether we can failover to another seat BEFORE writing user-level usage rollups,
+		// so a 429/529 rescued by failover counts as 1 successful user request (while preserving each
+		// per-account attempt in request_logs).
+		var (
+			nextSeat scheduler.Seat
+			nextRel  func()
+			nextOK   bool
+		)
+		canFailover := (code != http.StatusBadRequest || unreadable) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
+		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
+		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
+			if freshSeats, serr := gw.seatsForModel(r.Context(), meta.Model); serr == nil {
+				reqCtx.Now = time.Now()
+				reqCtx.IsToolWakeup = false
+				nextSeat, nextRel, nextOK = pickAndAcquire(freshSeats, reqCtx, gw.Strategy, tr, true, tried)
+				if !nextOK && isBusyRetryable && len(busy529Seats) > 0 {
+					base := gw.OverloadRetryBase
+					if base <= 0 {
+						base = time.Second
+					}
+					rounds := gw.OverloadMaxRounds
+					if rounds <= 0 {
+						rounds = 1
+					}
+					if patienceDeadline.IsZero() {
+						patienceDeadline = time.Now().Add(patience)
+					}
+					if overloadRounds < rounds {
+						ready := nextOverloadRetry(freshSeats, reqCtx, busy529Seats, base<<min(overloadRounds, 4))
+						if !ready.IsZero() && ready.Before(patienceDeadline) {
+							timer := time.NewTimer(time.Until(ready))
+							select {
+							case <-r.Context().Done():
+								timer.Stop()
+							case <-timer.C:
+								if refreshed, err := gw.seatsForModel(r.Context(), meta.Model); err == nil && r.Context().Err() == nil && time.Now().Before(patienceDeadline) {
+									overloadRounds++
+									reqCtx.Now = time.Now()
+									// Only reopen due overloads. A different error (or a
+									// longer vendor wait) never gets a fresh attempt here.
+									for id, at := range busy529Seats {
+										if !at.After(reqCtx.Now) {
+											delete(tried, id)
+										}
+									}
+									nextSeat, nextRel, nextOK = pickAndAcquire(refreshed, reqCtx, gw.Strategy, tr, true, tried)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 
-		lastCode = code
+		// Use detached bounded context so client disconnects never drop usage rollups or 403/429 state transitions!
+		acctCtx, acctCancel = context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		if gw.Store != nil {
+			if !nextOK {
+				_ = gw.Store.RecordUsageRollupWithTiming(acctCtx, seat.AccountID, keyRec.ID, string(prov), meta.Model, turnIn, turnOut, turnCC, turnCR, ttftMs, code, isErr)
+			}
+			_ = gw.Store.RecordRequestLog(acctCtx, store.RequestLogRecord{
+				RequestID:           reqID,
+				AccountID:           seat.AccountID,
+				GatewayKeyID:        keyRec.ID,
+				Provider:            string(prov),
+				Model:               meta.Model,
+				StatusCode:          code,
+				InputTokens:         turnIn,
+				OutputTokens:        turnOut,
+				CacheCreationTokens: turnCC,
+				CacheReadTokens:     turnCR,
+				LatencyMs:           latencyMs,
+				TTFTMs:              ttftMs,
+				ErrorCode:           errCode,
+				ErrorMessage:        errMsg,
+			})
+		}
+		acctCancel()
+
+		if !unreadable || lastCode == 0 {
+			lastCode, lastHeaders = code, retryHeaders
+		}
+		if unreadable && !nextOK && lastCode == 400 {
+			if checkpointBusy(w, checkpoint.AccountID, seats, reqCtx) {
+				return
+			}
+			writeErr(w, 400, "invalid_request_error", "compaction_account_unavailable", "No eligible ChatGPT account could read the native compaction. Resend the complete history.")
+			return
+		}
 		if plainForbiddenAlike {
 			break
 		}
@@ -1754,11 +1792,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	if lastCode < 400 || lastCode == http.StatusUnauthorized || lastCode == http.StatusForbidden {
 		lastCode = http.StatusServiceUnavailable
 	}
-	for k, v := range retryHeaders {
+	for k, v := range lastHeaders {
 		w.Header().Set(k, v)
 	}
 	if lastCode == http.StatusTooManyRequests {
-		if secs, err := strconv.Atoi(strings.TrimSpace(retryHeaders["retry-after"])); err == nil && secs > 0 {
+		if secs, err := strconv.Atoi(strings.TrimSpace(lastHeaders["retry-after"])); err == nil && secs > 0 {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(lastCode)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1849,6 +1887,9 @@ func pickAndAcquire(
 	return scheduler.Seat{}, nil, false
 }
 
+// A proxy's guess about its origin is not a model overload.
+var proxyOverloadGuess = regexp.MustCompile(`(?i)\bthe origin(?: web)?(?: server)? (?:is|was|may be|might be|could be|seems to be|appears to be) (?:\w+ )?overloaded\b`)
+
 // isPatienceBusyStatus matches Magpie vendorOverloaded (529, or 5xx explicitly reporting overload)
 // so dead worker sockets / bare 503 dial errors fail fast while upstream overload triggers patience retries.
 func isPatienceBusyStatus(status int, errCode, errMsg string) bool {
@@ -1858,39 +1899,38 @@ func isPatienceBusyStatus(status int, errCode, errMsg string) bool {
 	if status == 529 {
 		return true
 	}
-	if status == http.StatusServiceUnavailable || status == http.StatusBadGateway || status == http.StatusGatewayTimeout {
-		combined := strings.ToLower(errCode + " " + errMsg)
-		return strings.Contains(combined, "overload") || strings.Contains(combined, "too busy")
+	if status >= 500 && status < 600 {
+		combined := strings.ToLower(errCode + " " + proxyOverloadGuess.ReplaceAllString(errMsg, ""))
+		return strings.Contains(combined, "overloaded") || strings.Contains(combined, "too busy")
 	}
 	return false
 }
 
-// pickOverloadRetrySeatAndAcquire re-evaluates seats that previously returned a busy status
-// on this request during a Magpie-style patience round, ignoring their short overload family
-// cooldown while still strictly enforcing status, quota, exhausted pools, concurrency, and exclude.
-func pickOverloadRetrySeatAndAcquire(
-	seats []scheduler.Seat,
-	reqCtx scheduler.RequestContext,
-	strategy scheduler.Strategy,
-	tr *PodLoadTracker,
-	busySeats map[string]time.Duration,
-	exclude map[string]bool,
-) (scheduler.Seat, func(), bool) {
-	if len(busySeats) == 0 {
-		return scheduler.Seat{}, nil, false
-	}
-	retrySeats := make([]scheduler.Seat, 0, len(busySeats))
+// nextOverloadRetry combines the per-account vendor deadline with the
+// actual rest on that seat. Ranking and slot acquisition still use fresh data.
+func nextOverloadRetry(seats []scheduler.Seat, req scheduler.RequestContext, busy map[string]time.Time, base time.Duration) time.Time {
+	var earliest time.Time
 	for _, s := range seats {
-		if _, ok := busySeats[s.AccountID]; !ok || (exclude != nil && exclude[s.AccountID]) {
+		at, ok := busy[s.AccountID]
+		if !ok {
 			continue
 		}
-		s.FamilyCooldowns = nil
-		retrySeats = append(retrySeats, s)
+		if until, cooling := s.CooldownProbeEligible(req); cooling {
+			if until.After(at) {
+				at = until
+				busy[s.AccountID] = at
+			}
+		} else if !s.Eligible(req) {
+			continue
+		}
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest = at
+		}
 	}
-	if len(retrySeats) == 0 {
-		return scheduler.Seat{}, nil, false
+	if !earliest.IsZero() && earliest.Before(req.Now.Add(base)) {
+		return req.Now.Add(base)
 	}
-	return pickAndAcquire(retrySeats, reqCtx, strategy, tr, true, exclude)
+	return earliest
 }
 
 func (gw *Gateway) waitForSeatAndAcquire(
@@ -1908,7 +1948,7 @@ func (gw *Gateway) waitForSeatAndAcquire(
 	for {
 		// Subscribe to Freed() BEFORE sampling SeatsFunc + TryAcquire so zero wakeups can be lost.
 		freedCh := tr.Freed()
-		seats, err := gw.SeatsFunc(ctx)
+		seats, err := gw.seatsForModel(ctx, reqCtx.Model)
 		if err != nil {
 			return scheduler.Seat{}, nil, false, err
 		}
@@ -2150,6 +2190,9 @@ func (gw *Gateway) pickCooldownProbeAndAcquire(
 	}
 	var cands []probeCand
 	for _, s := range seats {
+		if s.OverloadUntil.After(reqCtx.Now) {
+			continue
+		}
 		if until, ok := s.CooldownProbeEligible(reqCtx); ok {
 			cands = append(cands, probeCand{seat: s, until: until})
 		}

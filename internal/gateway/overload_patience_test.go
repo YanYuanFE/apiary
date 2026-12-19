@@ -39,7 +39,7 @@ func TestOverload529PatienceRetriesAcrossCooldownSeats(t *testing.T) {
 		Guard:             guard.New(guard.Config{}),
 		Strategy:          scheduler.StrategyLeastUsed,
 		OverloadPatience:  2 * time.Second,
-		OverloadRetryBase: 20 * time.Millisecond,
+		OverloadRetryBase: time.Millisecond,
 		OverloadMaxRounds: 1, // Only 1 patience round: must walk BOTH codex-1 and codex-2 in Round 1!
 		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
 			mu.Lock()
@@ -53,7 +53,7 @@ func TestOverload529PatienceRetriesAcrossCooldownSeats(t *testing.T) {
 					Quota5hUsedPct: pct,
 				}
 				if until, ok := cooldowns[id]; ok {
-					s.FamilyCooldowns = map[string]time.Time{"default": until}
+					s.FamilyCooldowns = map[string]time.Time{"gpt": until}
 				}
 				return s
 			}
@@ -63,6 +63,11 @@ func TestOverload529PatienceRetriesAcrossCooldownSeats(t *testing.T) {
 			mu.Lock()
 			attempts = append(attempts, seat.AccountID)
 			n := len(attempts)
+			if n == 2 {
+				// Both independent cooldowns end together after the jittered model rests.
+				until := time.Now().Add(60 * time.Millisecond)
+				cooldowns["codex-1"], cooldowns["codex-2"] = until, until
+			}
 			mu.Unlock()
 			// First 3 attempts return 529 (both seats fail in round 0, then 1st seat fails in round 1),
 			// 4th attempt succeeds!
@@ -76,13 +81,6 @@ func TestOverload529PatienceRetriesAcrossCooldownSeats(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"id":"resp_ok","status":"completed"}`))
 			return http.StatusOK, false
-		},
-		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
-			if statusCode == 529 {
-				mu.Lock()
-				cooldowns[accountID] = time.Now().Add(5 * time.Second)
-				mu.Unlock()
-			}
 		},
 	}
 	mux := http.NewServeMux()

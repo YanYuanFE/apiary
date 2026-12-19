@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/hive"
+	"github.com/apiary-dev/apiary/internal/identity"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/store"
 )
@@ -56,4 +58,35 @@ func TestUsagePollerResumesAfterSlowAccounts(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestExpiredAgyRecoveryAndSharedPool(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := store.HiveAccount{ID: "agy-expired", Provider: provider.ProviderAgy, Status: hive.StatusAuthExpired, FamilyLimitsJSON: `{"meta:pool_quota":"{\"Gemini\":{}}"}`}
+	if err = st.CreateHiveAccount(ctx, a, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if got := accountModelPool(a, "gemini-4-argon"); got != "Gemini" {
+		t.Fatal(got)
+	}
+	var p usagePoller
+	updated := p.poll(ctx, []store.HiveAccount{a}, func(acc store.HiveAccount) bool {
+		if restoreAgyUsage(ctx, st, acc, &provider.UsageReport{UsageScope: "full"}) {
+			t.Error("restored empty usage")
+		}
+		return restoreAgyUsage(ctx, st, acc, &provider.UsageReport{UsageScope: "full", Windows: []provider.UsageWindow{{Pool: "Gemini", Key: "5h"}}})
+	})
+	got, err := st.GetHiveAccount(ctx, a.ID)
+	if err != nil || !updated || got.Status != hive.StatusReady {
+		t.Fatal(updated, got, err)
+	}
 }

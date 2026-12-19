@@ -32,10 +32,26 @@ func codexClient(h http.Header) bool {
 	return false
 }
 
+// OpenResponses uses the shorter spellings. Normalize before filtering,
+// conversion, prelude inspection and latency accounting.
+func responseEventKind(kind string) string {
+	switch kind {
+	case "response.reasoning.delta":
+		return "response.reasoning_text.delta"
+	case "response.reasoning.done":
+		return "response.reasoning_text.done"
+	case "response.reasoning_summary.delta":
+		return "response.reasoning_summary_text.delta"
+	case "response.reasoning_summary.done":
+		return "response.reasoning_summary_text.done"
+	}
+	return kind
+}
+
 // Typed clients reject unknown event variants. Keep the public Responses
 // event vocabulary plus the cancellation and done terminals we support.
 func publicResponseEvent(name string) bool {
-	switch name {
+	switch responseEventKind(name) {
 	case "", "response.cancelled", "response.done",
 		"response.created", "response.in_progress",
 		"response.completed", "response.failed",
@@ -179,11 +195,34 @@ func (w *publicResponsesWriter) frame() error {
 			}
 		}
 	}
+	eventName := name
 	if len(data) > 0 {
 		var frame struct{ Type string }
 		if ok, _ := decodeSSEPayload(data, name, &frame, &frame.Type); ok {
 			name = frame.Type
 		}
+	}
+	if canonical := responseEventKind(name); canonical != name {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(data, &m) == nil && m != nil {
+			name = canonical
+			m["type"], _ = json.Marshal(name)
+			data, _ = json.Marshal(m)
+			ev = replaceEventPayload(ev, data)
+		}
+	}
+	// SSE event and JSON type are independent. Either can already be canonical.
+	if responseEventKind(eventName) != eventName {
+		var frame bytes.Buffer
+		for line := range bytes.SplitAfterSeq(ev, []byte{'\n'}) {
+			if raw, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+				frame.WriteString("event: " + responseEventKind(string(bytes.TrimSpace(raw))))
+				frame.Write(line[len(bytes.TrimRight(line, "\r\n")):])
+			} else {
+				frame.Write(line)
+			}
+		}
+		ev = frame.Bytes()
 	}
 	if name == "keepalive" && !w.allowExtra {
 		ev = []byte(": keepalive\n\n")

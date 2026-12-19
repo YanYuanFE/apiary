@@ -249,14 +249,12 @@ func (h *WorkerHandler) resolveClaudeBin() string {
 	}
 	// Prefer a Claude Code binary that honors BUN_OPTIONS=--preload so tap.js loads
 	// (guarding against Claude Code 2.1.339+ silently ignoring BUN_OPTIONS, Magpie fe2032dc5).
-	if len(candidates) > 1 {
-		for _, c := range candidates {
-			if loads, known := runtime.ProbePreload(c); known && loads {
-				return c
-			}
+	for _, c := range candidates {
+		if loads, known := runtime.ProbePreload(c); known && loads {
+			return c
 		}
 	}
-	return candidates[0]
+	return ""
 }
 
 func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -380,12 +378,28 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 					finish = nil
 					return nil
 				}
-				parked, _ = h.respondFromTUITurn(r.Context(), w, turn, resumedSessionID, sess, lease, true)
-				return
+				var fallback bool
+				parked, fallback = h.respondFromTUITurn(r.Context(), w, turn, resumedSessionID, sess, lease, true)
+				if fallback {
+					if finish != nil {
+						finish(false)
+						finish = nil
+					}
+					h.tuiPool.closeSessionIfCurrent(resumedSessionID, sess)
+					if len(turn.Tools) == 0 || liveOnly || turn.batch != nil && turn.batch.shared || turn.beforeTools == (turnKey{}) {
+						h.replayScreenshot(r.Context(), w, turn, lease, resumedSessionID, liveOnly)
+						return
+					}
+					// Re-create the TUI with the full declared MCP tool list.
+					turn.resumeReady = nil
+				} else {
+					return
+				}
 			}
-			// Parked TUI session exited or was closed; keep already-acquired lease directly for replay!
-			finish(false)
-			finish = nil
+			if finish != nil {
+				finish(false)
+				finish = nil
+			}
 			heldLease = lease
 			replayedFromExpiredPark = true
 		}
@@ -486,6 +500,21 @@ func (h *WorkerHandler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	h.runPrintFallback(r.Context(), w, claudeBin, sessionID, turn, lease)
 }
 
+// Replay only a complete turn, retaining the original active lease and
+// images. A result-only or split batch cannot reconstruct the conversation.
+func (h *WorkerHandler) replayScreenshot(ctx context.Context, w http.ResponseWriter, turn CanonicalTurn, lease *ActiveLease, id string, liveOnly bool) {
+	if liveOnly || turn.batch != nil && turn.batch.shared || turn.ReplayPrompt == "" || turn.beforeTools == (turnKey{}) {
+		turn.batch.reject(w, 400, "invalid_request_error", "tool_batch_aborted", "The screenshot was not accepted. Resend complete history and all tool results together.")
+		return
+	}
+	bin := h.resolveClaudeBin()
+	if bin == "" {
+		writeWorkerErr(w, 503, "api_error", "claude_binary_missing", "Claude binary unavailable")
+		return
+	}
+	h.runPrintFallback(ctx, w, bin, id, turn, lease)
+}
+
 // A tool_result may contain only the result, so it cannot establish a
 // conversation prefix. Once all calls finish, the gateway drops the ID too.
 func (h *WorkerHandler) finishTUITurn(sess *TUISession, parked, needsPrefix bool) {
@@ -572,7 +601,7 @@ func (h *WorkerHandler) respondFromTUITurn(ctx context.Context, w http.ResponseW
 		}
 	}
 	if err != nil {
-		if errors.Is(err, errImageNotTaken) && (sw == nil || !sw.started) && len(turn.Tools) == 0 {
+		if errors.Is(err, errImageNotTaken) && (sw == nil || !sw.started) && (resumed || len(turn.Tools) == 0) {
 			return false, true
 		}
 		h.tuiPool.closeSessionIfCurrent(sessionID, sess)
@@ -810,6 +839,7 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 	var textBuf strings.Builder
 	var awaitingResult bool
 	var syntheticRefusal bool
+	var syntheticMessage string
 
 	emitDelta := func(delta string) {
 		if delta == "" {
@@ -847,10 +877,6 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 		}
 		switch row.Type {
 		case "assistant":
-			if row.Text != "" {
-				emitDelta(row.Text)
-				continue
-			}
 			var m struct {
 				Model      string `json:"model"`
 				StopReason string `json:"stop_reason"`
@@ -860,12 +886,23 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 				} `json:"content"`
 				Usage UsageMetrics `json:"usage"`
 			}
-			if json.Unmarshal(row.Message, &m) == nil {
-				if m.Model == "<synthetic>" && m.StopReason == "refusal" {
-					syntheticRefusal = true
-				} else if m.Model != "<synthetic>" {
-					syntheticRefusal = false
+			if json.Unmarshal(row.Message, &m) == nil && m.Model == "<synthetic>" {
+				syntheticRefusal = m.StopReason == "refusal"
+				syntheticMessage = row.Text
+				for _, part := range m.Content {
+					if part.Type == "text" {
+						syntheticMessage += part.Text
+					}
 				}
+				continue
+			}
+			syntheticRefusal = false
+			syntheticMessage = ""
+			if row.Text != "" {
+				emitDelta(row.Text)
+				continue
+			}
+			if len(row.Message) > 0 {
 				awaitingResult = m.StopReason == "" || m.StopReason == "tool_use"
 				if !awaitingResult {
 					out.StopReason = m.StopReason
@@ -890,19 +927,19 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 			if len(row.Structured) > 0 && string(row.Structured) != "null" {
 				out.structured = row.Structured
 			}
-			if row.IsError {
+			if row.IsError || syntheticRefusal {
+				if row.Result == "" {
+					row.Result = syntheticMessage
+				}
 				out.APIError = row.Result
 				out.APIStatus = row.APIStatus
-				if out.APIStatus == 0 {
-					if provider.IsAnthropicSafeguards(row.Result) {
-						out.APIStatus = http.StatusBadRequest
-						out.StopReason = "safeguards"
-					} else if syntheticRefusal || row.StopReason == "refusal" {
-						out.APIStatus = http.StatusBadRequest
-						out.StopReason = "refusal"
-					} else {
-						out.APIStatus = inferUpstreamStatusFromText(row.Result)
-					}
+				switch {
+				case provider.IsAnthropicSafeguards(row.Result):
+					out.APIStatus, out.StopReason = 400, "safeguards"
+				case syntheticRefusal || row.StopReason == "refusal":
+					out.APIStatus, out.StopReason = 400, "refusal"
+				case out.APIStatus == 0:
+					out.APIStatus = inferUpstreamStatusFromText(row.Result)
 				}
 			} else if textBuf.Len() == 0 && row.Result != "" {
 				emitDelta(row.Result)
@@ -910,6 +947,9 @@ func parsePrintStreamOutput(ctx context.Context, r io.Reader, emit func(string))
 		}
 	}
 
+	if syntheticRefusal && out.APIStatus == 0 {
+		out.APIStatus, out.APIError, out.StopReason = 400, syntheticMessage, "refusal"
+	}
 	out.Text = strings.TrimSpace(textBuf.String())
 	if awaitingResult && out.APIStatus == 0 {
 		out.APIStatus, out.APIError = 502, "Claude CLI ended before a terminal result"

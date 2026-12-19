@@ -58,8 +58,8 @@ func TestClaudeSafeguardsAndRefusalClassification(t *testing.T) {
 
 	// 2. Synthetic refusal without safeguards wording -> 400 refusal.
 	stream2 := `{"type":"assistant","message":{"model":"<synthetic>","stop_reason":"refusal","content":[{"type":"text","text":"Refused"}]}}` + "\n" +
-		`{"type":"result","is_error":true,"result":"Refused"}` + "\n"
-	out2 := parsePrintStreamOutput(t.Context(), strings.NewReader(stream2), nil)
+		`{"type":"result","is_error":true,"api_error_status":400,"result":"Refused"}` + "\n"
+	out2 := parsePrintStreamOutput(t.Context(), strings.NewReader(stream2), func(s string) { t.Errorf("synthetic leaked: %s", s) })
 	if out2.APIStatus != http.StatusBadRequest || claudeFailureCode(&out2.TurnResult) != "refusal" {
 		t.Fatalf("expected 400 refusal, got status=%d code=%s", out2.APIStatus, claudeFailureCode(&out2.TurnResult))
 	}
@@ -67,7 +67,7 @@ func TestClaudeSafeguardsAndRefusalClassification(t *testing.T) {
 
 func TestClaudeCompactionRefusesTools(t *testing.T) {
 	// 1. Plain /compact turn keeps tools declared for prompt-cache prefix while refusing execution.
-	body := `{"model":"claude-sonnet-4-5","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Your task is to create a detailed summary of the conversation. Respond with TEXT ONLY. Do NOT call any tools."}]}`
+	body := `{"model":"claude-sonnet-4-5","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Your task is to create a detailed summary of the conversation so far. Respond with TEXT ONLY. Do NOT call any tools."}]}`
 	turn := parseCanonicalTurn("/v1/messages", []byte(body))
 	if !turn.refuseTools || len(turn.Tools) != 1 || !strings.Contains(turn.System, "call no tool") || !strings.Contains(turn.Prompt, "<system_instructions>") {
 		t.Fatalf("expected compaction to refuse tools, keep tools for cache, and use <system_instructions>: %+v", turn)
@@ -77,7 +77,7 @@ func TestClaudeCompactionRefusesTools(t *testing.T) {
 	afterTool := `{"model":"claude-sonnet-4-5","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[
 		{"role":"user","content":"hi"},
 		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},
-		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"Your task is to create a detailed summary of the conversation."}]}
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"Your task is to create a detailed summary of the conversation so far."}]}
 	]}`
 	turn2 := parseCanonicalTurn("/v1/messages", []byte(afterTool))
 	if !turn2.refuseTools || !strings.Contains(turn2.System, "call no tool") {
@@ -242,5 +242,42 @@ func TestClaudeOneOffSnapshotEvictionAndPartialTrailingLine(t *testing.T) {
 	p.saveSnapshot(s, false)
 	if snap := p.snapshots[turnKey{99}]; snap == nil || string(snap.data) != "{\"type\":\"assistant\"}\n" {
 		t.Fatalf("expected partial trailing line truncated, got %+v", snap)
+	}
+}
+
+func TestCompactionInstructionBoundaries(t *testing.T) {
+	if isCompactionPrompt("", "Your task is to create a detailed summary of the conversation between Alice and Bob.") {
+		t.Fatal("ordinary summary treated as compaction")
+	}
+	ask := "You are performing a CONTEXT CHECKPOINT COMPACTION."
+	if !isCompactionPrompt("You are a context summarization agent.", "hello") || isCompactionPrompt("", strings.Repeat("x", 2049)+ask) || isCompactionPrompt("", []any{map[string]any{"type": "tool_result", "text": ask}}) || !isCompactionPrompt("", []any{map[string]any{"type": "text", "text": strings.Repeat("x", 3000)}, map[string]any{"type": "input_text", "text": ask}}) {
+		t.Fatal("incorrect summary boundary")
+	}
+}
+
+func TestToolScreenshotFallbackReplaysHistory(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ninput=$(cat)\ncase \"$input\" in *policy*previous*answer*) echo '{\"type\":\"assistant\",\"text\":\"replayed\"}';; *) exit 1;; esac\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h := NewWorkerHandler(WorkerConfig{ClaudeBin: script, MaxActive: 1})
+	defer h.Close()
+	turn := parseCanonicalTurn("/v1/messages", []byte(`{"system":"policy","messages":[{"role":"user","content":"previous"},{"role":"assistant","content":[{"type":"tool_use","name":"echo","id":"tool","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool","content":"answer"},{"type":"text","text":"my screenshot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}]}`))
+	if len(turn.followupImages) != 1 {
+		t.Fatal(turn)
+	}
+	turn.resumeReady = func() error { return errImageNotTaken }
+	w := httptest.NewRecorder()
+	if _, fallback := h.respondFromTUITurn(t.Context(), w, turn, "test", &TUISession{}, nil, true); !fallback {
+		t.Fatal(w.Body.String())
+	}
+	h.replayScreenshot(t.Context(), w, turn, nil, "test", false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "replayed") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	h.replayScreenshot(t.Context(), w, turn, nil, "test", true)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "tool_batch_aborted") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/store"
 	"github.com/google/uuid"
@@ -50,11 +51,9 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	clientConn.SetReadLimit(16 << 20)
-	defer clientConn.Close()
+	clientConn.SetReadLimit(guard.MaxRequestBytes)
 
 	connCtx, connCancel := context.WithCancel(r.Context())
-	defer connCancel()
 
 	var writeMu sync.Mutex
 	writeText := func(payload []byte) error {
@@ -85,20 +84,27 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		return writeText(b)
 	}
 	type wsReadItem struct {
-		mt  int
-		msg []byte
-		err error
+		mt   int
+		msg  []byte
+		hold *bodyReservation
 	}
 	readCh := make(chan wsReadItem, 4)
 	go func() {
+		defer close(readCh)
+		defer connCancel()
 		for {
-			mt, msg, rerr := clientConn.ReadMessage()
-			if rerr != nil {
-				// Immediately cancel any in-flight handleTurn when the client disconnects.
-				connCancel()
-				select {
-				case readCh <- wsReadItem{err: rerr}:
-				default:
+			mt, rd, err := clientConn.NextReader()
+			if err != nil {
+				return
+			}
+			hold := &bodyReservation{gw: gw}
+			clientConn.SetReadDeadline(time.Now().Add(time.Minute))
+			msg, err := hold.read(rd)
+			clientConn.SetReadDeadline(time.Time{})
+			if err != nil {
+				hold.release()
+				if err == errBodyBusy && writeWSErr(503, "server_error", "body_busy", err.Error()) == nil {
+					continue
 				}
 				return
 			}
@@ -107,36 +113,49 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				ID   string `json:"response_id"`
 			}
 			if mt == websocket.TextMessage && json.Unmarshal(msg, &ctl) == nil && ctl.Type == "response.interrupt" {
+				hold.release()
 				if !active.interrupt(ctl.ID) && interruptReply("failed", ctl.ID) != nil {
-					connCancel()
 					return
 				}
 				continue
 			}
 			select {
-			case readCh <- wsReadItem{mt: mt, msg: msg}:
+			case readCh <- wsReadItem{mt: mt, msg: msg, hold: hold}:
 			case <-connCtx.Done():
+				hold.release()
 				return
 			default:
+				hold.release()
 				// Keep reading control frames even when a client pipelines
 				// more requests than fit in the bounded create queue.
 				if writeWSErr(http.StatusTooManyRequests, "rate_limit_error", "queue_full", "Too many queued turns on this socket.") != nil {
-					connCancel()
 					return
 				}
 			}
 		}
 	}()
 
+	// Closing the connection unblocks NextReader. Release unread turns too.
+	var current *bodyReservation
+	defer func() {
+		connCancel()
+		clientConn.Close()
+		current.release()
+		for item := range readCh {
+			item.hold.release()
+		}
+	}()
 	socketID := uuid.NewString()
 	defer gw.history.dropSocket(socketID)
 
 	for {
+		current.release()
 		select {
 		case <-connCtx.Done():
 			return
-		case item := <-readCh:
-			if item.err != nil {
+		case item, ok := <-readCh:
+			current = item.hold
+			if !ok || connCtx.Err() != nil {
 				return
 			}
 			if item.mt != websocket.TextMessage {
@@ -159,10 +178,10 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 					_ = writeWSErr(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Gateway key is revoked or invalid.")
 					return
 				}
-				postBody, warmTurn, herr := gw.history.prepare(historyScope{liveKey.ID, liveKey.BoundGroupID, socketID}, postBody, true)
+				postBody, warmTurn, herr := gw.history.prepareReserved(historyScope{liveKey.ID, liveKey.BoundGroupID, socketID}, postBody, true, current)
 				if herr != nil {
 					status, code := historyError(herr)
-					if writeWSErr(status, "invalid_request_error", code, herr.Error()) != nil {
+					if writeWSErr(status, historyErrorType(herr), code, herr.Error()) != nil {
 						return
 					}
 					continue
@@ -235,13 +254,14 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			turnReq.Method = http.MethodPost
 			turnReq.URL.Path = "/v1/responses"
 			turnReq.Header = r.Header.Clone()
+			turnReq.Header.Del("Content-Encoding")
 			turnReq.Header.Del("Upgrade")
 			turnReq.Header.Del("Connection")
 			turnReq.Header.Del("Sec-WebSocket-Key")
 			turnReq.Header.Del("Sec-WebSocket-Version")
 			turnReq.Header.Del("Sec-WebSocket-Extensions")
 			turnReq.Header.Set("Content-Type", "application/json")
-			turnReq.Body = newBytesReadCloser(postBody)
+			turnReq.Body = newBytesReadCloser(postBody, current)
 			turnReq.ContentLength = int64(len(postBody))
 
 			active.begin(turnCancel)
@@ -325,11 +345,13 @@ func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) ([]byte, string,
 }
 
 type bytesReadCloser struct {
+	raw  []byte
+	hold *bodyReservation
 	*bytes.Reader
 }
 
-func newBytesReadCloser(b []byte) *bytesReadCloser {
-	return &bytesReadCloser{Reader: bytes.NewReader(b)}
+func newBytesReadCloser(b []byte, hold *bodyReservation) *bytesReadCloser {
+	return &bytesReadCloser{raw: b, hold: hold, Reader: bytes.NewReader(b)}
 }
 
 func (b *bytesReadCloser) Close() error { return nil }
