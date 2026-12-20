@@ -918,3 +918,47 @@ func TestCachedOnlySearchDoesNotEnableLiveSearch(t *testing.T) {
 		t.Fatal(err, string(b))
 	}
 }
+
+func TestChatJSONSchemaStrictDefaultsFalseOnResponsesTranslation(t *testing.T) {
+	omitted := []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"geo_batch","schema":{"type":"object","properties":{"score":{"type":"number"}}}}}}`)
+	out, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, omitted, "gpt-6-luna")
+	if err != nil {
+		t.Fatalf("translate omitted strict: %v", err)
+	}
+	var got struct {
+		Text struct {
+			Format struct {
+				Type   string `json:"type"`
+				Name   string `json:"name"`
+				Strict *bool  `json:"strict"`
+			} `json:"format"`
+		} `json:"text"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode responses body: %v (%s)", err, string(out))
+	}
+	if got.Text.Format.Type != "json_schema" || got.Text.Format.Name != "geo_batch" || got.Text.Format.Strict == nil || *got.Text.Format.Strict {
+		t.Fatalf("expected omitted Chat strict to translate to strict=false, got %+v (raw=%s)", got.Text.Format, string(out))
+	}
+
+	explicitTrue := []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"geo_batch","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["score"],"properties":{"score":{"type":"number"}}}}}}`)
+	outTrue, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, explicitTrue, "gpt-6-luna")
+	if err != nil {
+		t.Fatalf("translate explicit true strict: %v", err)
+	}
+	got = struct {
+		Text struct {
+			Format struct {
+				Type   string `json:"type"`
+				Name   string `json:"name"`
+				Strict *bool  `json:"strict"`
+			} `json:"format"`
+		} `json:"text"`
+	}{}
+	if err := json.Unmarshal(outTrue, &got); err != nil {
+		t.Fatalf("decode responses body: %v (%s)", err, string(outTrue))
+	}
+	if got.Text.Format.Strict == nil || !*got.Text.Format.Strict {
+		t.Fatalf("expected explicit strict=true to be preserved, got %+v (raw=%s)", got.Text.Format, string(outTrue))
+	}
+}

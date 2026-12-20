@@ -779,6 +779,12 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 	req.ParallelToolCalls = raw.Parallel
 	if len(bytes.TrimSpace(raw.ResponseFormat)) > 0 {
 		req.Format = parseOpenAIFormat(raw.ResponseFormat)
+		if req.Format != nil && req.Format.Type == "json_schema" && req.Format.Strict == nil {
+			// Chat defaults response_format.json_schema.strict to false, while
+			// Responses defaults text.format.strict to true. Preserve Chat's contract.
+			strictFalse := false
+			req.Format.Strict = &strictFalse
+		}
 	}
 	return req, nil
 }

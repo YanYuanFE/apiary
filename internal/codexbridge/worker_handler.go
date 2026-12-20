@@ -282,6 +282,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 	}
 	protectedCheckpoint := r.Header.Get("X-Apiary-Checkpoint") == "1"
 	var agentMsgRetried bool
+	var schemaFormatRetried bool
 	// At most one retry without stale reasoning, then one without a
 	// foreign compaction if that too was explicitly refused.
 	contentRetries := 0
@@ -342,6 +343,11 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		} else if resp.StatusCode == http.StatusBadRequest && !noRetry && !agentMsgRetried && !progress.started && isUnsupportedAgentMessageError(failure.Message, errBody) {
 			if rewritten, changed := withoutCodexAgentMessages(body); changed {
 				body, agentMsgRetried = rewritten, true
+				continue
+			}
+		} else if resp.StatusCode == http.StatusBadRequest && !noRetry && !schemaFormatRetried && !progress.started && isInvalidJSONSchemaFormatError(failure.Code, failure.Message, errBody) {
+			if rewritten, changed := withoutCodexJSONSchemaFormat(body); changed {
+				body, schemaFormatRetried = rewritten, true
 				continue
 			}
 		} else if !noRetry && contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
@@ -590,6 +596,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	// ChatGPT Codex backend requires store=false and stream=true.
 	m["store"] = false
 	m["stream"] = true
+	sanitizeCodexTextFormat(m)
 	applyCodexDefaults(m, lite)
 	names := codexToolNames(m)
 	b, err := json.Marshal(m)

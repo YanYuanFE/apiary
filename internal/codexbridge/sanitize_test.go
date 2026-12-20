@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -112,5 +113,46 @@ func TestStandaloneOutputKeptOnCodex(t *testing.T) {
 				t.Fatal(string(body), err)
 			}
 		}
+	}
+}
+
+func TestSanitizeCodexTextFormatStrict(t *testing.T) {
+	h := &WorkerHandler{modelsFetched: time.Now()}
+	h.basePrompts = map[string]string{"gpt-6-luna": "base"}
+
+	// Real-world failing schema: nested object property missing from required.
+	missingRequired := `{"type":"object","additionalProperties":false,"required":["analyses"],"properties":{"analyses":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["analysis"],"properties":{"analysis":{"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string"},"recommendationScore":{"type":"number"}}}}}}}}}}}`
+	for _, strictField := range []string{"", `,"strict":true`} {
+		req := fmt.Sprintf(`{"model":"gpt-6-luna","input":"analyze","text":{"format":{"type":"json_schema","name":"geo_answer_analysis_batch"%s,"schema":%s}}}`, strictField, missingRequired)
+		body, _, _, err := h.prepareResponsesBody(t.Context(), []byte(req))
+		if err != nil {
+			t.Fatalf("prepare (%s): %v", strictField, err)
+		}
+		var out struct {
+			Text struct {
+				Format struct {
+					Type   string `json:"type"`
+					Name   string `json:"name"`
+					Strict *bool  `json:"strict"`
+				} `json:"format"`
+			} `json:"text"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if out.Text.Format.Type != "json_schema" || out.Text.Format.Strict == nil || *out.Text.Format.Strict {
+			t.Fatalf("strictField=%q: expected strict=false downgrade, got %+v (body=%s)", strictField, out.Text.Format, string(body))
+		}
+	}
+
+	// Valid strict schema using oneOf should stay strict and rewrite oneOf -> anyOf.
+	oneOfSchema := `{"type":"object","additionalProperties":false,"required":["val"],"properties":{"val":{"oneOf":[{"type":"string"},{"type":"number"}]}}}`
+	reqOneOf := fmt.Sprintf(`{"model":"gpt-6-luna","input":"analyze","text":{"format":{"type":"json_schema","name":"ok_schema","strict":true,"schema":%s}}}`, oneOfSchema)
+	bodyOneOf, _, _, err := h.prepareResponsesBody(t.Context(), []byte(reqOneOf))
+	if err != nil {
+		t.Fatalf("prepare oneOf: %v", err)
+	}
+	if !strings.Contains(string(bodyOneOf), `"strict":true`) || !strings.Contains(string(bodyOneOf), `"anyOf"`) || strings.Contains(string(bodyOneOf), `"oneOf"`) {
+		t.Fatalf("expected strict=true with oneOf->anyOf rewrite, got %s", string(bodyOneOf))
 	}
 }

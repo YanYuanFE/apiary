@@ -1,6 +1,7 @@
 package codexbridge
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,5 +220,55 @@ func TestCodexHistoryRejectionReplayBoundary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCodexInvalidJSONSchemaFormatRetriesOnceAsJSONObject(t *testing.T) {
+	var attempts atomic.Int32
+	var secondBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(426)
+			return
+		}
+		reqBody, _ := io.ReadAll(r.Body)
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"invalid_json_schema","message":"Invalid schema for response_format 'geo_answer_analysis_batch': In context=('properties', 'analyses', 'items', 'properties', 'analysis', 'properties', 'entities', 'items'), 'required' is required to be supplied and to be an array including every key in properties. Missing 'recommendationScore'."}}`)
+			return
+		}
+		secondBody = reqBody
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","content":[{"type":"output_text","text":"{\"analyses\":[]}"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	h := socketWorker(t, server)
+	h.basePrompts["gpt-6-luna"] = "base"
+	input := `{"model":"gpt-6-luna","stream":true,"input":"analyze","text":{"format":{"type":"json_schema","name":"geo_answer_analysis_batch","strict":false,"schema":{"type":"object","properties":{"analyses":{"type":"array"}}}}}}`
+	w := httptest.NewRecorder()
+	h.handleResponses(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input)))
+	if attempts.Load() != 2 || w.Code != http.StatusOK {
+		t.Fatalf("attempts=%d status=%d body=%s", attempts.Load(), w.Code, w.Body.String())
+	}
+	var retried map[string]any
+	if err := json.Unmarshal(secondBody, &retried); err != nil {
+		t.Fatalf("decode retried body: %v", err)
+	}
+	textMap, _ := retried["text"].(map[string]any)
+	formatMap, _ := textMap["format"].(map[string]any)
+	if formatMap["type"] != "json_object" {
+		t.Fatalf("expected retry text.format.type=json_object, got %#v", formatMap)
+	}
+	inputItems, _ := retried["input"].([]any)
+	if len(inputItems) == 0 {
+		t.Fatalf("expected non-empty input in retried body, got %s", string(secondBody))
+	}
+	lastMsg, _ := inputItems[len(inputItems)-1].(map[string]any)
+	parts, _ := lastMsg["content"].([]any)
+	part0, _ := parts[0].(map[string]any)
+	instructionText, _ := part0["text"].(string)
+	if lastMsg["role"] != "developer" || !strings.Contains(instructionText, `"analyses"`) || !strings.Contains(instructionText, "Respond with a single JSON value") {
+		t.Fatalf("expected developer schema instruction in retried input, got %#v", lastMsg)
 	}
 }

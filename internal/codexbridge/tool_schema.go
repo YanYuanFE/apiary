@@ -11,10 +11,9 @@ import (
 
 // Validate the complete tree before committing oneOf substitutions. A
 // property literally called "oneOf" is data and must keep its name.
-func codexStrict(fn map[string]any, params map[string]any) {
-	if fn["strict"] != true || params["type"] != "object" {
-		fn["strict"] = false
-		return
+func codexCheckStrictSchema(root map[string]any) (bool, []map[string]any) {
+	if root == nil || root["type"] != "object" {
+		return false, nil
 	}
 	var unions []map[string]any
 	var valid func(any) bool
@@ -99,8 +98,43 @@ func codexStrict(fn map[string]any, params map[string]any) {
 		}
 		return true
 	}
-	if !valid(params) {
+	if !valid(root) {
+		return false, nil
+	}
+	return true, unions
+}
+
+func codexStrict(fn map[string]any, params map[string]any) {
+	if fn["strict"] != true {
 		fn["strict"] = false
+		return
+	}
+	ok, unions := codexCheckStrictSchema(params)
+	if !ok {
+		fn["strict"] = false
+		return
+	}
+	for _, s := range unions {
+		s["anyOf"] = s["oneOf"]
+		delete(s, "oneOf")
+	}
+}
+
+// Responses text.format defaults strict to true when omitted, so downgrade
+// schemas that violate Codex's strict grammar rules before sending upstream.
+func sanitizeCodexTextFormat(m map[string]any) {
+	text, _ := m["text"].(map[string]any)
+	format, _ := text["format"].(map[string]any)
+	if format == nil || format["type"] != "json_schema" {
+		return
+	}
+	if s, ok := format["strict"].(bool); ok && !s {
+		return
+	}
+	schema, _ := format["schema"].(map[string]any)
+	ok, unions := codexCheckStrictSchema(schema)
+	if !ok {
+		format["strict"] = false
 		return
 	}
 	for _, s := range unions {

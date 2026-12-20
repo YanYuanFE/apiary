@@ -327,6 +327,55 @@ func isUnsupportedAgentMessageError(msg string, rawBody []byte) bool {
 	return codexAgentMessageRefusedRE.MatchString(msg) || codexAgentMessageRefusedRE.Match(rawBody)
 }
 
+var codexInvalidJSONSchemaFormatRE = regexp.MustCompile(`(?i)invalid_json_schema|invalid schema for (?:response_format|text\.format)`)
+
+func isInvalidJSONSchemaFormatError(code, msg string, rawBody []byte) bool {
+	if strings.EqualFold(strings.TrimSpace(code), "invalid_json_schema") {
+		return true
+	}
+	return codexInvalidJSONSchemaFormatRE.MatchString(msg) || codexInvalidJSONSchemaFormatRE.Match(rawBody)
+}
+
+// Downgrade a rejected json_schema text.format to json_object plus a developer
+// schema instruction for this single request only, without poisoning account or
+// model capability state.
+func withoutCodexJSONSchemaFormat(body []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var m map[string]any
+	if dec.Decode(&m) != nil || m == nil {
+		return body, false
+	}
+	text, _ := m["text"].(map[string]any)
+	format, _ := text["format"].(map[string]any)
+	if format == nil || format["type"] != "json_schema" {
+		return body, false
+	}
+	var instruction string
+	if schema, exists := format["schema"]; exists && schema != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(schema); err != nil {
+			return body, false
+		}
+		schemaStr := strings.TrimSpace(buf.String())
+		instruction = "Respond with a single JSON value and nothing else, matching this JSON schema:\n" + schemaStr + "."
+	} else {
+		instruction = "Respond with a single JSON object and nothing else."
+	}
+	text["format"] = map[string]any{"type": "json_object"}
+	items, _ := m["input"].([]any)
+	m["input"] = append(items, codexDeveloperMessage(instruction))
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(m) != nil {
+		return body, false
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), true
+}
+
 // withoutCodexAgentMessages rewrites plain agent_message items into user messages while leaving
 // sealed, empty, or unrecognized items untouched so the sealed-task guard still sees them.
 func withoutCodexAgentMessages(body []byte) ([]byte, bool) {
