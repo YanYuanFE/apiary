@@ -192,17 +192,37 @@ const points = (v?: number | null) => (v == null ? "—" : v.toFixed(1));
 const profile = (p: Profile) => [p.bank, p.model, p.effort, p.mode].join("/");
 const held = (s?: Summary) =>
   s?.status === "degraded" || s?.status === "recovering";
+const failedOnly = (s?: Summary) =>
+  !!s?.error && (!s.status || s.status === "unknown") && s.score == null;
+const errorLabel = (err?: string) => {
+  if (!err) return "";
+  return (
+    (
+      {
+        timeout: "超时",
+        not_ready: "账号不可用",
+        busy: "繁忙",
+        worker_unreachable: "Worker 不可达",
+        worker_start: "Worker 启动失败",
+        account_changed: "账号状态变更",
+      } as Record<string, string>
+    )[err] || err
+  );
+};
 const accountName = (a?: Account, fallback = "") =>
   a?.email?.trim() || a?.label?.trim() || a?.id || fallback;
 
 function statusLabel(s?: Summary) {
+  if (failedOnly(s)) return `检测失败 (${errorLabel(s?.error)})`;
   if (s?.status === "unknown" && s.score != null) return "待校准";
   return labels[s?.status || "unknown"] || s?.status || "未检测";
 }
 
 function statusVariant(
   st?: string,
+  hasErrorOnly?: boolean,
 ): "success" | "warning" | "danger" | "neutral" {
+  if (hasErrorOnly) return "danger";
   switch (st) {
     case "healthy":
       return "success";
@@ -275,13 +295,14 @@ export function useCodexQuality(
     badge(id: string) {
       const s = data?.accounts[id],
         j = data?.jobs[id];
-      const tint = held(s)
-        ? "text-red-700"
-        : s?.status === "suspect"
-          ? "text-amber-700"
-          : s?.status === "healthy"
-            ? "text-emerald-700"
-            : "text-[var(--muted-foreground)]";
+      const tint =
+        held(s) || failedOnly(s)
+          ? "text-red-700"
+          : s?.status === "suspect"
+            ? "text-amber-700"
+            : s?.status === "healthy"
+              ? "text-emerald-700"
+              : "text-[var(--muted-foreground)]";
       return (
         <button
           type="button"
@@ -709,7 +730,7 @@ function Panel({
               )}
             </span>
             <Badge
-              variant={statusVariant(state?.status)}
+              variant={statusVariant(state?.status, failedOnly(state))}
               className="text-xs"
             >
               {statusLabel(state)}

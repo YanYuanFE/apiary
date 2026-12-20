@@ -312,7 +312,7 @@ func (q *qualityService) probe(ctx context.Context, run *quality.Run) {
 	if started {
 		defer q.stop(ctx, run.Account)
 	}
-	client, err := waitForWorkerUnixClient(ctx, sock, 3*time.Minute)
+	client, err := waitForWorkerUnixClient(ctx, sock, 10*time.Minute)
 	if err != nil {
 		run.Error = "worker_unreachable"
 		return

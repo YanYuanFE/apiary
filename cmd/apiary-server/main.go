@@ -637,35 +637,55 @@ func main() {
 		if err != nil || len(accs) == 0 {
 			return provider.BuiltinModels(provider.ProviderCodex)
 		}
-		var live []provider.ModelOption
+		var ready []store.HiveAccount
 		for _, a := range accs {
-			if a.Status != hive.StatusReady || !localWorkers.IsRunning(a.ID) {
-				continue
-			}
-			sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
-			mctx, mcancel := context.WithTimeout(ctx, 3*time.Second)
-			client, cerr := waitForWorkerUnixClientWithWait(mctx, sockPath, 3*time.Second, 500*time.Millisecond)
-			if cerr != nil {
-				mcancel()
-				continue
-			}
-			mreq, _ := http.NewRequestWithContext(mctx, http.MethodGet, "http://worker/_internal/models", nil)
-			mresp, merr := client.Do(mreq)
-			if merr != nil {
-				mcancel()
-				continue
-			}
-			var payload struct {
-				Models []provider.ModelOption `json:"models"`
-			}
-			decErr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&payload)
-			_ = mresp.Body.Close()
-			mcancel()
-			if decErr == nil && mresp.StatusCode == http.StatusOK && len(payload.Models) > 0 {
-				live = payload.Models
-				break
+			if a.Status == hive.StatusReady && localWorkers.IsRunning(a.ID) {
+				ready = append(ready, a)
 			}
 		}
+		// Query running Codex workers concurrently (bounded to 3s total) and merge the union
+		// so Plus/Pro flagship models (e.g. gpt-6.3-astra) are never masked by Free accounts.
+		var (
+			liveMu sync.Mutex
+			live   []provider.ModelOption
+			wg     sync.WaitGroup
+			slots  = make(chan struct{}, 4)
+		)
+		qctx, qcancel := context.WithTimeout(ctx, 3*time.Second)
+		defer qcancel()
+		for _, a := range ready {
+			wg.Add(1)
+			go func(acc store.HiveAccount) {
+				defer wg.Done()
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-qctx.Done():
+					return
+				}
+				sockPath := claudebridge.WorkerSocketPath(dataDir, acc.ID)
+				client, cerr := waitForWorkerUnixClientWithWait(qctx, sockPath, 3*time.Second, 500*time.Millisecond)
+				if cerr != nil {
+					return
+				}
+				mreq, _ := http.NewRequestWithContext(qctx, http.MethodGet, "http://worker/_internal/models", nil)
+				mresp, merr := client.Do(mreq)
+				if merr != nil {
+					return
+				}
+				var payload struct {
+					Models []provider.ModelOption `json:"models"`
+				}
+				decErr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&payload)
+				_ = mresp.Body.Close()
+				if decErr == nil && mresp.StatusCode == http.StatusOK && len(payload.Models) > 0 {
+					liveMu.Lock()
+					live = append(live, payload.Models...)
+					liveMu.Unlock()
+				}
+			}(a)
+		}
+		wg.Wait()
 		if len(live) == 0 {
 			live = provider.BuiltinModels(provider.ProviderCodex)
 		}
