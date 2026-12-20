@@ -396,8 +396,9 @@ func TestSIWCWorkerHandlerForwardModelsUsageCompact(t *testing.T) {
 		t.Fatalf("unexpected models response: %s", rec.Body.String())
 	}
 
-	// 3. /v1/responses forwards plain JSON to SIWCAPIBaseURL/responses without Codex headers, zstd, or applyCodexDefaults injections
-	reqBody := `{"model":"gpt-6-luna","instructions":"Stay concise.","input":"hello","stream":false}`
+	// 3. /v1/responses forwards plain JSON to SIWCAPIBaseURL/responses without Codex headers, zstd, or applyCodexDefaults injections,
+	// and strips client-side tool_search & programmatic_tool_calling per SIWC preview-limitations.
+	reqBody := `{"model":"gpt-6-luna","instructions":"Stay concise.","input":"hello","stream":false,"tool_choice":{"type":"tool_search"},"tools":[{"type":"tool_search","execution":"client"},{"type":"programmatic_tool_calling"},{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}`
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody)))
 	if rec.Code != http.StatusOK {
@@ -419,10 +420,17 @@ func TestSIWCWorkerHandlerForwardModelsUsageCompact(t *testing.T) {
 		t.Fatalf("expected caller instructions preserved verbatim, got %#v", gotBody["instructions"])
 	}
 	if _, hasToolChoice := gotBody["tool_choice"]; hasToolChoice {
-		t.Fatalf("SIWC request must not inject applyCodexDefaults tool_choice: %#v", gotBody)
+		t.Fatalf("SIWC request must strip tool_choice targeting removed tool_search and not inject default: %#v", gotBody)
 	}
 	if _, hasText := gotBody["text"]; hasText {
 		t.Fatalf("SIWC request must not inject applyCodexDefaults text verbosity: %#v", gotBody)
+	}
+	toolsOut, _ := gotBody["tools"].([]any)
+	if len(toolsOut) != 1 {
+		t.Fatalf("expected only function tool preserved on SIWC, got %#v", gotBody["tools"])
+	}
+	if tm, _ := toolsOut[0].(map[string]any); tm["type"] != "function" || tm["name"] != "read_file" {
+		t.Fatalf("unexpected remaining SIWC tool: %#v", toolsOut[0])
 	}
 
 	// 4. /v1/responses/compact returns clear 400 unsupported_endpoint on SIWC

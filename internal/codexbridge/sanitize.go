@@ -13,7 +13,11 @@ import (
 // sanitizeCodexTools filters unsupported hosted tools and normalizes function JSON schemas
 // so ChatGPT's Codex backend does not reject valid third-party MCP/Agent tool definitions.
 func sanitizeCodexTools(tools []any) []any {
-	filtered := filterCodexTools(tools)
+	return sanitizeToolsForMode(tools, false)
+}
+
+func sanitizeToolsForMode(tools []any, siwc bool) []any {
+	filtered := filterToolsForMode(tools, siwc)
 	for _, raw := range filtered {
 		tm, ok := raw.(map[string]any)
 		if !ok {
@@ -23,7 +27,7 @@ func sanitizeCodexTools(tools []any) []any {
 		switch typ {
 		case "namespace":
 			if nested, ok := tm["tools"].([]any); ok {
-				tm["tools"] = sanitizeCodexTools(nested)
+				tm["tools"] = sanitizeToolsForMode(nested, siwc)
 			}
 		case "function":
 			if fn, ok := tm["function"].(map[string]any); ok && tm["parameters"] == nil {

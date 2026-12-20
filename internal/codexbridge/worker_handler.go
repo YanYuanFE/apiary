@@ -404,9 +404,19 @@ var codexHostedTools = []string{
 }
 
 func filterCodexTools(tools []any) []any {
+	return filterToolsForMode(tools, false)
+}
+
+// filterToolsForMode drops OpenAI hosted tools refused for ChatGPT subscription tokens.
+// On SIWC (api.openai.com/v1), OpenAI additionally rejects client-executed tool_search
+// and top-level programmatic_tool_calling per the official preview-limitations spec.
+func filterToolsForMode(tools []any, siwc bool) []any {
 	return slices.DeleteFunc(tools, func(t any) bool {
 		tm, _ := t.(map[string]any)
 		typ, _ := tm["type"].(string)
+		if siwc {
+			return slices.Contains(codexHostedTools, typ) || typ == "programmatic_tool_calling"
+		}
 		return slices.Contains(codexHostedTools, typ) && !(typ == "tool_search" && tm["execution"] == "client")
 	})
 }
@@ -530,12 +540,13 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		combined = append(combined, inputSlice...)
 		inputSlice = combined
 	}
+	siwc := h.isSIWC()
 	inputSlice = sanitizeCodexInputCalls(inputSlice)
 	var extraTools bool
 	for _, it := range inputSlice {
 		item, _ := it.(map[string]any)
 		if tools, ok := item["tools"].([]any); ok && (item["type"] == "additional_tools" || item["type"] == "tool_search_output") {
-			filtered := sanitizeCodexTools(tools)
+			filtered := sanitizeToolsForMode(tools, siwc)
 			item["tools"] = filtered
 			extraTools = extraTools || len(filtered) > 0
 		}
@@ -544,7 +555,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	m["input"] = inputSlice
 	sanitizeCodexEncryptedContent(m, false)
 	if tools, ok := m["tools"].([]any); ok {
-		if filtered := sanitizeCodexTools(tools); len(filtered) == 0 {
+		if filtered := sanitizeToolsForMode(tools, siwc); len(filtered) == 0 {
 			delete(m, "tools")
 			// A removed hosted tool cannot satisfy a required choice.
 			// Lite requests may still declare tools in the input.
@@ -554,7 +565,9 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		} else {
 			if len(filtered) < len(tools) {
 				if tc, ok := m["tool_choice"].(map[string]any); ok {
-					if typ, _ := tc["type"].(string); slices.Contains(codexHostedTools, typ) && !codexToolsContainType(filtered, typ) {
+					typ, _ := tc["type"].(string)
+					dropped := slices.Contains(codexHostedTools, typ) || (siwc && typ == "programmatic_tool_calling")
+					if dropped && !codexToolsContainType(filtered, typ) {
 						delete(m, "tool_choice")
 					}
 				}
@@ -582,7 +595,6 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		}
 	}
 
-	siwc := h.isSIWC()
 	lite := strings.TrimSpace(own) == "" && isCodexLite(m, inputSlice)
 	if siwc {
 		// SIWC hits api.openai.com/v1/responses directly with the caller's own instructions
