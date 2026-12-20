@@ -32,7 +32,7 @@ export const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto overflow-x-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] p-6 shadow-xl",
+        "fixed left-1/2 top-1/2 z-50 flex max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-md -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto overflow-x-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 shadow-xl sm:max-h-[85vh] sm:w-[calc(100%-2rem)] sm:p-6",
         className
       )}
       {...props}
@@ -40,7 +40,7 @@ export const DialogContent = React.forwardRef<
       {children}
       <DialogPrimitive.Close
         aria-label="关闭弹窗"
-        className="absolute right-4 top-4 cursor-pointer rounded-md p-1 text-[var(--muted-foreground)] transition-colors duration-150 hover:bg-[var(--muted)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+        className="absolute right-3 top-3 cursor-pointer rounded-md p-1.5 text-[var(--muted-foreground)] transition-colors duration-150 hover:bg-[var(--muted)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] sm:right-4 sm:top-4 sm:p-1"
       >
         <X className="h-4 w-4" />
       </DialogPrimitive.Close>
@@ -91,7 +91,7 @@ export function DialogFooter({
 }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("flex justify-end gap-2 pt-2", className)}
+      className={cn("flex flex-wrap justify-end gap-2 pt-2", className)}
       {...props}
     />
   );

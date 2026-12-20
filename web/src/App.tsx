@@ -15,6 +15,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Menu,
   Pencil,
   Plus,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
   Server,
   ShieldAlert,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -581,6 +583,7 @@ function statusVariant(status: string): "success" | "warning" | "danger" | "neut
 
 export function App() {
   const [section, setSection] = useState<Section>("overview");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [hives, setHives] = useState<HiveAccount[]>([]);
   const [egressNodes, setEgressNodes] = useState<EgressNode[]>([]);
@@ -2087,6 +2090,32 @@ export function App() {
 
   const currentNav = NAV_ITEMS.find((n) => n.id === section)!;
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    const mq = window.matchMedia("(min-width: 768px)");
+    const handleBreakpoint = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setMobileMenuOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    mq.addEventListener("change", handleBreakpoint);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+      mq.removeEventListener("change", handleBreakpoint);
+    };
+  }, [mobileMenuOpen]);
+
   if (sessionState === "checking") {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--background)] text-[var(--muted-foreground)]">
@@ -2271,64 +2300,169 @@ export function App() {
         </div>
       </aside>
 
-      {/* Mobile Top Bar */}
-      <div className="border-b border-[var(--sidebar-border)] bg-[var(--sidebar-bg)] px-4 py-3 text-[var(--sidebar-foreground)] md:hidden">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] p-1">
-              <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
-            </div>
-            <span className="font-display text-base font-bold tracking-[-0.03em] text-white">Apiary</span>
+      {/* Mobile Sticky Top Bar */}
+      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-[var(--sidebar-border)] bg-[var(--sidebar-bg)]/95 px-3 text-[var(--sidebar-foreground)] backdrop-blur-md md:hidden">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="打开导航菜单"
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-nav-drawer"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-[var(--sidebar-foreground)] transition-colors hover:bg-white/[0.08] active:bg-white/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60a5fa]"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] p-1 ring-1 ring-white/10">
+            <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
           </div>
-          <div className="flex items-center gap-1.5">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="border border-white/15 bg-white/[0.06] text-white hover:bg-white/[0.12] hover:text-white"
-              onClick={() => void refreshAll()}
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              刷新
-            </Button>
-            {authRequired && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-[var(--sidebar-muted)] hover:bg-white/[0.08] hover:text-white"
-                onClick={() => void handleAdminLogout()}
-                aria-label="退出登录"
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="font-display shrink-0 text-[15px] font-bold tracking-[-0.03em] text-white">
+              Apiary
+            </span>
+            <span className="text-[var(--sidebar-muted)]/60">/</span>
+            <span className="truncate text-[13px] font-medium text-[var(--sidebar-foreground)]">
+              {currentNav.label}
+            </span>
+          </div>
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-9 shrink-0 border border-white/15 bg-white/[0.06] px-2.5 text-white hover:bg-white/[0.12] hover:text-white"
+          onClick={() => void refreshAll()}
+          aria-label="刷新数据"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+          <span className="text-xs">刷新</span>
+        </Button>
+      </header>
+
+      {/* Mobile Slide-Over Navigation Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex md:hidden">
+          <div
+            aria-hidden="true"
+            onClick={() => setMobileMenuOpen(false)}
+            className="animate-mobile-backdrop-in fixed inset-0 bg-[#020617]/60 backdrop-blur-[2px]"
+          />
+          <aside
+            id="mobile-nav-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="导航菜单"
+            className="animate-mobile-drawer-in relative z-10 flex h-full w-72 max-w-[82vw] flex-col overflow-hidden border-r border-[var(--sidebar-border)] bg-[var(--sidebar-bg)] text-[var(--sidebar-foreground)] shadow-2xl"
+          >
+            <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] p-1.5 ring-1 ring-white/10">
+                  <img src="/favicon.svg" alt="Apiary Logo" className="h-full w-full" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-display text-base font-bold leading-tight tracking-[-0.03em] text-white">
+                    Apiary
+                  </div>
+                  <div className="text-[11px] text-[var(--sidebar-muted)]">
+                    Control Plane
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="关闭导航菜单"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--sidebar-muted)] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60a5fa]"
               >
-                <LogOut className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="h-px w-full bg-[var(--sidebar-border)]" />
+            <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setSection(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`group relative flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-[background-color,color] duration-150 ${
+                      active
+                        ? "bg-[var(--sidebar-active-bg)] font-semibold text-white"
+                        : "text-[var(--sidebar-muted)] hover:bg-white/[0.05] hover:text-[var(--sidebar-foreground)]"
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute left-0 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-[#3b82f6]" />
+                    )}
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        active
+                          ? "text-[#60a5fa]"
+                          : "text-[var(--sidebar-muted)] group-hover:text-[var(--sidebar-foreground)]"
+                      }`}
+                    />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="h-px w-full bg-[var(--sidebar-border)]" />
+            <div className="shrink-0 space-y-2.5 bg-[var(--sidebar-surface)]/70 px-5 py-4 text-xs text-[var(--sidebar-muted)]">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span>事件通道</span>
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--sidebar-foreground)]">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        sseConnected ? "bg-emerald-400" : "bg-amber-400"
+                      }`}
+                    />
+                    {sseConnected ? "已连接" : "重连中"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>网络平面</span>
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--sidebar-foreground)]">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        overview?.netd_connected ? "bg-emerald-400" : "bg-slate-500"
+                      }`}
+                    />
+                    {overview?.netd_connected ? "在线" : "离线"}
+                  </span>
+                </div>
+              </div>
+              {authRequired && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleAdminLogout();
+                  }}
+                  className="inline-flex items-center gap-1.5 pt-1 text-xs font-medium text-[var(--sidebar-muted)] transition-colors hover:text-white"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  退出登录
+                </button>
+              )}
+            </div>
+          </aside>
         </div>
-        <div className="flex gap-1 overflow-x-auto pb-1">
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => setSection(item.id)}
-              className={`shrink-0 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 ${
-                section === item.id
-                  ? "bg-[var(--sidebar-active-bg)] text-white"
-                  : "text-[var(--sidebar-muted)] hover:bg-white/[0.06] hover:text-white"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
 
       {/* Main Workspace */}
-      <main className="min-w-0 flex-1 px-6 py-6 md:px-8 md:py-8 lg:px-10">
+      <main className="min-w-0 flex-1 px-4 py-4 sm:px-6 sm:py-6 md:px-8 md:py-8 lg:px-10">
         <div className="w-full max-w-[1600px]">
           {/* Page Header */}
-          <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
-            <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--foreground)]">
+          <header className="mb-5 flex flex-wrap items-center justify-between gap-3 sm:mb-6 sm:gap-4">
+            <h1 className="text-xl font-semibold leading-tight tracking-[-0.03em] text-[var(--foreground)] sm:text-2xl md:text-[28px]">
               {currentNav.label}
             </h1>
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
               {section === "hives" && (
                 <Dialog
                   open={hiveDialogOpen}
@@ -3310,7 +3444,7 @@ export function App() {
                       <TableHead title="当前活跃请求数 / 单号并发上限（点击可实时调整）">
                         单号并发
                       </TableHead>
-                      <TableHead className="sticky right-0 bg-[var(--card)] text-right">
+                      <TableHead className="text-right md:sticky md:right-0 md:bg-[var(--card)]">
                         操作
                       </TableHead>
                     </TableRow>
@@ -3474,7 +3608,7 @@ export function App() {
                           )}
                         </button>
                       </TableCell>
-                      <TableCell className="sticky right-0 bg-[var(--card)] text-right shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
+                      <TableCell className="text-right md:sticky md:right-0 md:bg-[var(--card)] md:shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
                         <div className="inline-flex items-center gap-2">
                           {(h.status === "NEED_AUTH" || h.status === "AUTH_EXPIRED") && (
                             <Button
@@ -3661,7 +3795,7 @@ export function App() {
                     <TableHead>状态</TableHead>
                     <TableHead>绑定账号数</TableHead>
                     <TableHead>污染标记</TableHead>
-                    <TableHead className="sticky right-0 bg-[var(--card)] text-right">
+                    <TableHead className="text-right md:sticky md:right-0 md:bg-[var(--card)]">
                       操作
                     </TableHead>
                   </TableRow>
@@ -3688,7 +3822,7 @@ export function App() {
                       <TableCell className="text-[13px] text-[var(--destructive)]">
                         {n.tainted_providers.length > 0 ? n.tainted_providers.join(", ") : "无"}
                       </TableCell>
-                      <TableCell className="sticky right-0 bg-[var(--card)] text-right shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
+                      <TableCell className="text-right md:sticky md:right-0 md:bg-[var(--card)] md:shadow-[-6px_0_12px_-8px_rgba(20,20,19,0.08)]">
                         <div className="inline-flex items-center gap-1.5">
                           <Button
                             variant="outline"
