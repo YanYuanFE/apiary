@@ -203,6 +203,7 @@ const errorLabel = (err?: string) => {
     (
       {
         timeout: "超时",
+        empty_response: "空响应",
         not_ready: "账号不可用",
         busy: "繁忙",
         worker_unreachable: "Worker 不可达",
@@ -211,6 +212,22 @@ const errorLabel = (err?: string) => {
       } as Record<string, string>
     )[err] || err
   );
+};
+const rateText = (outputTokens: number, elapsedMs: number) =>
+  outputTokens > 0 && elapsedMs > 0
+    ? `${(outputTokens / (elapsedMs / 1000)).toFixed(1)} tok/s`
+    : "";
+const runRateText = (samples?: Sample[] | null) => {
+  if (!samples || samples.length === 0) return "";
+  let out = 0;
+  let ms = 0;
+  for (const s of samples) {
+    if (s.output_tokens > 0 && s.elapsed_ms > 0) {
+      out += s.output_tokens;
+      ms += s.elapsed_ms;
+    }
+  }
+  return rateText(out, ms);
 };
 const accountName = (a?: Account, fallback = "") =>
   a?.email?.trim() || a?.label?.trim() || a?.id || fallback;
@@ -956,6 +973,8 @@ function Panel({
                 )}
                 <span className="text-xs text-[var(--muted-foreground)] tabular-nums">
                   {current.input_tokens} 入 / {current.output_tokens} 出
+                  {runRateText(current.samples) &&
+                    ` · ${runRateText(current.samples)}`}
                 </span>
                 {!!current.score && !current.error && (
                   <Button
@@ -1025,6 +1044,8 @@ function Panel({
                           <span className="shrink-0 text-[var(--muted-foreground)] tabular-nums">
                             {labels[s.status] || s.status}
                             {s.score != null && ` · ${points(s.score * 100)}`}
+                            {rateText(s.output_tokens, s.elapsed_ms) &&
+                              ` · ${rateText(s.output_tokens, s.elapsed_ms)}`}
                           </span>
                         </button>
                         {expanded && (
@@ -1033,6 +1054,8 @@ function Panel({
                               {s.turns} 轮 · {s.calls} 次工具 · {s.input_tokens}{" "}
                               入 / {s.output_tokens} 出 ·{" "}
                               {(s.elapsed_ms / 1000).toFixed(1)} 秒
+                              {rateText(s.output_tokens, s.elapsed_ms) &&
+                                ` · ${rateText(s.output_tokens, s.elapsed_ms)}`}
                             </div>
                             {s.checks && Object.keys(s.checks).length > 0 && (
                               <div className="flex flex-wrap gap-2">

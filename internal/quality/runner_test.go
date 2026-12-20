@@ -206,3 +206,31 @@ func TestReference(t *testing.T) {
 		t.Fatal("fingerprint changed state")
 	}
 }
+
+func TestReasoningExhaustionScoresNoSubmission(t *testing.T) {
+	// Completed reply with reasoning-only output tokens (no visible text, no submit_answer)
+	// must score 0 (no_submission) so degraded accounts do not dodge scoring as invalid runs.
+	exhausted := Runner{Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		return reply(200, `{"status":"completed","output":[{"type":"reasoning"}],"usage":{"input_tokens":3711,"output_tokens":16062}}`)
+	})}}
+	run := Run{Profile: Profile{Bank: Bank, Mode: "quick", Model: "gpt-6.3-astra", Effort: "high"}}
+	exhausted.Execute(t.Context(), &run)
+	if run.Error != "" || run.Score == nil || *run.Score != 0 || len(run.Samples) != 4 {
+		t.Fatalf("expected scored 0 run on reasoning-only exhaustion, got %+v", run)
+	}
+	for _, s := range run.Samples {
+		if s.Status != "no_submission" || s.Score == nil || *s.Score != 0 {
+			t.Fatalf("unexpected sample: %+v", s)
+		}
+	}
+
+	// Truly empty completed reply with zero output tokens remains empty_response (invalid).
+	empty := Runner{Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		return reply(200, `{"status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":0}}`)
+	})}}
+	bad := Run{Profile: Profile{Bank: Bank, Mode: "quick", Model: "gpt-6.3-astra", Effort: "high"}}
+	empty.Execute(t.Context(), &bad)
+	if bad.Error != "empty_response" || bad.Score != nil {
+		t.Fatalf("expected empty_response invalid run on zero output tokens, got %+v", bad)
+	}
+}

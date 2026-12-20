@@ -157,10 +157,12 @@ func (r Runner) assess(ctx context.Context, p Profile, t task, sample *Sample) e
 	seen := map[string]bool{}
 	key := uuid.NewString()
 	for range 16 {
+		beforeOut := sample.Output
 		output, err := r.request(ctx, p, sample, history, t.tools(), key)
 		if err != nil {
 			return err
 		}
+		turnOut := sample.Output - beforeOut
 		var results []object
 		visible := false
 		for _, item := range output {
@@ -202,7 +204,10 @@ func (r Runner) assess(ctx context.Context, p Profile, t task, sample *Sample) e
 			continue
 		}
 		if sim.answer == nil {
-			if !visible {
+			// A completed response that spent output tokens (e.g. reasoning exhaustion
+			// without visible text or submit_answer) is a non-submission (0 score),
+			// not a transport failure. Reserve empty_response for zero-output replies.
+			if !visible && turnOut == 0 {
 				return errors.New("empty_response")
 			}
 			sample.Status = "no_submission"
