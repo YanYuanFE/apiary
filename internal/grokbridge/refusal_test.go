@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 func TestRefusalOffersTokenToCLI(t *testing.T) {
@@ -121,5 +123,49 @@ func TestNoCLIAndRotatedKeyRefusalsKeepSignIn(t *testing.T) {
 				t.Fatal(usage, rotate, rec.Code, calls.Load(), rec.Header(), rec.Body)
 			}
 		}
+	}
+}
+
+func TestGrok429PropagatesRateLimitQuotaHeader(t *testing.T) {
+	home := t.TempDir()
+	creds, err := json.Marshal(map[string]Credential{
+		"https://auth.x.ai::session": {Key: "tok", Email: "free@example.com", ExpiresAt: time.Now().Add(time.Hour)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), creds, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	const errBody = `{"error":{"code":"subscription:free-usage-exhausted","message":"You've used all the included free usage for model grok-4.7 for now."}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(errBody))
+	}))
+	defer up.Close()
+
+	h := NewWorkerHandler(Config{VolumeDir: home, BaseURL: up.URL, HTTPClient: up.Client()})
+	rec := httptest.NewRecorder()
+	h.handleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"grok-4.7","input":"hi"}`)))
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d, want 429 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rawQuota := rec.Header().Get("X-Apiary-Quota")
+	if rawQuota == "" {
+		t.Fatal("expected X-Apiary-Quota header on Grok 429")
+	}
+	var rep provider.UsageReport
+	if err := json.Unmarshal([]byte(rawQuota), &rep); err != nil {
+		t.Fatalf("decode X-Apiary-Quota: %v (%s)", err, rawQuota)
+	}
+	if rep.UsageScope != "partial" || rep.Quota5hUsedPct != 100 || rep.Reset5hAt == "" {
+		t.Fatalf("unexpected quota report: %+v", rep)
+	}
+	resetAt, err := time.Parse(time.RFC3339, rep.Reset5hAt)
+	if err != nil || time.Until(resetAt) < 4*time.Minute || time.Until(resetAt) > 6*time.Minute {
+		t.Fatalf("expected ~5m virtual rate-limit reset, got %q (err=%v)", rep.Reset5hAt, err)
 	}
 }

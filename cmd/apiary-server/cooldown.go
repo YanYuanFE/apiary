@@ -10,7 +10,9 @@ import (
 const (
 	overloadRestMost          = 10 * time.Minute
 	overloadCooldownDuration  = 30 * time.Second
+	rateLimitBase             = time.Minute
 	rateLimitRestMost         = 30 * time.Minute
+	quotaExhaustedCooldown    = 15 * time.Minute
 	creditExhaustedCooldown   = 30 * time.Minute
 	verifyRequiredCooldown    = 30 * time.Minute
 	restrictedAccountCooldown = 2 * time.Hour
@@ -19,15 +21,26 @@ const (
 	backoffForgetAfter        = 30 * time.Minute
 )
 
+const (
+	cooldownKindRate     = "rate"
+	cooldownKindError    = "error"
+	cooldownKindCredit   = "credit"
+	cooldownKindOverload = "overload"
+)
+
 type cooldownEntry struct {
+	kind     string
 	failures int
 	until    time.Time
 	updated  time.Time
 }
 
 // accountCooldownTracker implements Magpie-style error-classified per-(account, pool) backoff:
-//   - rate-limit (429, 503): short rest. Vendor overloads belong to the gateway per model.
-//   - upstream/bridge failures (500, 502, 504): exponential 30s -> 60s -> 120s -> 240s -> 300s cap,
+//   - rate-limit (429): Magpie rateRest exponential 1m -> 2m -> 4m -> 8m -> 16m -> 30m cap
+//     (honoring Retry-After up to 30m), without advancing while already resting.
+//   - 503 unavailable: short rest (30s, or carried Retry-After capped at 10m). Vendor overloads
+//     (529 / explicit overload) belong to the gateway per model.
+//   - upstream/bridge failures (403, 500, 502, 504): exponential 30s -> 60s -> 120s -> 240s -> 300s cap,
 //     and failures occurring while already inside a cooldown window do NOT increment the ladder
 //     (matching Magpie's `again := backingOff(...)` guard).
 //   - success (2xx): resets failure streak immediately.
@@ -114,9 +127,15 @@ func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, s
 		t.entries = make(map[string]*cooldownEntry)
 	}
 	e := t.entries[key]
-	if e != nil && !now.Before(e.until) && now.Sub(e.updated) > backoffForgetAfter {
-		e = nil
-		delete(t.entries, key)
+	if e != nil && !now.Before(e.until) {
+		forgetFrom := e.until
+		if forgetFrom.IsZero() {
+			forgetFrom = e.updated
+		}
+		if now.Sub(forgetFrom) > backoffForgetAfter {
+			e = nil
+			delete(t.entries, key)
+		}
 	}
 
 	switch statusCode {
@@ -125,30 +144,58 @@ func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, s
 		// so healthy sibling accounts take traffic immediately.
 		until := now.Add(creditExhaustedCooldown)
 		if e == nil {
-			t.entries[key] = &cooldownEntry{until: until, updated: now}
+			t.entries[key] = &cooldownEntry{kind: cooldownKindCredit, until: until, updated: now}
 			return creditExhaustedCooldown, true
 		}
+		e.kind = cooldownKindCredit
+		e.failures = 0
 		e.updated = now
 		if until.After(e.until) {
 			e.until = until
 		}
 		return e.until.Sub(now), true
 
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		// Rate-limit / 503: fixed short rest (or carried Retry-After capped at 30m for 429 / 10m for 503).
-		dur := overloadCooldownDuration
-		if retryAfter > dur {
-			capDur := overloadRestMost
-			if statusCode == http.StatusTooManyRequests {
-				capDur = rateLimitRestMost
+	case http.StatusTooManyRequests:
+		// Magpie rateRest: 1m -> 2m -> 4m -> 8m -> 16m -> 30m cap, never incrementing while
+		// already inside an active rest window, and honoring upstream Retry-After up to 30m.
+		n := 1
+		if e != nil && e.kind == cooldownKindRate {
+			if now.Before(e.until) {
+				n = max(e.failures, 1)
+			} else if now.Sub(e.until) < backoffForgetAfter {
+				n = max(e.failures, 1) + 1
 			}
-			dur = min(retryAfter, capDur)
+		}
+		dur := min(rateLimitBase<<min(n-1, 10), rateLimitRestMost)
+		if retryAfter > dur {
+			dur = min(retryAfter, rateLimitRestMost)
 		}
 		until := now.Add(dur)
 		if e == nil {
-			t.entries[key] = &cooldownEntry{until: until, updated: now}
+			t.entries[key] = &cooldownEntry{kind: cooldownKindRate, failures: n, until: until, updated: now}
 			return dur, true
 		}
+		e.kind = cooldownKindRate
+		e.failures = n
+		e.updated = now
+		if until.After(e.until) {
+			e.until = until
+		}
+		return e.until.Sub(now), true
+
+	case http.StatusServiceUnavailable:
+		// 503 unavailable: fixed short rest (or carried Retry-After capped at 10m).
+		dur := overloadCooldownDuration
+		if retryAfter > dur {
+			dur = min(retryAfter, overloadRestMost)
+		}
+		until := now.Add(dur)
+		if e == nil {
+			t.entries[key] = &cooldownEntry{kind: cooldownKindOverload, until: until, updated: now}
+			return dur, true
+		}
+		e.kind = cooldownKindOverload
+		e.failures = 0
 		e.updated = now
 		if until.After(e.until) {
 			e.until = until
@@ -159,19 +206,25 @@ func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, s
 		// Plain 403 or upstream 5xx / bridge failure: exponential backoff capped at 5m, without
 		// double-counting retries or probes that fail while the account is already resting.
 		if e == nil {
-			e = &cooldownEntry{}
+			e = &cooldownEntry{kind: cooldownKindError}
 			t.entries[key] = e
 		}
-		if !now.Before(e.until) || e.failures == 0 {
+		if e.kind != cooldownKindError {
+			e.kind = cooldownKindError
+			e.failures = 1
+		} else if !now.Before(e.until) || e.failures == 0 {
 			e.failures++
 		}
 		dur := errorCooldownBase << min(e.failures-1, 4)
 		if dur > errorCooldownMax {
 			dur = errorCooldownMax
 		}
-		e.until = now.Add(dur)
+		until := now.Add(dur)
+		if until.After(e.until) {
+			e.until = until
+		}
 		e.updated = now
-		return dur, true
+		return e.until.Sub(now), true
 
 	default:
 		return 0, false

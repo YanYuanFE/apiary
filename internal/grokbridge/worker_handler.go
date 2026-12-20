@@ -393,7 +393,7 @@ func (h *WorkerHandler) clearRateLimit() {
 	h.rlMu.Unlock()
 }
 
-func (h *WorkerHandler) recordRateLimit(hdr http.Header) {
+func (h *WorkerHandler) recordRateLimit(hdr http.Header) time.Time {
 	dur := 5 * time.Minute
 	now := time.Now()
 	if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
@@ -402,7 +402,7 @@ func (h *WorkerHandler) recordRateLimit(hdr http.Header) {
 		} else if t, err := http.ParseTime(ra); err == nil && t.After(now) {
 			dur = t.Sub(now)
 		}
-	} else if reset := strings.TrimSpace(hdr.Get("x-ratelimit-reset")); reset != "" {
+	} else if reset := findRateLimitResetHeader(hdr); reset != "" {
 		if ts, err := strconv.ParseInt(reset, 10, 64); err == nil && ts > 0 {
 			switch {
 			case ts > 1_000_000_000_000: // epoch milliseconds
@@ -426,7 +426,45 @@ func (h *WorkerHandler) recordRateLimit(hdr http.Header) {
 	if until.After(h.rateLimitedUntil) {
 		h.rateLimitedUntil = until
 	}
+	effective := h.rateLimitedUntil
 	h.rlMu.Unlock()
+	return effective
+}
+
+func findRateLimitResetHeader(hdr http.Header) string {
+	if v := strings.TrimSpace(hdr.Get("x-ratelimit-reset")); v != "" {
+		return v
+	}
+	for k, vals := range hdr {
+		low := strings.ToLower(k)
+		if strings.Contains(low, "ratelimit") && strings.Contains(low, "reset") && len(vals) > 0 {
+			if v := strings.TrimSpace(vals[0]); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func setGrokRateLimitQuotaHeader(dst http.Header, until time.Time) {
+	if until.IsZero() {
+		return
+	}
+	resetsAt := until.UTC().Format(time.RFC3339)
+	rep := provider.UsageReport{
+		UsageScope:     "partial",
+		Quota5hUsedPct: 100,
+		Reset5hAt:      resetsAt,
+		Windows: []provider.UsageWindow{{
+			Name:        "Rate limit",
+			Key:         "5h",
+			Utilization: 100,
+			ResetsAt:    resetsAt,
+		}},
+	}
+	if encoded, err := json.Marshal(rep); err == nil {
+		dst.Set("X-Apiary-Quota", string(encoded))
+	}
 }
 
 func copyGrokErrorHeaders(dst, src http.Header) {
@@ -524,7 +562,8 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 
 		if resp.StatusCode >= 400 {
 			if resp.StatusCode == http.StatusTooManyRequests {
-				h.recordRateLimit(resp.Header)
+				rlUntil := h.recordRateLimit(resp.Header)
+				setGrokRateLimitQuotaHeader(w.Header(), rlUntil)
 			}
 			copyGrokErrorHeaders(w.Header(), resp.Header)
 			w.Header().Set("Content-Type", "application/json")

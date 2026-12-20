@@ -10,17 +10,49 @@ func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
 	tr := newAccountCooldownTracker()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 
-	// 1. Overload / 429 stays fixed at 30s and never climbs a ladder.
-	for i := 0; i < 4; i++ {
-		dur, ok := tr.RecordFailure("acc-1", "sonnet", http.StatusTooManyRequests, now)
-		if !ok || dur != 30*time.Second {
-			t.Fatalf("attempt %d: expected fixed 30s overload cooldown, got dur=%v ok=%v", i, dur, ok)
+	// 1. 429 follows Magpie rateRest: 1m -> 2m -> 4m -> 8m -> 16m -> 30m cap,
+	//    never advancing while already resting, and resetting after 30m idle.
+	dur, ok := tr.RecordFailure("acc-1", "grok", http.StatusTooManyRequests, now)
+	if !ok || dur != time.Minute {
+		t.Fatalf("first 429: expected 1m, got dur=%v ok=%v", dur, ok)
+	}
+	// Failing again inside active 1m rest does not advance the ladder or shorten the rest.
+	dur, ok = tr.RecordFailure("acc-1", "grok", http.StatusTooManyRequests, now.Add(20*time.Second))
+	if !ok || dur != time.Minute {
+		t.Fatalf("in-cooldown 429 should keep 1m rung: got dur=%v ok=%v", dur, ok)
+	}
+	wantRate := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+	curRate := now.Add(20*time.Second + time.Minute + time.Second)
+	for i, w := range wantRate {
+		dur, ok = tr.RecordFailure("acc-1", "grok", http.StatusTooManyRequests, curRate)
+		if !ok || dur != w {
+			t.Fatalf("429 step %d: got %v, want %v", i, dur, w)
 		}
-		now = now.Add(35 * time.Second)
+		curRate = curRate.Add(dur + time.Second)
+	}
+	// After 30m idle past the last rest expiry, 429 starts back at 1m.
+	dur, ok = tr.RecordFailure("acc-1", "grok", http.StatusTooManyRequests, curRate.Add(31*time.Minute))
+	if !ok || dur != time.Minute {
+		t.Fatalf("post-forget 429: got %v, want 1m", dur)
+	}
+	// Explicit Retry-After is honored up to the 30m cap.
+	dur, ok = tr.RecordFailureWithWait("acc-1-wait", "grok", http.StatusTooManyRequests, 45*time.Minute, curRate)
+	if !ok || dur != 30*time.Minute {
+		t.Fatalf("429 retry-after cap: got %v, want 30m", dur)
+	}
+
+	// 1b. 503 stays fixed at 30s (or Retry-After capped at 10m) and never climbs a ladder.
+	cur503 := now
+	for i := 0; i < 4; i++ {
+		dur, ok = tr.RecordFailure("acc-503", "sonnet", http.StatusServiceUnavailable, cur503)
+		if !ok || dur != 30*time.Second {
+			t.Fatalf("503 attempt %d: expected fixed 30s, got dur=%v ok=%v", i, dur, ok)
+		}
+		cur503 = cur503.Add(35 * time.Second)
 	}
 
 	// 2. 502 climbs 30s -> 60s -> 120s -> 240s -> 300s, but does NOT climb while still resting.
-	dur, ok := tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, now)
+	dur, ok = tr.RecordFailure("acc-2", "opus", http.StatusBadGateway, now)
 	if !ok || dur != 30*time.Second {
 		t.Fatalf("first 502: got %v, want 30s", dur)
 	}

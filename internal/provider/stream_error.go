@@ -312,13 +312,19 @@ func IsPolicyRefusal(code, typ, msg string) bool {
 		IsFlaggedInvalidPrompt(code, msg)
 }
 
+// IsFreeUsageExhausted identifies xAI/Grok's explicit free-tier rolling-window
+// exhaustion code, indicating the account has no active paid subscription.
+func IsFreeUsageExhausted(code string) bool {
+	return strings.EqualFold(strings.TrimSpace(code), "subscription:free-usage-exhausted")
+}
+
 // Only explicit exhaustion codes move a drain cursor on 429. Use the same
 // classification for a worker's HTTP error and a failure embedded in SSE.
 func QuotaFailureStatus(code string) int {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "insufficient_quota", "insufficient_balance":
 		return http.StatusPaymentRequired
-	case "usage_limit_reached", "quota_exceeded", "quota_exhausted", "agy_quota_reached", "agy_credits_low":
+	case "usage_limit_reached", "quota_exceeded", "quota_exhausted", "agy_quota_reached", "agy_credits_low", "subscription:free-usage-exhausted":
 		return http.StatusTooManyRequests
 	default:
 		return 0

@@ -303,3 +303,84 @@ func TestOverloadClassificationAndCeiling(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestGrokFreeUsageExhaustedAlertAndFailover(t *testing.T) {
+	if !provider.IsFreeUsageExhausted("subscription:free-usage-exhausted") {
+		t.Fatal("IsFreeUsageExhausted did not match exact code")
+	}
+	if got := provider.QuotaFailureStatus("subscription:free-usage-exhausted"); got != http.StatusTooManyRequests {
+		t.Fatalf("QuotaFailureStatus=%d, want 429", got)
+	}
+
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "grok-free.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, apiKey, err := st.CreateGatewayKey(t.Context(), "gk-grok", "subrouter", []string{"grok"}, 120, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var statusAcc, statusErrCode string
+	var statusCode int
+	var alertAcc, alertCode, alertMsg string
+	paused := map[string]bool{}
+
+	gw := &Gateway{
+		Store: st,
+		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
+			seats := []scheduler.Seat{
+				{AccountID: "grok-free", Provider: provider.ProviderGrok, Status: hive.StatusReady, MaxActive: 2},
+				{AccountID: "grok-paid", Provider: provider.ProviderGrok, Status: hive.StatusReady, MaxActive: 2},
+			}
+			for i := range seats {
+				if paused[seats[i].AccountID] {
+					seats[i].Status = hive.StatusPaused
+				}
+			}
+			return seats, nil
+		},
+		OnUpstreamStatusDetail: func(_ context.Context, accountID, _ string, code int, errCode string, _ time.Duration) {
+			if code == http.StatusTooManyRequests && provider.IsFreeUsageExhausted(errCode) {
+				statusAcc, statusCode, statusErrCode = accountID, code, errCode
+				paused[accountID] = true
+			}
+		},
+		OnAccountAlert: func(_ context.Context, accountID, code, msg string) {
+			if code != "" {
+				alertAcc, alertCode, alertMsg = accountID, code, msg
+			}
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, _ []byte, w http.ResponseWriter) (int, bool) {
+			if seat.AccountID == "grok-free" {
+				if cb := getErrorCallback(ctx); cb != nil {
+					cb("subscription:free-usage-exhausted", "You've used all the included free usage for model grok-4.7 for now.", "")
+				}
+				return http.StatusTooManyRequests, true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"resp_ok","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`))
+			return http.StatusOK, false
+		},
+	}
+
+	mux := http.NewServeMux()
+	gw.Register(mux)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"grok-4.7","input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected failover 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if statusAcc != "grok-free" || statusCode != http.StatusTooManyRequests || statusErrCode != "subscription:free-usage-exhausted" {
+		t.Fatalf("unexpected OnUpstreamStatusDetail: acc=%q code=%d errCode=%q", statusAcc, statusCode, statusErrCode)
+	}
+	if alertAcc != "grok-free" || alertCode != "grok_free_usage_exhausted" || !strings.Contains(alertMsg, "free usage") {
+		t.Fatalf("unexpected OnAccountAlert: acc=%q code=%q msg=%q", alertAcc, alertCode, alertMsg)
+	}
+}

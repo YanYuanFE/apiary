@@ -1680,8 +1680,16 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if (gw.OnUpstreamStatusDetail != nil || gw.OnUpstreamStatus != nil) && ((statusForPolicy >= 200 && statusForPolicy < 300) || statusForPolicy >= 400) {
 				reportStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
-				if gw.OnAccountAlert != nil && statusForPolicy >= 200 && statusForPolicy < 300 {
-					gw.OnAccountAlert(acctCtx, seat.AccountID, "", "")
+				if gw.OnAccountAlert != nil {
+					if statusForPolicy >= 200 && statusForPolicy < 300 {
+						gw.OnAccountAlert(acctCtx, seat.AccountID, "", "")
+					} else if statusForPolicy == http.StatusTooManyRequests && provider.IsFreeUsageExhausted(errCode) {
+						msg := strings.TrimSpace(errMsg)
+						if msg == "" {
+							msg = "Grok free-tier usage exhausted; account lacks an active paid subscription."
+						}
+						gw.OnAccountAlert(acctCtx, seat.AccountID, "grok_free_usage_exhausted", msg)
+					}
 				}
 			}
 		}

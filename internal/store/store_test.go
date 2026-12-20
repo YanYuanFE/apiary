@@ -665,3 +665,65 @@ func TestMergeCodexExhaustedResetDrift(t *testing.T) {
 		}
 	}
 }
+
+func TestPausedAccountPreservesAlertAndClearFamilyClearsQuota(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "paused-alert.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ident, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{ID: "grok-free-01", Provider: provider.ProviderGrok, Status: hive.StatusReady}, ident, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordFamilyCooldown(ctx, "grok-free-01", "quota:grok", 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAccountAlert(ctx, "grok-free-01", "grok_free_usage_exhausted", "free tier exhausted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TransitionHiveStatus(ctx, "grok-free-01", hive.StatusPaused, "gateway", `{"reason":"grok_free_usage_exhausted"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate quota:grok expiry while the account remains PAUSED.
+	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	expiredJSON := `{"meta:alert_code":"grok_free_usage_exhausted","meta:alert_message":"free tier exhausted","quota:grok":"` + past + `"}`
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE hive_accounts SET family_limits_json = ? WHERE id = ?`, expiredJSON, "grok-free-01"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecoverExpiredCooldowns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := st.GetHiveAccount(ctx, "grok-free-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(acc.FamilyLimitsJSON, `"quota:grok"`) {
+		t.Fatalf("expected expired quota:grok pruned, got %s", acc.FamilyLimitsJSON)
+	}
+	if !strings.Contains(acc.FamilyLimitsJSON, `"meta:alert_code":"grok_free_usage_exhausted"`) {
+		t.Fatalf("expected alert preserved on PAUSED account after cooldown expiry, got %s", acc.FamilyLimitsJSON)
+	}
+
+	// Re-add quota:grok and verify ClearFamilyCooldown removes both quota:grok and alert metadata.
+	if err := st.RecordFamilyCooldown(ctx, "grok-free-01", "quota:grok", 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := st.ClearFamilyCooldown(ctx, "grok-free-01", "grok")
+	if err != nil || !cleared {
+		t.Fatalf("expected ClearFamilyCooldown to clear quota:grok, cleared=%v err=%v", cleared, err)
+	}
+	acc, err = st.GetHiveAccount(ctx, "grok-free-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(acc.FamilyLimitsJSON, `"quota:grok"`) || strings.Contains(acc.FamilyLimitsJSON, `"meta:alert_code"`) {
+		t.Fatalf("expected quota:grok and alert cleared, got %s", acc.FamilyLimitsJSON)
+	}
+}

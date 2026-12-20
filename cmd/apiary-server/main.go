@@ -968,6 +968,28 @@ func main() {
 				// Antigravity AI credits exhaustion affects every model pool on the account (Magpie 99c51dc80).
 				_ = st.RecordAccountCooldown(ctx, accountID, creditExhaustedCooldown)
 				eventBus.Broadcast("refresh")
+			case statusCode == http.StatusTooManyRequests && provider.IsFreeUsageExhausted(errCode):
+				// Free-tier Grok account hit its rolling 24h cap (no active paid subscription).
+				// Block pool probes immediately via quota:<pool> and auto-pause the account;
+				// idle workers are stopped asynchronously (or by reconcileHives once in-flight turns finish).
+				pool := resolvePool()
+				cooldownTracker.ClearAccount(accountID)
+				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, creditExhaustedCooldown)
+				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusPaused, "gateway", `{"reason":"grok_free_usage_exhausted"}`)
+				if act, prk := loadTracker.Counts(accountID); act == 0 && prk == 0 {
+					go func(id string) {
+						sctx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+						defer cancel()
+						unlock := lockAccountOp(id)
+						defer unlock()
+						cur, gerr := st.GetHiveAccount(sctx, id)
+						a, p := loadTracker.Counts(id)
+						if gerr == nil && cur != nil && cur.Status == hive.StatusPaused && a == 0 && p == 0 {
+							_ = stopAccountWorker(sctx, id, "auto-paused: grok free usage exhausted")
+						}
+					}(accountID)
+				}
+				eventBus.Broadcast("refresh")
 			case statusCode == http.StatusForbidden:
 				// Fallback when OnUpstreamForbidden is not invoked directly: apply plain 403
 				// backoff instead of permanently banning and killing the worker.
@@ -979,11 +1001,16 @@ func main() {
 			default:
 				pool := resolvePool()
 				if dur, ok := cooldownTracker.RecordFailureWithWait(accountID, pool, statusCode, retryAfter, time.Now()); ok {
-					// Record 402 Payment Required under quota:<pool> so it populates Seat.ExhaustedPools
-					// and is NOT speculatively probed every 30s during the 30-minute credit rest window.
+					// Record 402 Payment Required and explicit quota-exhausted 429s under quota:<pool>
+					// so they populate Seat.ExhaustedPools and are NOT speculatively probed every 30s.
 					key := pool
 					if statusCode == http.StatusPaymentRequired {
 						key = "quota:" + pool
+					} else if statusCode == http.StatusTooManyRequests && provider.QuotaFailureStatus(errCode) != 0 {
+						key = "quota:" + pool
+						if dur < quotaExhaustedCooldown {
+							dur = quotaExhaustedCooldown
+						}
 					}
 					_ = st.RecordFamilyCooldown(ctx, accountID, key, dur)
 					eventBus.Broadcast("refresh")
@@ -2161,6 +2188,11 @@ func main() {
 					}
 				}
 				if req.To == hive.StatusReady {
+					if acc.Status == hive.StatusPaused && extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_code") == "grok_free_usage_exhausted" {
+						cooldownTracker.ClearAccount(accountID)
+						_, _ = st.ClearFamilyCooldown(r.Context(), accountID, provider.ModelPool(acc.Provider, ""))
+						_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, acc.Quota7dUsedPct, "", acc.Reset7dAt)
+					}
 					loadTracker.Signal()
 				}
 				eventBus.Broadcast("refresh")

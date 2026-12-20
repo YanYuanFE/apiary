@@ -1029,13 +1029,16 @@ func (s *Store) ClearFamilyCooldown(ctx context.Context, accountID, family strin
 	}
 	limits := make(map[string]string)
 	_ = json.Unmarshal([]byte(raw), &limits)
+	quotaKey := "quota:" + family
 	_, hadFamily := limits[family]
+	_, hadQuota := limits[quotaKey]
 	hadGlobal := cooldownUntil != "" || status == string(hive.StatusCooldown) || status == string(hive.StatusResting)
 	hadAlert := limits["meta:alert_code"] != "" || limits["meta:alert_message"] != ""
-	if !hadFamily && !hadGlobal && !hadAlert {
+	if !hadFamily && !hadQuota && !hadGlobal && !hadAlert {
 		return false, nil
 	}
 	delete(limits, family)
+	delete(limits, quotaKey)
 	delete(limits, "meta:alert_code")
 	delete(limits, "meta:alert_message")
 	encoded, _ := json.Marshal(limits)
@@ -1084,7 +1087,7 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 	}
 	totalRecovered, _ := res.RowsAffected()
 
-	rows, qerr := s.readDB.QueryContext(ctx, `SELECT id, family_limits_json FROM hive_accounts WHERE family_limits_json != '' AND family_limits_json != '{}'`)
+	rows, qerr := s.readDB.QueryContext(ctx, `SELECT id, status, family_limits_json FROM hive_accounts WHERE family_limits_json != '' AND family_limits_json != '{}'`)
 	if qerr != nil {
 		return totalRecovered, nil
 	}
@@ -1094,8 +1097,8 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 	}
 	var updates []famUpdate
 	for rows.Next() {
-		var id, raw string
-		if rows.Scan(&id, &raw) != nil {
+		var id, status, raw string
+		if rows.Scan(&id, &status, &raw) != nil {
 			continue
 		}
 		var m map[string]string
@@ -1115,7 +1118,7 @@ func (s *Store) RecoverExpiredCooldowns(ctx context.Context) (int64, error) {
 				remainingCooldowns++
 			}
 		}
-		if changed && remainingCooldowns == 0 {
+		if changed && remainingCooldowns == 0 && status != string(hive.StatusPaused) {
 			delete(m, "meta:alert_code")
 			delete(m, "meta:alert_message")
 		}
