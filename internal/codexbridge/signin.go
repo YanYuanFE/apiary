@@ -33,7 +33,13 @@ func credentialLock(dir string) *sync.Mutex {
 }
 
 func signInID(c *Credentials) string {
-	d := sha256.Sum256([]byte(c.AccountID + "\x00" + c.AccessToken + "\x00" + c.RefreshToken))
+	var raw string
+	if c.IsSIWC() {
+		raw = AuthModeSIWC + "\x00" + c.ClientID + "\x00" + c.Subject + "\x00" + c.AccessToken + "\x00" + c.RefreshToken
+	} else {
+		raw = c.AccountID + "\x00" + c.AccessToken + "\x00" + c.RefreshToken
+	}
+	d := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(d[:])
 }
 
@@ -62,7 +68,7 @@ func setSignInHeader(w http.ResponseWriter, err error) {
 	}
 }
 
-var staleToken = regexp.MustCompile(`(?i)\b(token_expired|token_revoked|token_invalidated|refresh_token_(reused|invalidated|expired)|invalid_grant)\b|authentication token (is|has) expired|please try refreshing it|invalidated oauth token|(token|sign-in) (has been|was) revoked`)
+var staleToken = regexp.MustCompile(`(?i)\b(token_expired|token_revoked|token_invalidated|refresh_token_(reused|invalidated|expired)|invalid_grant|invalid_client|subscription_sharing_invalid_user|chatpass_v2_scope_not_authorized|chatpass_v2_invalid_authorization_context)\b|authentication token (is|has) expired|please try refreshing it|invalidated oauth token|(token|sign-in) (has been|was) revoked`)
 
 func rejectedToken(status int, body []byte) bool {
 	if status != http.StatusUnauthorized {
@@ -135,11 +141,13 @@ func (tm *TokenManager) fetchAccountJSON(ctx context.Context, cfg Config, url st
 			return nil, 502, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
-		if c.AccountID != "" {
-			req.Header.Set("chatgpt-account-id", c.AccountID)
-		}
 		req.Header.Set("Accept", "application/json")
-		ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+		if !c.IsSIWC() {
+			if c.AccountID != "" {
+				req.Header.Set("chatgpt-account-id", c.AccountID)
+			}
+			ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+		}
 		res, err := get(cfg.HTTPClient, req)
 		if err != nil {
 			return nil, 502, err

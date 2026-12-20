@@ -50,7 +50,8 @@ func ClassifyForbidden(errCode, errMsg, rawBody string) ForbiddenClass {
 	switch code {
 	case "agy_verification_required":
 		return ForbiddenVerify
-	case "agy_account_disabled", "agy_license_invalid", "agy_not_eligible", "deactivated_workspace":
+	case "agy_account_disabled", "agy_license_invalid", "agy_not_eligible", "deactivated_workspace",
+		"subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible", "3p_delegated_access_policy_denied":
 		return ForbiddenRestricted
 	}
 	combined := strings.TrimSpace(provider.ErrorWords(errMsg) + " " + provider.ErrorWords(rawBody))

@@ -138,7 +138,13 @@ func main() {
 	// Per-account operation mutex shared across pod start/stop, netd recovery, egress switch, and credential updates
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
-	var agyLoginSessions sync.Map // accountID -> *agybridge.LoginSession
+	var agyLoginSessions sync.Map  // accountID -> *agybridge.LoginSession
+	type siwcPendingSession struct {
+		session   *codexbridge.SIWCLoginSession
+		createdAt string
+		cancel    context.CancelFunc
+	}
+	var siwcLoginSessions sync.Map // accountID -> *siwcPendingSession
 	var startNonContainerWorker func(ctx context.Context, accountID string, alreadyLocked bool)
 	markHiveAuthReadyInternal := func(ctx context.Context, accountID, actor, detail string, alreadyLocked bool) {
 		acc, err := st.GetHiveAccount(ctx, accountID)
@@ -1197,6 +1203,7 @@ func main() {
 				ActiveRequests   int      `json:"active_requests"`
 				ParkedRequests   int      `json:"parked_requests"`
 				DiscoveredModels []string `json:"discovered_models"`
+				AuthMode         string   `json:"auth_mode,omitempty"`
 				PlanType         string   `json:"plan_type,omitempty"`
 				AlertCode        string   `json:"alert_code,omitempty"`
 				AlertMessage     string   `json:"alert_message,omitempty"`
@@ -1206,6 +1213,7 @@ func main() {
 				act, prk := loadTracker.Counts(it.ID)
 				discovered := []string{}
 				planType := ""
+				authMode := ""
 				volDir := resolveVolumeDir(it)
 				if it.Provider == provider.ProviderClaudeCode {
 					vm := provider.DiscoverClaudeVolume(volDir)
@@ -1213,6 +1221,7 @@ func main() {
 						it.Email = vm.Email
 					}
 					planType = strings.TrimSpace(vm.PlanType)
+					authMode = authpool.VolumeAuthMode(volDir)
 					if len(vm.ExtraModels) > 0 {
 						discovered = make([]string, 0, len(vm.ExtraModels))
 						for _, xm := range vm.ExtraModels {
@@ -1225,6 +1234,7 @@ func main() {
 							it.Email = creds.Email
 						}
 						planType = strings.TrimSpace(creds.Plan)
+						authMode = strings.TrimSpace(creds.AuthMode)
 					}
 					if livePlan := extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:plan_type"); livePlan != "" {
 						planType = livePlan
@@ -1240,6 +1250,7 @@ func main() {
 					ActiveRequests:   act,
 					ParkedRequests:   prk,
 					DiscoveredModels: discovered,
+					AuthMode:         authMode,
 					PlanType:         planType,
 					AlertCode:        extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:alert_code"),
 					AlertMessage:     extractMetaFromFamilyLimits(it.FamilyLimitsJSON, "meta:alert_message"),
@@ -1409,13 +1420,19 @@ func main() {
 					acc.Email = em
 				}
 			}
+			authMode := authpool.VolumeAuthMode(volDir)
+			if acc.Provider == provider.ProviderCodex {
+				if creds, cerr := codexbridge.LoadCredentials(volDir); cerr == nil && creds != nil {
+					authMode = strings.TrimSpace(creds.AuthMode)
+				}
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"account":           acc,
 				"container_running": runningMap[accountID],
 				"active_requests":   act,
 				"parked_requests":   prk,
 				"discovered_models": discovered,
-				"auth_mode":         authpool.VolumeAuthMode(volDir),
+				"auth_mode":         authMode,
 				"plan_type":         planType,
 				"alert_code":        extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_code"),
 				"alert_message":     extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_message"),
@@ -1455,6 +1472,31 @@ func main() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 25*time.Second)
 			defer cleanCancel()
 
+			if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
+				if ps, ok := prev.(*siwcPendingSession); ok {
+					ps.cancel()
+				}
+			}
+			var revokeSIWCCreds *codexbridge.Credentials
+			var revokeSIWCClient *http.Client
+			if targetAcc.Provider == provider.ProviderCodex {
+				if creds, cerr := codexbridge.LoadCredentials(resolveVolumeDir(*targetAcc)); cerr == nil && creds != nil && creds.IsSIWC() {
+					revokeSIWCCreds = creds
+					cli := &http.Client{Timeout: 15 * time.Second}
+					if strings.TrimSpace(targetAcc.EgressNodeID) != "" {
+						if resolved, perr := egressMgr.ResolveProxyURL(cleanCtx, targetAcc.EgressNodeID); perr == nil && strings.TrimSpace(resolved) != "" {
+							if parsedProxy, uerr := url.Parse(resolved); uerr == nil {
+								cli = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)}}
+							}
+						} else {
+							// Fail-closed: never revoke over host IP when an egress node is bound.
+							cli = nil
+						}
+					}
+					revokeSIWCClient = cli
+				}
+			}
+
 			if err := localWorkers.Stop(accountID); err != nil {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": "停止本地 Worker 失败（仍有活跃请求或连接未退出）: " + err.Error()})
 				return
@@ -1493,6 +1535,13 @@ func main() {
 				_ = os.RemoveAll(cleanWorkerDir)
 			}
 			gw.PurgeAccount(accountID)
+			if revokeSIWCCreds != nil && revokeSIWCClient != nil {
+				go func(creds *codexbridge.Credentials, cli *http.Client) {
+					rctx, rcancel := context.WithTimeout(bgCtx, 15*time.Second)
+					defer rcancel()
+					_ = codexbridge.RevokeSIWC(rctx, codexbridge.Config{HTTPClient: cli}, creds)
+				}(revokeSIWCCreds, revokeSIWCClient)
+			}
 			eventBus.Broadcast("refresh")
 			writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "deleted": true})
 			return
@@ -2393,56 +2442,38 @@ func main() {
 				_ = os.MkdirAll(volDir, 0o700)
 				switch acc.Provider {
 				case provider.ProviderCodex:
-					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: httpCli}
-					ch, err := codexbridge.StartDeviceAuth(r.Context(), cfg)
+					prevCreds, _ := codexbridge.LoadCredentials(volDir)
+					sess, err := codexbridge.StartSIWCAuth(codexbridge.Config{}, prevCreds)
 					if err != nil {
-						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 						return
 					}
+					if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
+						if ps, ok := prev.(*siwcPendingSession); ok {
+							ps.cancel()
+						}
+					}
+					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
+					pending := &siwcPendingSession{
+						session:   sess,
+						createdAt: acc.CreatedAt,
+						cancel:    loginCancel,
+					}
+					if prev, loaded := siwcLoginSessions.Swap(accountID, pending); loaded {
+						if ps, ok := prev.(*siwcPendingSession); ok {
+							ps.cancel()
+						}
+					}
 					go func() {
-						pctx, cancel := context.WithTimeout(bgCtx, 15*time.Minute)
-						defer cancel()
-						// Persist only after acquiring the instance lock below.
-						cfg.VolumeDir = ""
-						creds, perr := codexbridge.PollDeviceAuth(pctx, cfg, ch)
-						if perr != nil {
-							log.Printf("codex device-auth %s failed: %v", accountID, perr)
-							return
-						}
-						unlock := lockAccountOp(accountID)
-						defer unlock()
-						current, err := st.GetHiveAccount(pctx, accountID)
-						if err != nil || current.Provider != provider.ProviderCodex || current.CreatedAt != acc.CreatedAt {
-							return
-						}
-						unfence, _, _, ok := loadTracker.TryFenceAccount(accountID, false)
-						if !ok {
-							_ = st.SetAccountAlert(pctx, accountID, "account_busy", "请等待活跃请求完成后重新授权")
-							return
-						}
-						defer unfence()
-						if creds.Email != "" {
-							if dup, derr := st.FindDuplicateHiveByEmail(context.Background(), provider.ProviderCodex, creds.Email, accountID); derr == nil && dup != nil {
-								_ = st.SetAccountAlert(context.Background(), accountID, "duplicate_account", fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入", creds.Email, dup.ID))
-								log.Printf("codex device-auth %s rejected duplicate email %s (existing %s)", accountID, creds.Email, dup.ID)
-								eventBus.Broadcast("refresh")
-								return
-							}
-						}
-						if err := installCodex(pctx, accountID, volDir, creds, func() error { return codexbridge.SaveCredentials(volDir, creds) }); err != nil {
-							log.Printf("install Codex credentials for %s: %v", accountID, err)
-							return
-						}
-						_ = st.SetAccountAlert(context.Background(), accountID, "", "")
-						markHiveAuthReadyLocked(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
-						eventBus.Broadcast("refresh")
+						defer loginCancel()
+						<-loginCtx.Done()
+						siwcLoginSessions.CompareAndDelete(accountID, pending)
 					}()
 					writeJSON(w, http.StatusOK, map[string]any{
-						"provider":         provider.ProviderCodex,
-						"device_auth_id":   ch.DeviceAuthID,
-						"user_code":        ch.UserCode,
-						"verification_url": ch.VerificationURL,
-						"interval_seconds": ch.IntervalSeconds,
+						"provider":          provider.ProviderCodex,
+						"auth_mode":         codexbridge.AuthModeSIWC,
+						"callback_required": true,
+						"verification_url":  sess.AuthURL,
 					})
 					return
 				case provider.ProviderGrok:
@@ -2562,10 +2593,19 @@ func main() {
 				}
 			case "device-auth-complete":
 				var req struct {
-					Code string `json:"code"`
+					Code        string `json:"code"`
+					CallbackURL string `json:"callback_url"`
 				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请提供授权页面返回的 code"})
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请提供授权回调链接或 code"})
+					return
+				}
+				rawCode := strings.TrimSpace(req.CallbackURL)
+				if rawCode == "" {
+					rawCode = strings.TrimSpace(req.Code)
+				}
+				if rawCode == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请提供授权回调链接或 code"})
 					return
 				}
 				unlock := lockAccountOp(accountID)
@@ -2576,6 +2616,87 @@ func main() {
 					return
 				}
 				defer unfence()
+				accObj, err := st.GetHiveAccount(r.Context(), accountID)
+				if err != nil || accObj == nil {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "hive not found"})
+					return
+				}
+				if accObj.Provider == provider.ProviderCodex {
+					v, ok := siwcLoginSessions.Load(accountID)
+					if !ok {
+						writeJSON(w, http.StatusGone, map[string]any{"error": "当前实例没有等待中的 ChatGPT SIWC 登录会话或已过期，请重新生成授权链接"})
+						return
+					}
+					pending := v.(*siwcPendingSession)
+					if pending.createdAt != accObj.CreatedAt {
+						siwcLoginSessions.CompareAndDelete(accountID, pending)
+						pending.cancel()
+						writeJSON(w, http.StatusGone, map[string]any{"error": "当前登录会话已过期，请重新生成授权链接"})
+						return
+					}
+					httpCli := &http.Client{Timeout: 30 * time.Second}
+					if strings.TrimSpace(accObj.EgressNodeID) != "" {
+						resolved, perr := egressMgr.ResolveProxyURL(r.Context(), accObj.EgressNodeID)
+						if perr != nil || strings.TrimSpace(resolved) == "" {
+							msg := "解析已绑定出口代理失败，已终止授权（Fail-Closed）"
+							if perr != nil {
+								msg += ": " + perr.Error()
+							}
+							writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
+							return
+						}
+						parsedProxy, uerr := url.Parse(resolved)
+						if uerr != nil {
+							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + uerr.Error()})
+							return
+						}
+						httpCli = &http.Client{
+							Timeout:   30 * time.Second,
+							Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
+						}
+					}
+					creds, cerr := codexbridge.CompleteSIWCAuth(r.Context(), codexbridge.Config{HTTPClient: httpCli}, pending.session, rawCode)
+					if cerr != nil {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": cerr.Error()})
+						return
+					}
+					if creds.Email != "" {
+						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), provider.ProviderCodex, creds.Email, accountID); derr == nil && dup != nil {
+							go func() {
+								rctx, rcancel := context.WithTimeout(bgCtx, 15*time.Second)
+								defer rcancel()
+								_ = codexbridge.RevokeSIWC(rctx, codexbridge.Config{HTTPClient: httpCli}, creds)
+							}()
+							siwcLoginSessions.CompareAndDelete(accountID, pending)
+							pending.cancel()
+							writeJSON(w, http.StatusConflict, map[string]any{
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", creds.Email, dup.ID),
+								"code":                "duplicate_account",
+								"existing_account_id": dup.ID,
+							})
+							return
+						}
+					}
+					volDir := resolveVolumeDir(*accObj)
+					_ = os.MkdirAll(volDir, 0o700)
+					if err := installCodex(r.Context(), accountID, volDir, creds, func() error { return codexbridge.SaveCredentials(volDir, creds) }); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+						return
+					}
+					siwcLoginSessions.CompareAndDelete(accountID, pending)
+					pending.cancel()
+					_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, 0, "", "")
+					_ = st.SetAccountAlert(r.Context(), accountID, "", "")
+					markHiveAuthReadyLocked(r.Context(), accountID, "siwc-oauth", `{"provider":"codex","auth_mode":"siwc"}`)
+					eventBus.Broadcast("refresh")
+					writeJSON(w, http.StatusOK, map[string]any{
+						"id":        accountID,
+						"completed": true,
+						"auth_mode": codexbridge.AuthModeSIWC,
+						"email":     creds.Email,
+					})
+					return
+				}
 				v, ok := agyLoginSessions.LoadAndDelete(accountID)
 				if !ok {
 					writeJSON(w, http.StatusNotFound, map[string]any{"error": "当前实例没有等待中的 agy 登录会话，请先发起 device-auth"})
@@ -2583,7 +2704,7 @@ func main() {
 				}
 				sess := v.(*agybridge.LoginSession)
 				defer sess.Cancel()
-				if err := sess.SubmitCode(r.Context(), req.Code); err != nil {
+				if err := sess.SubmitCode(r.Context(), rawCode); err != nil {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 					return
 				}
@@ -2592,8 +2713,7 @@ func main() {
 					writeJSON(w, 502, map[string]any{"error": "agy 未写入有效的登录凭据"})
 					return
 				}
-				accObj, err := st.GetHiveAccount(r.Context(), accountID)
-				if err != nil || accObj == nil || accObj.Provider != provider.ProviderAgy {
+				if accObj.Provider != provider.ProviderAgy {
 					writeJSON(w, 404, map[string]any{"error": "agy hive not found"})
 					return
 				}
@@ -2732,6 +2852,24 @@ func main() {
 				if !ok {
 					volDir, _ = safeAccountSubdir(volumesRoot, accountID, "")
 				}
+				var resetSIWCCreds *codexbridge.Credentials
+				var resetSIWCClient *http.Client
+				if accBefore != nil && accBefore.Provider == provider.ProviderCodex && volDir != "" {
+					if creds, cerr := codexbridge.LoadCredentials(volDir); cerr == nil && creds != nil && creds.IsSIWC() {
+						resetSIWCCreds = creds
+						cli := &http.Client{Timeout: 15 * time.Second}
+						if strings.TrimSpace(accBefore.EgressNodeID) != "" {
+							if resolved, perr := egressMgr.ResolveProxyURL(r.Context(), accBefore.EgressNodeID); perr == nil && strings.TrimSpace(resolved) != "" {
+								if parsedProxy, uerr := url.Parse(resolved); uerr == nil {
+									cli = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)}}
+								}
+							} else {
+								cli = nil
+							}
+						}
+						resetSIWCClient = cli
+					}
+				}
 				if volDir != "" {
 					if _, stErr := os.Stat(volDir); stErr == nil {
 						archDir := filepath.Join(dataDir, "volumes-archive")
@@ -2742,7 +2880,19 @@ func main() {
 					_ = os.MkdirAll(volDir, 0o770)
 					provider.PurgeVolumeMemo(volDir)
 				}
+				if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
+					if ps, ok := prev.(*siwcPendingSession); ok {
+						ps.cancel()
+					}
+				}
 				gw.PurgeAccount(accountID)
+				if resetSIWCCreds != nil && resetSIWCClient != nil {
+					go func(creds *codexbridge.Credentials, cli *http.Client) {
+						rctx, rcancel := context.WithTimeout(bgCtx, 15*time.Second)
+						defer rcancel()
+						_ = codexbridge.RevokeSIWC(rctx, codexbridge.Config{HTTPClient: cli}, creds)
+					}(resetSIWCCreds, resetSIWCClient)
+				}
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{"id": accountID, "identity": newID})
 				return

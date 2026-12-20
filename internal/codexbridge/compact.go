@@ -23,6 +23,10 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if h.isSIWC() {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "unsupported_endpoint", "ChatGPT SIWC subscription does not support /v1/responses/compact")
+		return
+	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "read_body_error", err.Error())

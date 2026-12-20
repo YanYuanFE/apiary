@@ -114,6 +114,11 @@ func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *WorkerHandler) isSIWC() bool {
+	c, err := LoadCredentials(h.cfg.VolumeDir)
+	return err == nil && c.IsSIWC()
+}
+
 func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew bool) ([]provider.ModelOption, int, error) {
 	h.modelsMu.Lock()
 	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
@@ -123,10 +128,27 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 	}
 	h.modelsMu.Unlock()
 
-	url := h.cfg.CodexBaseURL + "/models?client_version=" + h.cfg.effectiveCodexVersion()
-	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, url, 4<<20, (*http.Client).Do, renew)
+	siwc := h.isSIWC()
+	targetURL := h.cfg.CodexBaseURL + "/models?client_version=" + h.cfg.effectiveCodexVersion()
+	if siwc {
+		targetURL = h.cfg.SIWCAPIBaseURL + "/models"
+	}
+	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, targetURL, 4<<20, (*http.Client).Do, renew)
 	if err != nil {
 		return nil, statusCode, err
+	}
+
+	if siwc {
+		models, hidden, perr := parseSIWCModels(body)
+		if perr != nil {
+			return nil, http.StatusBadGateway, perr
+		}
+		models = mergeSIWCWithCodexModels(models, hidden)
+		h.modelsMu.Lock()
+		h.cachedModels = models
+		h.modelsFetched = time.Now()
+		h.modelsMu.Unlock()
+		return models, http.StatusOK, nil
 	}
 
 	var parsed struct {
@@ -182,6 +204,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 		h.basePrompts[k] = v
 	}
 	h.modelsMu.Unlock()
+	recordSharedCodexModels(models)
 	return models, http.StatusOK, nil
 }
 
@@ -559,45 +582,67 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		}
 	}
 
-	// Align with Magpie codex_request.go:
-	// Client instructions go first as a developer message, and Codex's base
-	// instructions stay in their place — unless the client already sent Codex's
-	// own instructions (matched by first line). A Responses Lite turn carries its
-	// system prompt as developer items in input and no top-level instructions;
-	// adding Codex's prompt to it would double-send ~4K tokens.
+	siwc := h.isSIWC()
 	lite := strings.TrimSpace(own) == "" && isCodexLite(m, inputSlice)
-	codex := ""
-	if !lite {
-		codex = h.defaultInstructions(ctx, model)
-	}
-	if strings.TrimSpace(own) != "" {
-		if firstLine(own) == firstLine(codex) {
-			codex = own
+	if siwc {
+		// SIWC hits api.openai.com/v1/responses directly with the caller's own instructions
+		// (matching Magpie's siwcBody): never inject Codex's base prompt.
+		if strings.TrimSpace(own) != "" {
+			if instructionsAfterInput(model) {
+				inputSlice = append([]any{codexDeveloperMessage(own)}, inputSlice...)
+				delete(m, "instructions")
+			} else {
+				m["instructions"] = own
+			}
 		} else {
-			inputSlice = append([]any{codexDeveloperMessage(own)}, inputSlice...)
+			delete(m, "instructions")
+		}
+		if inputSlice == nil {
+			inputSlice = []any{}
+		}
+		m["input"] = inputSlice
+	} else {
+		// Align with Magpie codex_request.go:
+		// Client instructions go first as a developer message, and Codex's base
+		// instructions stay in their place — unless the client already sent Codex's
+		// own instructions (matched by first line). A Responses Lite turn carries its
+		// system prompt as developer items in input and no top-level instructions;
+		// adding Codex's prompt to it would double-send ~4K tokens.
+		codex := ""
+		if !lite {
+			codex = h.defaultInstructions(ctx, model)
+		}
+		if strings.TrimSpace(own) != "" {
+			if firstLine(own) == firstLine(codex) {
+				codex = own
+			} else {
+				inputSlice = append([]any{codexDeveloperMessage(own)}, inputSlice...)
+			}
+		}
+		if codex != "" && instructionsAfterInput(model) {
+			// GPT-6.2+ reads top-level instructions after input, leaving them uncached
+			// on every turn. Put them first in input as a developer message instead.
+			inputSlice = append([]any{codexDeveloperMessage(codex)}, inputSlice...)
+			codex = ""
+			delete(m, "instructions")
+		}
+		if inputSlice == nil {
+			inputSlice = []any{}
+		}
+		m["input"] = inputSlice
+		if codex != "" {
+			m["instructions"] = codex
+		} else {
+			delete(m, "instructions")
 		}
 	}
-	if codex != "" && instructionsAfterInput(model) {
-		// GPT-6.2+ reads top-level instructions after input, leaving them uncached
-		// on every turn. Put them first in input as a developer message instead.
-		inputSlice = append([]any{codexDeveloperMessage(codex)}, inputSlice...)
-		codex = ""
-		delete(m, "instructions")
-	}
-	if inputSlice == nil {
-		inputSlice = []any{}
-	}
-	m["input"] = inputSlice
-	if codex != "" {
-		m["instructions"] = codex
-	} else {
-		delete(m, "instructions")
-	}
-	// ChatGPT Codex backend requires store=false and stream=true.
+	// ChatGPT Codex & SIWC backends require store=false and stream=true.
 	m["store"] = false
 	m["stream"] = true
 	sanitizeCodexTextFormat(m)
-	applyCodexDefaults(m, lite)
+	if !siwc {
+		applyCodexDefaults(m, lite)
+	}
 	names := codexToolNames(m)
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -697,6 +742,21 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 		if err != nil {
 			return nil, err
 		}
+	}
+	if c.IsSIWC() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.SIWCAPIBaseURL+"/responses", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("x-client-request-id", uuid.NewString())
+		if cacheKey != "" {
+			req.Header.Set("session-id", cacheKey)
+			req.Header.Set("thread-id", cacheKey)
+		}
+		return h.cfg.HTTPClient.Do(req)
 	}
 	tok, accountID := c.AccessToken, c.AccountID
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.CodexBaseURL+"/responses", bytes.NewReader(body))

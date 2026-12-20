@@ -25,10 +25,16 @@ func sameSubscription(a, b *codexbridge.Credentials) bool {
 	if a.AccountID != "" && b.AccountID != "" && a.AccountID != b.AccountID {
 		return false
 	}
+	if a.Subject != "" && b.Subject != "" && a.Subject != b.Subject {
+		return false
+	}
 	if a.Email != "" && b.Email != "" {
 		return strings.EqualFold(a.Email, b.Email)
 	}
-	return a.AccountID != "" && a.AccountID == b.AccountID
+	if a.AccountID != "" && a.AccountID == b.AccountID {
+		return true
+	}
+	return a.Subject != "" && a.Subject == b.Subject
 }
 
 type qualitySettings struct {

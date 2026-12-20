@@ -409,7 +409,8 @@ func QuotaFailureStatus(code string) int {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "insufficient_quota", "insufficient_balance":
 		return http.StatusPaymentRequired
-	case "usage_limit_reached", "quota_exceeded", "quota_exhausted", "agy_quota_reached", "agy_credits_low", "subscription:free-usage-exhausted":
+	case "usage_limit_reached", "quota_exceeded", "quota_exhausted", "agy_quota_reached", "agy_credits_low", "subscription:free-usage-exhausted",
+		"subscription_sharing_usage_limit_exceeded", "subscription_sharing_v2_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded":
 		return http.StatusTooManyRequests
 	default:
 		return 0

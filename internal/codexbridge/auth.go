@@ -160,16 +160,27 @@ func compareSemver(a, b string) int {
 var ErrAuthExpired = errors.New("codex authentication expired")
 
 // Credentials stores a ChatGPT/Codex OAuth session on disk inside a Hive Pod's volume (<volume>/auth.json).
-// Compatible with Codex CLI's nested `tokens` layout and flat Apiary fields.
+// Compatible with Codex CLI's nested `tokens` layout, legacy flat Apiary fields, and SIWC credentials.
 type Credentials struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	IDToken      string    `json:"id_token,omitempty"`
-	AccountID    string    `json:"account_id,omitempty"`
-	Email        string    `json:"email,omitempty"`
-	Plan         string    `json:"plan,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	AuthMode          string    `json:"auth_mode,omitempty"` // "" (legacy codex) or "siwc"
+	ClientID          string    `json:"client_id,omitempty"`
+	HostID            string    `json:"host_id,omitempty"`
+	Subject           string    `json:"subject,omitempty"`
+	Scopes            []string  `json:"scopes,omitempty"`
+	AccessToken       string    `json:"access_token"`
+	RefreshToken      string    `json:"refresh_token"`
+	IDToken           string    `json:"id_token,omitempty"`
+	AccountID         string    `json:"account_id,omitempty"`
+	Email             string    `json:"email,omitempty"`
+	Plan              string    `json:"plan,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	EarliestRefreshAt time.Time `json:"earliest_refresh_at,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+}
+
+// IsSIWC reports whether these credentials use Sign in with ChatGPT (api.openai.com/v1).
+func (c *Credentials) IsSIWC() bool {
+	return c != nil && strings.EqualFold(strings.TrimSpace(c.AuthMode), AuthModeSIWC)
 }
 
 // DeviceCodeChallenge is returned to the admin UI so the operator can approve sign-in in any browser.
@@ -182,14 +193,15 @@ type DeviceCodeChallenge struct {
 
 // Config configures a Codex worker or auth client.
 type Config struct {
-	ObserveModel func(quality.Observation)
-	VolumeDir    string
-	IssuerURL    string
-	CodexBaseURL string
-	ClientID     string
-	CodexVersion string
-	ClientKind   string // "" or "cli" (codex_cli_rs), or "desktop" (Codex Desktop)
-	HTTPClient   *http.Client
+	ObserveModel   func(quality.Observation)
+	VolumeDir      string
+	IssuerURL      string
+	CodexBaseURL   string
+	SIWCAPIBaseURL string
+	ClientID       string
+	CodexVersion   string
+	ClientKind     string // "" or "cli" (codex_cli_rs), or "desktop" (Codex Desktop)
+	HTTPClient     *http.Client
 }
 
 func (c *Config) normalize() {
@@ -201,6 +213,10 @@ func (c *Config) normalize() {
 		c.CodexBaseURL = DefaultCodexBase
 	}
 	c.CodexBaseURL = strings.TrimRight(c.CodexBaseURL, "/")
+	if strings.TrimSpace(c.SIWCAPIBaseURL) == "" {
+		c.SIWCAPIBaseURL = DefaultSIWCAPIBase
+	}
+	c.SIWCAPIBaseURL = strings.TrimRight(c.SIWCAPIBaseURL, "/")
 	if strings.TrimSpace(c.ClientID) == "" {
 		c.ClientID = DefaultCodexClient
 	}
@@ -461,6 +477,9 @@ func enrichFromJWT(creds *Credentials, tok string) {
 	if email, _ := claims["email"].(string); email != "" && creds.Email == "" {
 		creds.Email = email
 	}
+	if sub, _ := claims["sub"].(string); sub != "" && creds.Subject == "" {
+		creds.Subject = sub
+	}
 	if exp, ok := claims["exp"].(float64); ok && exp > 0 && creds.ExpiresAt.IsZero() {
 		creds.ExpiresAt = time.Unix(int64(exp), 0).UTC()
 	}
@@ -588,7 +607,21 @@ func (tm *TokenManager) Token(ctx context.Context, forceRefresh bool) (accessTok
 }
 
 func (c *Credentials) usable() bool {
-	return c.AccessToken != "" && (c.RefreshToken == "" || c.ExpiresAt.IsZero() || time.Now().Add(refreshMargin).Before(c.ExpiresAt))
+	if c.AccessToken == "" {
+		return false
+	}
+	if c.RefreshToken == "" || c.ExpiresAt.IsZero() {
+		return true
+	}
+	now := time.Now()
+	if now.Add(refreshMargin).Before(c.ExpiresAt) {
+		return true
+	}
+	// Respect OpenAI's earliest_refresh_at window when the current access token is still live.
+	if c.IsSIWC() && !c.EarliestRefreshAt.IsZero() && now.Before(c.EarliestRefreshAt) && now.Before(c.ExpiresAt) {
+		return true
+	}
+	return false
 }
 
 // A snapshot is immutable. If the sign-in changed during a request, retry
@@ -632,6 +665,11 @@ func (tm *TokenManager) credentials(ctx context.Context, force bool, stale *Cred
 		if errors.Is(err, ErrAuthExpired) {
 			return nil, &rejectedSignIn{signInID(cur)}
 		}
+		// Match Magpie's siwcFresh: if a proactive refresh hits a transient hiccup while the
+		// current access token is still live, keep serving with the live token instead of 502ing.
+		if !force && cur.AccessToken != "" && !cur.ExpiresAt.IsZero() && time.Now().Before(cur.ExpiresAt) {
+			return cur, nil
+		}
 		return nil, err
 	}
 	if err := saveCredentials(tm.cfg.VolumeDir, refreshed); err != nil {
@@ -642,6 +680,9 @@ func (tm *TokenManager) credentials(ctx context.Context, force bool, stale *Cred
 }
 
 func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, forced bool) (*Credentials, error) {
+	if cur.IsSIWC() {
+		return tm.refreshSIWCLocked(ctx, cur)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
