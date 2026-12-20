@@ -121,6 +121,11 @@ func (r *grokReplay) omit(seal string, compaction bool) bool {
 	}
 	key := r.attempt.sealKey(seal)
 	known, refused := r.attempt.sealState(key)
+	// A compaction returned by this account may be the only copy
+	// of the earlier conversation, even on a store:false turn.
+	if compaction && known && !refused {
+		return false
+	}
 	if r.stage == omitRefused {
 		return refused
 	}

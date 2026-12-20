@@ -104,6 +104,10 @@ func peekSSEBeforeCommit(r io.Reader) ssePeekResult {
 }
 
 func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWait time.Duration) ssePeekResult {
+	return peekWorkerSSE(ctx, rc, maxWait, false)
+}
+
+func peekWorkerSSE(ctx context.Context, rc io.ReadCloser, maxWait time.Duration, nativeMessages bool) ssePeekResult {
 	if maxWait <= 0 {
 		maxWait = defaultSSEPeekTTL
 	}
@@ -216,6 +220,10 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 		}
 
 		if refusal := policyStop(typ, payload); refusal != nil {
+			if nativeMessages && typ == "message_delta" && refusal.Code == "refusal" {
+				noteRefusal(ctx, *refusal)
+				return true, false, "", ""
+			}
 			failure = refusal
 			return true, true, refusal.Code, refusal.Message
 		}

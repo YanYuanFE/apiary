@@ -632,89 +632,6 @@ func main() {
 	}
 	g := guard.New(initialGuardCfg)
 
-	listLiveCodexModels := func(ctx context.Context) []provider.ModelOption {
-		accs, err := st.ListHiveAccounts(ctx, provider.ProviderCodex)
-		if err != nil || len(accs) == 0 {
-			return provider.BuiltinModels(provider.ProviderCodex)
-		}
-		var ready []store.HiveAccount
-		for _, a := range accs {
-			if a.Status == hive.StatusReady && localWorkers.IsRunning(a.ID) {
-				ready = append(ready, a)
-			}
-		}
-		// Query running Codex workers concurrently (bounded to 3s total) and merge the union
-		// so Plus/Pro flagship models (e.g. gpt-6.3-astra) are never masked by Free accounts.
-		var (
-			liveMu sync.Mutex
-			live   []provider.ModelOption
-			wg     sync.WaitGroup
-			slots  = make(chan struct{}, 4)
-		)
-		qctx, qcancel := context.WithTimeout(ctx, 3*time.Second)
-		defer qcancel()
-		for _, a := range ready {
-			wg.Add(1)
-			go func(acc store.HiveAccount) {
-				defer wg.Done()
-				select {
-				case slots <- struct{}{}:
-					defer func() { <-slots }()
-				case <-qctx.Done():
-					return
-				}
-				sockPath := claudebridge.WorkerSocketPath(dataDir, acc.ID)
-				client, cerr := waitForWorkerUnixClientWithWait(qctx, sockPath, 3*time.Second, 500*time.Millisecond)
-				if cerr != nil {
-					return
-				}
-				mreq, _ := http.NewRequestWithContext(qctx, http.MethodGet, "http://worker/_internal/models", nil)
-				mresp, merr := client.Do(mreq)
-				if merr != nil {
-					return
-				}
-				var payload struct {
-					Models []provider.ModelOption `json:"models"`
-				}
-				decErr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&payload)
-				_ = mresp.Body.Close()
-				if decErr == nil && mresp.StatusCode == http.StatusOK && len(payload.Models) > 0 {
-					liveMu.Lock()
-					live = append(live, payload.Models...)
-					liveMu.Unlock()
-				}
-			}(a)
-		}
-		wg.Wait()
-		if len(live) == 0 {
-			live = provider.BuiltinModels(provider.ProviderCodex)
-		}
-		out := append([]provider.ModelOption(nil), live...)
-		for _, a := range accs {
-			for _, id := range a.AllowedModels {
-				id = strings.TrimSpace(id)
-				if id != "" && !strings.Contains(id, "*") {
-					out = append(out, provider.ModelOption{ID: id, Name: id, Family: provider.ModelPool(provider.ProviderCodex, id)})
-				}
-			}
-		}
-		return out
-	}
-
-	mux := http.NewServeMux()
-	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker, models: listLiveCodexModels}
-	if err := probes.register(mux); err != nil {
-		log.Fatal(err)
-	}
-	defer func() { bgCancel(); probes.wg.Wait() }()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":  "ok",
-			"service": "apiary-server",
-			"time":    time.Now().UTC().Format(time.RFC3339),
-		})
-	})
-
 	safeAccountSubdir := func(rootDir, accountID, candidate string) (string, bool) {
 		if !isValidResourceID(accountID) {
 			return "", false
@@ -749,6 +666,29 @@ func main() {
 		}
 		return canonical
 	}
+
+	catalog := &modelCatalog{
+		store: st, dir: dataDir, running: localWorkers.IsRunning,
+		rejected: func(ctx context.Context, a store.HiveAccount, headers http.Header) {
+			if workerRejection(a, resolveVolumeDir(a), headers).expire(ctx, st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
+				eventBus.Broadcast("refresh")
+			}
+		},
+	}
+
+	mux := http.NewServeMux()
+	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker, models: catalog.models, refreshModels: catalog.refresh}
+	if err := probes.register(mux); err != nil {
+		log.Fatal(err)
+	}
+	defer func() { bgCancel(); probes.wg.Wait() }()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "ok",
+			"service": "apiary-server",
+			"time":    time.Now().UTC().Format(time.RFC3339),
+		})
+	})
 
 	// Replace a cached token manager only under the operation lock and load
 	// fence. A new subscription must never inherit the previous probes or holds.
@@ -2073,14 +2013,15 @@ func main() {
 					sockPath = s
 				}
 			}
-			client, cerr := waitForWorkerUnixClient(r.Context(), sockPath, 30*time.Second)
-			if cerr != nil {
+			refresh := r.URL.Query().Get("refresh")
+			parsed, status, derr := catalog.read(r.Context(), *acc, sockPath, refresh == "1" || refresh == "true", 10*time.Second)
+			if status == 0 {
 				if acc.Provider == provider.ProviderCodex {
 					writeJSON(w, http.StatusBadGateway, map[string]any{
 						"id":       accountID,
 						"provider": acc.Provider,
 						"source":   "error",
-						"error":    cerr.Error(),
+						"error":    derr.Error(),
 						"models":   []provider.ModelOption{},
 					})
 					return
@@ -2089,49 +2030,12 @@ func main() {
 					"id":       accountID,
 					"provider": acc.Provider,
 					"source":   "fallback",
-					"error":    cerr.Error(),
+					"error":    derr.Error(),
 					"models":   provider.BuiltinModels(acc.Provider),
 				})
 				return
 			}
-			q := ""
-			if r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true" {
-				q = "?refresh=1"
-			}
-			mreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://worker/_internal/models"+q, nil)
-			mresp, merr := client.Do(mreq)
-			if merr != nil {
-				if acc.Provider == provider.ProviderCodex {
-					writeJSON(w, http.StatusBadGateway, map[string]any{
-						"id":       accountID,
-						"provider": acc.Provider,
-						"source":   "error",
-						"error":    merr.Error(),
-						"models":   []provider.ModelOption{},
-					})
-					return
-				}
-				writeJSON(w, http.StatusOK, map[string]any{
-					"id":       accountID,
-					"provider": acc.Provider,
-					"source":   "fallback",
-					"error":    merr.Error(),
-					"models":   provider.BuiltinModels(acc.Provider),
-				})
-				return
-			}
-			defer mresp.Body.Close()
-			var parsed struct {
-				Models    []provider.ModelOption `json:"models"`
-				Source    string                 `json:"source"`
-				Error     string                 `json:"error"`
-				ErrorCode string                 `json:"error_code"`
-			}
-			derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed)
-			if mresp.StatusCode == http.StatusUnauthorized {
-				if workerRejection(*acc, resolveVolumeDir(*acc), mresp.Header).expire(r.Context(), st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
-					eventBus.Broadcast("refresh")
-				}
+			if status == http.StatusUnauthorized {
 				writeJSON(w, http.StatusUnauthorized, map[string]any{
 					"id":       accountID,
 					"provider": acc.Provider,
@@ -2141,7 +2045,7 @@ func main() {
 				})
 				return
 			}
-			if mresp.StatusCode == http.StatusForbidden {
+			if status == http.StatusForbidden {
 				cls := gateway.ClassifyForbidden(parsed.ErrorCode, parsed.Error, "")
 				if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
 					alertCode := strings.TrimSpace(parsed.ErrorCode)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,10 @@ func (c qualitySettings) profile(mode string) quality.Profile {
 	return p
 }
 func (c qualitySettings) valid() bool {
+	// An empty model follows discovery until the administrator pins one.
+	if c.Model == "" {
+		c.Model = pickLatestCodexModel(nil)
+	}
 	return c.profile("quick").Valid() && c.Hours >= 1 && c.Hours <= 168 && c.RecoveryHours >= 1 && c.RecoveryHours <= 168 && c.Daily >= 1 && c.Daily <= 1000
 }
 
@@ -62,26 +67,27 @@ type qualityJob struct {
 	cancel  context.CancelFunc
 }
 type qualityService struct {
-	ctx            context.Context
-	store          *store.Store
-	dir            string
-	lock           func(string) func()
-	start          func(context.Context, string) (string, bool, error)
-	stop           func(context.Context, string)
-	models         func(context.Context) []provider.ModelOption
-	load           *gateway.PodLoadTracker
-	mu             sync.Mutex
-	settings       qualitySettings
-	customSettings bool
-	jobs           map[string]*qualityJob
-	pending        []string
-	running        int
-	wg             sync.WaitGroup
+	ctx           context.Context
+	store         *store.Store
+	dir           string
+	lock          func(string) func()
+	start         func(context.Context, string) (string, bool, error)
+	stop          func(context.Context, string)
+	models        func(context.Context) qualityModelList
+	refreshModels func(context.Context)
+	updates       *sseHub
+	load          *gateway.PodLoadTracker
+	mu            sync.Mutex
+	settings      qualitySettings
+	jobs          map[string]*qualityJob
+	pending       []string
+	running       int
+	wg            sync.WaitGroup
 }
 
 func (q *qualityService) register(mux *http.ServeMux) error {
 	q.jobs = map[string]*qualityJob{}
-	q.settings = qualitySettings{Model: "gpt-5.4", Effort: "high", Hours: 24, RecoveryHours: 6, Daily: 8}
+	q.settings = qualitySettings{Effort: "high", Hours: 24, RecoveryHours: 6, Daily: 8}
 	raw, found, err := q.store.GetSetting(q.ctx, settingsKey)
 	if err != nil {
 		return err
@@ -90,9 +96,11 @@ func (q *qualityService) register(mux *http.ServeMux) error {
 		if json.Unmarshal([]byte(raw), &q.settings) != nil || !q.settings.valid() {
 			return errors.New("invalid codex_quality settings")
 		}
-		q.customSettings = true
 	}
+	q.updates = newSSEHub()
 	mux.HandleFunc("/api/v1/codex/quality", q.handle)
+	mux.HandleFunc("GET /api/v1/codex/quality/models", q.handleModels)
+	mux.HandleFunc("GET /api/v1/codex/quality/events", q.events)
 	q.wg.Go(func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
@@ -101,6 +109,9 @@ func (q *qualityService) register(mux *http.ServeMux) error {
 			case <-q.ctx.Done():
 				return
 			case now := <-tick.C:
+				if q.refreshModels != nil && q.config().Auto {
+					q.refreshModels(q.ctx)
+				}
 				q.inspect(now.UTC())
 			}
 		}
@@ -171,19 +182,32 @@ func normalizeQualityModels(raw []provider.ModelOption) []provider.ModelOption {
 	if len(raw) == 0 {
 		raw = provider.BuiltinModels(provider.ProviderCodex)
 	}
-	seen := make(map[string]bool, len(raw))
+	index := make(map[string]int, len(raw))
 	out := make([]provider.ModelOption, 0, len(raw))
 	for _, m := range raw {
 		id := strings.TrimSpace(m.ID)
-		if id == "" || seen[id] || !quality.ValidModel(id) {
+		if !quality.ValidModel(id) {
 			continue
 		}
-		seen[id] = true
+		if i, ok := index[id]; ok {
+			if len(m.Efforts) == 0 {
+				out[i].Efforts = nil
+			}
+			if len(out[i].Efforts) > 0 {
+				for _, effort := range m.Efforts {
+					if !slices.Contains(out[i].Efforts, effort) {
+						out[i].Efforts = append(out[i].Efforts, effort)
+					}
+				}
+			}
+			continue
+		}
+		index[id] = len(out)
 		name := strings.TrimSpace(m.Name)
 		if name == "" {
 			name = id
 		}
-		out = append(out, provider.ModelOption{ID: id, Name: name, Family: m.Family})
+		out = append(out, provider.ModelOption{ID: id, Name: name, Family: m.Family, Efforts: slices.Clone(m.Efforts)})
 	}
 	if len(out) == 0 {
 		return provider.BuiltinModels(provider.ProviderCodex)
@@ -202,12 +226,13 @@ func pickLatestCodexModel(models []provider.ModelOption) string {
 	return "gpt-5.4"
 }
 
-func (q *qualityService) availableModels(ctx context.Context) []provider.ModelOption {
-	var raw []provider.ModelOption
+func (q *qualityService) availableModels(ctx context.Context) qualityModelList {
 	if q.models != nil {
-		raw = q.models(ctx)
+		if list := q.models(ctx); len(list.Models) > 0 {
+			return list
+		}
 	}
-	return normalizeQualityModels(raw)
+	return mergeQualityCatalog(nil, nil)
 }
 
 func (q *qualityService) enqueue(id string, p quality.Profile, source string) bool {
@@ -219,6 +244,7 @@ func (q *qualityService) enqueue(id string, p quality.Profile, source string) bo
 	q.jobs[id] = &qualityJob{Profile: p, Account: id, Source: source}
 	q.pending = append(q.pending, id)
 	q.dispatch()
+	q.notify()
 	return true
 }
 
@@ -238,6 +264,7 @@ func (q *qualityService) dispatch() {
 			q.running--
 			delete(q.jobs, id)
 			q.dispatch()
+			q.notify()
 			q.mu.Unlock()
 		})
 	}
@@ -266,9 +293,14 @@ func (q *qualityService) run(ctx context.Context, j *qualityJob) {
 		return
 	}
 	run.Group = a.GroupID
+	cached, err := q.store.CodexCatalogFor(ctx, id)
+	if err != nil {
+		return
+	}
+	eligible := supportsProbe(*a, j.Profile, cached)
 	if j.Source == "auto" {
 		cfg := q.config()
-		if !cfg.Auto || !a.CanProbe(j.Model) {
+		if !cfg.Auto || !eligible {
 			return
 		}
 		if ok, err := q.store.ReserveQualityBudget(ctx, run.Started, cfg.Daily); err != nil || !ok {
@@ -276,7 +308,7 @@ func (q *qualityService) run(ctx context.Context, j *qualityJob) {
 		}
 	}
 	switch {
-	case !a.CanProbe(j.Model):
+	case !eligible:
 		run.Error = "not_ready"
 	default:
 		release, ok := q.load.TryAcquireInGroup(a.GroupID, id, a.MaxActiveConcurrency, false)
@@ -336,6 +368,7 @@ func (q *qualityService) probe(ctx context.Context, run *quality.Run) {
 		if job := q.jobs[run.Account]; job != nil {
 			job.Done = done
 			job.Total = total
+			q.notify()
 		}
 	}}
 	runner.Execute(ctx, run)
@@ -349,6 +382,13 @@ func (q *qualityService) inspect(now time.Time) {
 	accounts, err := q.store.ListHiveAccounts(q.ctx, provider.ProviderCodex)
 	if err != nil {
 		return
+	}
+	cached, err := q.store.CodexCatalogs(q.ctx)
+	if err != nil {
+		return
+	}
+	if cfg.Model == "" {
+		cfg.Model = mergeQualityCatalog(accounts, cached).DefaultModel
 	}
 	states, err := q.store.QualitySummaries(q.ctx)
 	if err != nil {
@@ -390,7 +430,7 @@ func (q *qualityService) inspect(now time.Time) {
 		if s.Attempt != nil && now.Sub(*s.Attempt) < time.Duration(hours)*time.Hour {
 			continue
 		}
-		if !a.CanProbe(p.Model) {
+		if !supportsProbe(a, p, cached[a.ID]) {
 			continue
 		}
 		// With only a full calibration available, inspect against that profile.
@@ -409,6 +449,35 @@ func (q *qualityService) inspect(now time.Time) {
 	}
 }
 
+var errInvalidSettings = errors.New("invalid quality settings")
+
+// Apply only the controls the administrator changed. A pause toggle must
+// neither copy a manual selection nor cancel a running inspection.
+func (q *qualityService) updateSettings(ctx context.Context, raw json.RawMessage) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	next := q.settings
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if len(raw) == 0 || raw[0] != '{' || dec.Decode(&next) != nil || !next.valid() {
+		return errInvalidSettings
+	}
+	b, _ := json.Marshal(next)
+	if err := q.store.UpsertSetting(ctx, settingsKey, string(b), "admin"); err != nil {
+		return err
+	}
+	prev := q.settings
+	q.settings = next
+	if prev.Auto && !next.Auto || prev.Model != next.Model || prev.Effort != next.Effort {
+		for id, j := range q.jobs {
+			if j.Source == "auto" {
+				q.cancelLocked(id)
+			}
+		}
+	}
+	return nil
+}
+
 func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	failed := func() { writeJSON(w, 500, map[string]string{"error": "账号质量数据读写失败"}) }
@@ -425,43 +494,20 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"runs": history})
 			return
 		}
-		states, err := q.store.QualitySummaries(ctx)
+		snap, err := q.snapshot(ctx)
 		if err != nil {
 			failed()
 			return
 		}
-		bases, err := q.store.QualityBaselines(ctx)
-		if err != nil {
-			failed()
-			return
+		if r.URL.Query().Get("progress") != "1" {
+			models := q.availableModels(ctx)
+			snap.Models = models.Models
+			snap.DefaultModel = models.DefaultModel
+			if !snap.CustomSettings {
+				snap.Settings.Model = snap.DefaultModel
+			}
 		}
-		q.mu.Lock()
-		jobs := map[string]qualityJob{}
-		for id, j := range q.jobs {
-			jobs[id] = *j
-		}
-		settings := q.settings
-		custom := q.customSettings
-		q.mu.Unlock()
-		models := q.availableModels(ctx)
-		defaultModel := pickLatestCodexModel(models)
-		if !custom && defaultModel != "" {
-			settings.Model = defaultModel
-		}
-		remaining, err := q.store.QualityBudget(ctx, time.Now(), settings.Daily)
-		if err != nil {
-			failed()
-			return
-		}
-		writeJSON(w, 200, map[string]any{
-			"accounts":      states,
-			"jobs":          jobs,
-			"settings":      settings,
-			"remaining":     remaining,
-			"baselines":     bases,
-			"models":        models,
-			"default_model": defaultModel,
-		})
+		writeJSON(w, 200, snap)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -474,7 +520,7 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 		Accounts []string        `json:"accounts"`
 		All      bool            `json:"all"`
 		RunID    int64           `json:"run_id"`
-		Settings qualitySettings `json:"settings"`
+		Settings json.RawMessage `json:"settings"`
 		Mode     string          `json:"mode"`
 		Model    string          `json:"model"`
 		Effort   string          `json:"effort"`
@@ -487,23 +533,11 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Action {
 	case "settings":
-		if !req.Settings.valid() {
+		err := q.updateSettings(ctx, req.Settings)
+		if errors.Is(err, errInvalidSettings) {
 			invalid()
 			return
 		}
-		b, _ := json.Marshal(req.Settings)
-		q.mu.Lock()
-		err := q.store.UpsertSetting(ctx, settingsKey, string(b), "admin")
-		if err == nil {
-			q.settings = req.Settings
-			q.customSettings = true
-			for id, j := range q.jobs {
-				if j.Source == "auto" {
-					q.cancelLocked(id)
-				}
-			}
-		}
-		q.mu.Unlock()
 		if err != nil {
 			failed()
 			return
@@ -515,6 +549,11 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		accounts, err := q.store.ListHiveAccounts(ctx, provider.ProviderCodex)
+		if err != nil {
+			failed()
+			return
+		}
+		cached, err := q.store.CodexCatalogs(ctx)
 		if err != nil {
 			failed()
 			return
@@ -536,7 +575,7 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		started, skipped := []string{}, []string{}
 		for _, id := range req.Accounts {
-			if !byID[id].CanProbe(p.Model) || !q.enqueue(id, p, "manual") {
+			if !supportsProbe(byID[id], p, cached[id]) || !q.enqueue(id, p, "manual") {
 				skipped = append(skipped, id)
 			} else {
 				started = append(started, id)
@@ -579,5 +618,6 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q.load.Signal()
+	q.notify()
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }

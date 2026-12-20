@@ -532,7 +532,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 
 		noRetry := grokNoRetry(w, resp)
 		if resp.StatusCode == http.StatusUnauthorized {
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, provider.WorkerErrorLimit))
 			resp.Body.Close()
 			if grokErrorProgress(w, errBody) {
 				return
@@ -553,7 +553,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 				}
 				noRetry = grokNoRetry(w, retryResp)
 				if retryResp.StatusCode == http.StatusUnauthorized {
-					retryBody, _ := io.ReadAll(io.LimitReader(retryResp.Body, 64<<10))
+					retryBody, _ := io.ReadAll(io.LimitReader(retryResp.Body, provider.WorkerErrorLimit))
 					retryResp.Body.Close()
 					if grokErrorProgress(w, retryBody) {
 						return
@@ -569,7 +569,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if resp.StatusCode >= 400 {
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, provider.WorkerErrorLimit))
 			resp.Body.Close()
 			if grokErrorProgress(w, errBody) {
 				return
@@ -632,12 +632,7 @@ func grokErrorProgress(w http.ResponseWriter, body []byte) bool {
 	e := provider.DecodeStreamError(body)
 	if e.NoRetry || json.Valid(body) && provider.ResponseStarted(body) {
 		w.Header().Set("X-Apiary-No-Retry", "1")
-		var envelope struct{ Response json.RawMessage }
-		_ = json.Unmarshal(body, &envelope)
 		in, out, cc, cr := provider.ResponseUsage(body)
-		if in+out+cc+cr == 0 {
-			in, out, cc, cr = provider.ResponseUsage(envelope.Response)
-		}
 		if in+out+cc+cr > 0 {
 			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", in, out, cc, cr))
 		}
@@ -645,6 +640,7 @@ func grokErrorProgress(w http.ResponseWriter, body []byte) bool {
 	if !provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
 		return false
 	}
+	e.MarkRefusal(w.Header())
 	e.WriteHTTP(w)
 	return true
 }

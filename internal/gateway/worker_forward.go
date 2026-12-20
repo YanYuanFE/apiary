@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -290,31 +291,39 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		// Only a foreign reader may fail over on an unreadable seal. Inspect
 		// without consuming other client errors or replaying billable output.
 		reader := ctx.Value(checkpointReaderKey{}) == true && resp.Header.Get("X-Apiary-No-Retry") != "1"
-		if resp.StatusCode >= 400 {
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			e := provider.DecodeStreamError(raw)
-			if err == nil && provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
-				if onUsage != nil {
-					if rawUsage := resp.Header.Get("X-Apiary-Usage"); rawUsage != "" {
+		nativeMessages := fromProto == provider.ProtocolMessages && toProto == provider.ProtocolMessages
+		wholeReply := resp.StatusCode == http.StatusOK
+		if e := inspectWorkerFailure(resp, compact, nativeMessages); e != nil {
+			if provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
+				// Native Messages clients need the original stop_details and the
+				// ordinary forwarding path accounts for their usage below.
+				if !nativeMessages || resp.StatusCode != 200 {
+					if rawUsage := resp.Header.Get("X-Apiary-Usage"); onUsage != nil && rawUsage != "" {
 						onUsage(parseUsageFields(rawUsage, ","))
 					}
+					return writeRefusal(ctx, w, *e)
 				}
-				return writeRefusal(ctx, w, e)
 			}
-			if err == nil && (e.NoRetry || json.Valid(raw) && provider.ResponseStarted(raw)) {
-				resp.Header.Set("X-Apiary-No-Retry", "1")
-				reader = false
-			}
-			if reader && err == nil && provider.RejectedHistory(e) && !provider.ResponseStarted(raw) {
+			reader = reader && !workerNoRetry(resp.Header)
+			rejectHistory := reader && provider.RejectedHistory(*e)
+			if wholeReply || rejectHistory {
 				if cb := getErrorCallback(ctx); cb != nil {
 					cb(e.Code, e.Message, "")
 				}
+			}
+			if rejectHistory {
 				return resp.StatusCode, true
 			}
-			resp.Body = struct {
-				io.Reader
-				io.Closer
-			}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+		}
+		// A plugin's verdict about the login is independent of whether
+		// the request can be retried. Never expose a Worker 401 as a bad gateway key.
+		kept := seat.Provider == provider.ProviderGrok && resp.StatusCode == 401 && resp.Header.Get("X-Apiary-Sign-In") == "kept"
+		if kept && workerNoRetry(resp.Header) {
+			if onUsage != nil && resp.Header.Get("X-Apiary-Usage") != "" {
+				onUsage(parseUsageFields(resp.Header.Get("X-Apiary-Usage"), ","))
+			}
+			provider.StreamError{Status: 503, Code: "sign_in_unrenewed", Type: "api_error", NoRetry: true, Message: "Grok could not renew the upstream sign-in."}.WriteHTTP(w)
+			return 503, false
 		}
 		// Retryable per-account or upstream failures before any response bytes are committed:
 		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
@@ -343,7 +352,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				return resp.StatusCode, false
 			}
 			eCode, eMsg := parseUpstreamErrorBody(rawSnippet)
-			if seat.Provider == provider.ProviderGrok && resp.StatusCode == 401 && resp.Header.Get("X-Apiary-Sign-In") == "kept" {
+			if kept {
 				eCode = "sign_in_unrenewed"
 			}
 			if seat.Provider == provider.ProviderAgy && resp.StatusCode == 429 && resp.Header.Get("X-Apiary-Quota") == "" {
@@ -384,31 +393,6 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
-		if !compact && !isSSE && resp.StatusCode == 200 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-			// Look only at small whole replies. Larger generated content must
-			// continue straight through, with no unbounded buffering.
-			const limit = 64 << 10
-			if resp.ContentLength <= limit {
-				br := bufio.NewReaderSize(resp.Body, limit+1)
-				resp.Body = struct {
-					io.Reader
-					io.Closer
-				}{br, resp.Body}
-				if raw, err := br.Peek(limit + 1); err == io.EOF {
-					if e := policyStop("", raw); e != nil {
-						if onUsage != nil {
-							if usage := resp.Header.Get("X-Apiary-Usage"); usage == "" {
-								onUsage(provider.ResponseUsage(raw))
-							} else if convert {
-								onUsage(parseUsageFields(usage, ","))
-							}
-						}
-						return writeRefusal(ctx, w, *e)
-					}
-				}
-			}
-		}
-
 		if compact {
 			const maxCompactRespBytes = 32 << 20
 			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxCompactRespBytes+1))
@@ -434,7 +418,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			if prelude != nil {
 				peek = *prelude
 			} else {
-				peek = peekSSEBeforeCommitWithTimeout(ctx, resp.Body, defaultSSEPeekTTL)
+				peek = peekWorkerSSE(ctx, resp.Body, defaultSSEPeekTTL, nativeMessages)
 			}
 			if peek.rest != nil {
 				defer peek.rest.Close()
@@ -453,7 +437,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				// An account refusal forbids retrying that identity. Gateway failover
 				// selects an untried account, just as for an HTTP refusal.
 				accountRefused := seat.Provider == provider.ProviderAgy && peek.status == 403 && ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
-				if reader && !peek.started && peek.failure != nil && provider.RejectedHistory(*peek.failure) {
+				if reader && !peek.started && peek.failure != nil && !peek.failure.NoRetry && provider.RejectedHistory(*peek.failure) {
 					if cb := getErrorCallback(ctx); cb != nil {
 						cb(peek.errCode, peek.errMsg, "")
 					}
@@ -550,12 +534,70 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 	return forward, purgeClient
 }
 
-// Telemetry buffers only a short error preview. Do not lose a structured
-// refusal if its message exceeds the preview's byte limit.
-func writeRefusal(ctx context.Context, w http.ResponseWriter, e provider.StreamError) (int, bool) {
+// Read a bounded prefix once and put it back for normal forwarding. A
+// successful HTTP status alone does not mean a generation succeeded.
+func inspectWorkerFailure(resp *http.Response, compact, nativeMessages bool) *provider.StreamError {
+	whole := resp.StatusCode == 200 && !compact && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json")
+	if !whole && resp.StatusCode < 400 {
+		return nil
+	}
+	const limit = provider.WorkerErrorLimit
+	var raw []byte
+	if resp.ContentLength <= limit {
+		b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(b), resp.Body), resp.Body}
+		if err == nil && len(b) <= limit {
+			raw = b
+		}
+	}
+	var e *provider.StreamError
+	if whole {
+		e = provider.WholeResponseError(raw)
+		if e == nil {
+			e = policyStop("", raw)
+			if e == nil {
+				return nil
+			}
+			if nativeMessages && e.Code == "refusal" {
+				resp.Header.Set("X-Apiary-No-Retry", "1")
+			} else {
+				resp.StatusCode = e.Status
+			}
+		} else {
+			resp.StatusCode = e.Status
+		}
+	} else {
+		failure := provider.DecodeStreamError(raw)
+		e = &failure
+	}
+	if code := resp.Header.Get(provider.RefusalHeader); len(code) <= 64 && provider.IsPolicyError(code) && !provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
+		e = &provider.StreamError{Status: 400, Code: code, Type: "invalid_request_error", Message: "Upstream refused this request under its content policy."}
+	}
+	if e.NoRetry || len(raw) > 0 && json.Valid(raw) && provider.ResponseStarted(raw) {
+		resp.Header.Set("X-Apiary-No-Retry", "1")
+	}
+	if resp.Header.Get("X-Apiary-Usage") == "" {
+		if in, out, cc, cr := provider.ResponseUsage(raw); in+out+cc+cr > 0 {
+			resp.Header.Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", in, out, cc, cr))
+		}
+	}
+	return e
+}
+
+func noteRefusal(ctx context.Context, e provider.StreamError) {
 	if cb := getErrorCallback(ctx); cb != nil {
 		cb(e.Code, e.Message, "")
 	}
+}
+
+// Telemetry buffers only a short error preview. Do not lose a structured
+// refusal if its message exceeds the preview's byte limit.
+func writeRefusal(ctx context.Context, w http.ResponseWriter, e provider.StreamError) (int, bool) {
+	noteRefusal(ctx, e)
+	e.NoRetry = true
 	e.WriteHTTP(w)
 	return e.Status, false
 }

@@ -94,6 +94,9 @@ func (s *Store) resetQuality(ctx context.Context, id string, install func() erro
 		return err
 	}
 	if replace {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM codex_model_catalog WHERE account_id=?", id); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM codex_quality_runs WHERE account_id=?", id); err != nil {
 			return err
 		}

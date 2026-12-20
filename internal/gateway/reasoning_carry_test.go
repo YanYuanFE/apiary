@@ -408,6 +408,7 @@ func TestGrokSealedReplayProgress(t *testing.T) {
 		`data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n" + failure,
 		`data: {"type":"response.in_progress","response":{"usage":{"input_tokens":3}}}` + "\n\n" + failure,
 		`data: {"type":"response.failed","response":{"error":{"code":"cyber_policy","message":"invalid_encrypted_content"}}}` + "\n\n",
+		`data: {"type":"error","noRetry":true,"error":{"message":"invalid_encrypted_content","noRetry":false}}` + "\n\n",
 		`data: {"type":"error","error":{"message":"invalid_encrypted_content","noRetry":true}}` + "\n\n",
 		`data: {"type":"error","error":{"code":"invalid_request_error","message":"bad request"}}` + "\n\n",
 	} {
@@ -516,5 +517,29 @@ func TestGrokReplayPreservesLargeCode(t *testing.T) {
 	out, ok := (&grokReplay{attempt: a}).next(body)
 	if !ok || len(out) >= len(body) || !strings.Contains(string(out), code) {
 		t.Fatal(ok, len(body), len(out))
+	}
+}
+
+func TestGrokRetainsOwnCompactionAfterRefusal(t *testing.T) {
+	sent := make(chan string, 8)
+	fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sent <- string(b)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(b), "seed") {
+			io.WriteString(w, `{"id":"ok","status":"completed","output":[{"type":"compaction","encrypted_content":"own"}]}`)
+			return
+		}
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"code":"invalid_encrypted_content"}}`)
+	})
+	gw, k, _ := parityGateway(t, provider.ProviderGrok, fwd)
+	parityPost(gw, k, "/v1/responses", `{"model":"grok-4.7","store":false,"input":"seed"}`)
+	<-sent
+	for i := 0; i < 2; i++ {
+		rec := parityPost(gw, k, "/v1/responses", `{"model":"grok-4.7","store":false,"input":[{"type":"compaction","encrypted_content":"own"},{"role":"user","content":"hello"}]}`)
+		if rec.Code != 400 || len(sent) != 1 || !strings.Contains(<-sent, `"own"`) {
+			t.Fatal(rec.Code, len(sent), rec.Body)
+		}
 	}
 }

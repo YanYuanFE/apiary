@@ -881,3 +881,117 @@ func TestWholePolicyRefusalCountsUsageDuringTranslation(t *testing.T) {
 		t.Fatal(rec.Code, rec.Body, logs, err)
 	}
 }
+
+func TestWholeErrorAndRefusalAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status           int
+		body, mark, code string
+		want             int
+	}{
+		{"numeric status", 200, `{"type":"error","status":400,"error":{"code":"cyber_policy","message":"blocked"}}`, "", "cyber_policy", 400},
+		{"embedded", 200, `{"status":"failed","output":[],"error":{"code":"cyber_policy","message":"blocked"}}`, "", "cyber_policy", 400},
+		{"long", 400, `{"error":{"code":"cyber_policy","message":"` + strings.Repeat("x", 66<<10) + `"}}`, "", "cyber_policy", 400},
+		{"private header", 503, "truncated", "cyber_policy", "cyber_policy", 400},
+		{"billable", 200, `{"status":"failed","usage":{"input_tokens":12},"error":{"code":"rate_limit_exceeded","message":"rate limit"}}`, "", "rate_limit_exceeded", 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent := make(chan bool, 8)
+			fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				sent <- true
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(provider.RefusalHeader, tc.mark)
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			gw, key, _ := parityGateway(t, provider.ProviderGrok, fwd)
+			var penalized bool
+			gw.OnUpstreamStatus = func(context.Context, string, string, int) { penalized = true }
+			rec := parityPost(gw, key, "/v1/responses", `{"model":"grok-4.7","input":"hello"}`)
+			logs, _, err := gw.Store.QueryRequestLogs(t.Context(), store.RequestLogsFilter{})
+			if err != nil || len(sent) != 1 || rec.Code != tc.want || len(logs) != 1 || logs[0].ErrorCode != tc.code || len(gw.sessionAffinity) != 0 || rec.Header().Get(provider.RefusalHeader) != "" {
+				t.Fatalf("status=%d logs=%.250v calls=%d err=%v", rec.Code, logs, len(sent), err)
+			}
+			if tc.want == 400 {
+				events, err := gw.Store.ListGuardEvents(t.Context(), 10)
+				if err != nil || len(events) != 1 || events[0].Rule != tc.code || penalized {
+					t.Fatal(events, err, penalized)
+				}
+			} else if logs[0].InputTokens != 12 {
+				t.Fatal(logs)
+			}
+		})
+	}
+}
+
+func TestGrokKeptEvenWhenRetryDeclined(t *testing.T) {
+	fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("X-Apiary-Sign-In", "kept")
+		w.Header().Set("X-Apiary-No-Retry", "1")
+		w.WriteHeader(401)
+		io.WriteString(w, `{"error":{"code":"unauthorized","message":"denied"}}`)
+	})
+	gw, key, _ := parityGateway(t, provider.ProviderGrok, fwd)
+	var verdict string
+	gw.OnUpstreamStatusDetail = func(_ context.Context, _, _ string, status int, code string, _ time.Duration) {
+		verdict = fmt.Sprint(status, "/", code)
+	}
+	rec := parityPost(gw, key, "/v1/responses", `{"model":"grok-4.7","input":"hi"}`)
+	if strings.HasPrefix(verdict, "401/") || rec.Code != 503 || rec.Header().Get("X-Apiary-Sign-In") != "" || rec.Header().Get("X-Should-Retry") != "false" || strings.Contains(rec.Body.String(), "denied") {
+		t.Fatal(verdict, rec.Code, rec.Header())
+	}
+}
+
+func TestNativeMessagesRefusalKeepsStop(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			if !stream {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"type":"message","stop_reason":"refusal","content":[]}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		})
+		gw, k, _ := parityGateway(t, provider.ProviderClaudeCode, fwd)
+		r := parityPost(gw, k, "/v1/messages", fmt.Sprintf(`{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream))
+		ev, err := gw.Store.ListGuardEvents(t.Context(), 10)
+		if r.Code != 200 || !strings.Contains(r.Body.String(), `"stop_reason":"refusal"`) || stream && !strings.Contains(r.Body.String(), "message_stop") || len(gw.sessionAffinity) > 0 || len(ev) != 1 || err != nil {
+			t.Fatal(r.Code, r.Body, ev, err)
+		}
+		r = parityPost(gw, k, "/v1/responses", fmt.Sprintf(`{"model":"claude-sonnet-4-5","input":"hi","stream":%t}`, stream))
+		if r.Code != 400 {
+			t.Fatal(r.Code, r.Body)
+		}
+	}
+}
+
+func TestGrokNestedFailureUsage(t *testing.T) {
+	for code, status := range map[string]int{"rate_limit_exceeded": 429, "cyber_policy": 400} {
+		t.Run(code, func(t *testing.T) {
+			fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"type":"response.failed","response":{"usage":{"input_tokens":12},"error":{"code":%q,"message":"blocked"}}}`, code)
+			})
+			gw, key, _ := parityGateway(t, provider.ProviderGrok, fwd)
+			rec := parityPost(gw, key, "/v1/responses", `{"model":"grok-4.7","input":"hello"}`)
+			logs, _, err := gw.Store.QueryRequestLogs(t.Context(), store.RequestLogsFilter{})
+			if err != nil || rec.Code != status || len(logs) != 1 || logs[0].ErrorCode != code || logs[0].InputTokens != 12 {
+				t.Fatal(rec.Code, logs, rec.Body, err)
+			}
+		})
+	}
+}

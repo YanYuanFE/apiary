@@ -45,6 +45,7 @@ import {
   SelectValue,
 } from "./ui/select";
 import { Separator } from "./ui/separator";
+import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
 
 type Account = {
@@ -59,6 +60,7 @@ type ModelOption = {
   id: string;
   name: string;
   family?: string;
+  efforts?: string[];
 };
 type Settings = {
   auto: boolean;
@@ -93,6 +95,7 @@ type Summary = {
 };
 type Job = Profile & { done: number; total: number };
 type Snapshot = {
+  custom_settings?: boolean;
   settings: Settings;
   accounts: Record<string, Summary>;
   jobs: Record<string, Job>;
@@ -253,35 +256,97 @@ export function useCodexQuality(
   const [data, setData] = useState<Snapshot>();
   const [target, setTarget] = useState<string | null>(null);
   const [error, setError] = useState(false);
-  const seq = useRef(0);
+  const [catalog, setCatalog] = useState<Pick<Snapshot, "models" | "default_model">>();
+  const [connected, setConnected] = useState(false);
+  const request = useRef<AbortController | null>(null);
   const reload = useCallback(async () => {
-    const n = ++seq.current;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
-      const res = await fetch(endpoint, { cache: "no-store" });
+      const res = await fetch(endpoint + "?progress=1", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (!res.ok) throw Error();
       const value = (await res.json()) as Snapshot;
-      if (n === seq.current) {
+      if (!controller.signal.aborted) {
         setData(value);
         setError(false);
       }
     } catch {
-      if (n === seq.current) setError(true);
+      if (!controller.signal.aborted) setError(true);
     }
   }, []);
   const busy = !!data && Object.keys(data.jobs).length > 0;
+  const visible = active && target !== null;
+
+  // Keep the list badges current when the dialog is closed. On disconnect
+  // query again only after the previous request has completed.
   useEffect(() => {
     if (!active) {
       setTarget(null);
       setData(undefined);
+      setCatalog(undefined);
       return;
     }
-    void reload();
-    const timer = setInterval(reload, busy ? 2500 : 15000);
-    return () => {
-      seq.current++;
-      clearInterval(timer);
+    if (visible && connected) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      await reload();
+      if (!stopped) timer = window.setTimeout(poll, busy ? 2500 : 15000);
     };
-  }, [active, busy, reload]);
+    void poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      request.current?.abort();
+    };
+  }, [active, busy, visible, connected, reload]);
+
+  useEffect(() => {
+    if (!visible || typeof EventSource === "undefined") return;
+    const events = new EventSource(endpoint + "/events");
+    events.onmessage = (event) => {
+      const value = JSON.parse(event.data) as Snapshot;
+      request.current?.abort();
+      setData(value);
+      setConnected(true);
+      setError(false);
+    };
+    events.onerror = () => setConnected(false);
+    return () => {
+      events.close();
+      setConnected(false);
+    };
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const res = await fetch(endpoint + "/models", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const next = await res.json();
+          if (!controller.signal.aborted) setCatalog(next);
+        }
+      } catch {
+        // Retain the last usable catalog during a Worker outage.
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 60000);
+    };
+    void refresh();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [visible]);
 
   const accounts = hives.filter((h) => h.provider === "codex");
 
@@ -340,10 +405,10 @@ export function useCodexQuality(
               Codex 账号质量检测
             </DialogTitle>
             <DialogDescription>
-              从当前可用 Codex 模型拉取列表进行检测；质量状态覆盖账号全部模型。
+              手动检测会消耗账号额度。检测结果影响该账号的全部模型。
             </DialogDescription>
           </DialogHeader>
-          {error ? (
+          {error && !data ? (
             <div className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-4">
               <span className="text-sm text-[var(--muted-foreground)]">
                 读取质量数据失败
@@ -356,7 +421,7 @@ export function useCodexQuality(
             <Panel
               key={target}
               initial={target}
-              data={data}
+              data={{ ...data, ...catalog }}
               accounts={accounts}
               fallbackModels={fallbackModels}
               reload={reload}
@@ -385,40 +450,24 @@ function Panel({
   fallbackModels?: ModelOption[];
   reload: () => Promise<void>;
 }) {
-  const models = useMemo<ModelOption[]>(() => {
-    const raw =
-      data.models && data.models.length > 0
-        ? data.models
-        : fallbackModels && fallbackModels.length > 0
-          ? fallbackModels
-          : [{ id: data.settings.model || "gpt-5.4", name: data.settings.model || "gpt-5.4" }];
-    const seen = new Set<string>();
-    const list: ModelOption[] = [];
-    for (const m of raw) {
-      if (!m.id || seen.has(m.id)) continue;
-      seen.add(m.id);
-      list.push(m);
-    }
-    return list;
-  }, [data.models, fallbackModels, data.settings.model]);
-
-  const latestModel = useMemo(() => {
-    if (data.default_model && models.some((m) => m.id === data.default_model)) {
-      return data.default_model;
-    }
-    return models[0]?.id || data.settings.model || "gpt-5.4";
-  }, [data.default_model, data.settings.model, models]);
-
-  const initialModel = useMemo(() => {
-    if (data.settings.model && models.some((m) => m.id === data.settings.model)) {
-      return data.settings.model;
-    }
-    return latestModel;
-  }, [data.settings.model, latestModel, models]);
-
   const [selected, setSelected] = useState<string[]>(initial ? [initial] : []);
   const [focus, setFocus] = useState(initial || accounts[0]?.id || "");
-  const [model, setModel] = useState(initialModel);
+  const [manualModel, setModel] = useState<string>();
+  const [manualEffort, setEffort] = useState<string>();
+  const latestModel = data.default_model || data.settings.model;
+  const scheduledModel = data.custom_settings === false ? latestModel : data.settings.model;
+  const model = manualModel ?? scheduledModel;
+  const effort = manualEffort ?? data.settings.effort;
+  const models = useMemo(() => {
+    const list = [...(data.models?.length ? data.models : fallbackModels ?? [])];
+    // A transient discovery failure must not change the current selection.
+    for (const id of [scheduledModel, model]) {
+      if (!list.some((m) => m.id === id)) list.push({ id, name: id });
+    }
+    return list;
+  }, [data.models, fallbackModels, scheduledModel, model]);
+  const levels = models.find((m) => m.id === model)?.efforts;
+  const supports = (level: string) => !levels?.length || levels.includes(level);
   const [mode, setMode] = useState("quick");
   const [saving, setSaving] = useState(false);
   const [history, setHistory] = useState<{ id: string; runs: Run[] }>();
@@ -427,14 +476,8 @@ function Panel({
   const [openSamples, setOpenSamples] = useState<Record<string, boolean>>({});
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
-  useEffect(() => {
-    if (!models.some((m) => m.id === model)) {
-      setModel(latestModel);
-    }
-  }, [models, model, latestModel]);
-
-  const effort = data.settings.effort || "high";
   const state = data.accounts[focus];
+  const confirmation = state?.confirmation;
   const job = data.jobs[focus];
   const runs = history?.id === focus ? history.runs : [];
   const current = runs.find((r) => r.id === chosen) ?? runs[0];
@@ -501,21 +544,8 @@ function Panel({
     [focus, reload],
   );
 
-  const saveToggle = useCallback(
-    async (patch: Partial<Settings>) => {
-      const next: Settings = {
-        ...data.settings,
-        model: patch.model ?? model,
-        effort,
-        hours: data.settings.hours || 24,
-        recovery_hours: data.settings.recovery_hours || 6,
-        daily: data.settings.daily || 8,
-        ...patch,
-      };
-      await action("settings", { settings: next });
-    },
-    [action, data.settings, effort, model],
-  );
+  const saveToggle = (patch: Partial<Settings>) =>
+    action("settings", { settings: patch });
 
   const baseline = data.baselines.find(
     (b) =>
@@ -558,6 +588,20 @@ function Panel({
           </Select>
         </div>
 
+        <div className="w-36">
+          <Select value={effort} onValueChange={setEffort}>
+            <SelectTrigger aria-label="推理强度">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["low", "medium", "high", "xhigh"].map((level) => (
+                <SelectItem key={level} value={level} disabled={!supports(level)}>
+                  推理 · {level}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="w-40">
           <Select value={mode} onValueChange={setMode}>
             <SelectTrigger aria-label="检测模式">
@@ -576,7 +620,7 @@ function Panel({
         <Button
           className="ml-auto"
           size="sm"
-          disabled={saving || !ids.length}
+          disabled={saving || !ids.length || !supports(effort)}
           onClick={() =>
             void action("run", {
               accounts: ids,
@@ -591,7 +635,9 @@ function Panel({
         </Button>
       </div>
 
-      {/* Minimal instant-save automation bar */}
+      {!supports(effort) && (
+        <p className="text-xs text-amber-700">当前模型不支持 {effort}，请选择其他推理强度。</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 px-3.5 py-2.5">
         <div className="flex flex-wrap items-center gap-5">
           <label className="flex cursor-pointer items-center gap-2 select-none">
@@ -622,16 +668,17 @@ function Panel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
-          {data.settings.auto && data.settings.model !== model && (
+          <span>巡检使用 {scheduledModel} · {data.settings.effort}</span>
+          {(data.custom_settings === false || scheduledModel !== model || data.settings.effort !== effort) && (
             <Button
               size="sm"
               variant="ghost"
               className="h-6 px-2 text-xs text-[var(--accent)]"
-              disabled={saving}
-              onClick={() => void saveToggle({ model })}
+              disabled={saving || !supports(effort)}
+              onClick={() => void saveToggle({ model, effort })}
             >
               <Sparkles className="h-3 w-3" />
-              巡检切换至 {model}
+              巡检切换至 {model} · {effort}
             </Button>
           )}
           <span className="tabular-nums">
@@ -642,9 +689,41 @@ function Panel({
                 : "暂无同配置基线"}
           </span>
           <span>·</span>
-          <span className="tabular-nums">今日剩余 {data.remaining} 次</span>
+          <span className="tabular-nums">今日巡检剩余 {data.remaining} 次</span>
         </div>
       </div>
+
+      <details className="rounded-lg border border-[var(--border)] px-3.5 py-2">
+        <summary className="cursor-pointer font-medium">巡检间隔与每日限额</summary>
+        <form
+          className="mt-3 grid items-end gap-3 sm:grid-cols-[1fr_1fr_1fr_auto]"
+          key={[data.settings.hours, data.settings.recovery_hours, data.settings.daily].join("/")}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const values = new FormData(event.currentTarget);
+            void saveToggle({
+              hours: Number(values.get("hours")),
+              recovery_hours: Number(values.get("recovery_hours")),
+              daily: Number(values.get("daily")),
+            });
+          }}
+        >
+          {([
+            ["hours", "常规巡检间隔（小时）", 168],
+            ["recovery_hours", "复查间隔（小时）", 168],
+            ["daily", "全池每日自动检测次数", 1000],
+          ] as const).map(([name, label, max]) => (
+            <label key={name} className="grid gap-1 text-xs">
+              {label}
+              <Input name={name} type="number" min={1} max={max} required defaultValue={data.settings[name]} />
+            </label>
+          ))}
+          <Button disabled={saving} type="submit" variant="outline">保存设置</Button>
+        </form>
+        <p className="mt-2 text-xs text-[var(--muted-foreground)]">
+          每天 UTC 零点重置。手动检测不计入自动巡检次数。
+        </p>
+      </details>
 
       {/* Main split workspace */}
       <div className="grid gap-4 md:grid-cols-[230px_minmax(0,1fr)]">
@@ -777,10 +856,23 @@ function Panel({
             )}
           </div>
 
-          {held(state) && state?.confirmation && (
+          {held(state) && confirmation && (
             <p className="text-xs text-[var(--muted-foreground)]">
-              恢复复查配置：{state.confirmation.model} ·{" "}
-              {state.confirmation.effort} · 完整模式
+              恢复复查使用 {confirmation.model} ·{" "}
+              {confirmation.effort} · 完整模式
+              <Button
+                size="sm"
+                variant="ghost"
+                className="ml-2 h-6 px-2 text-xs"
+                onClick={() => {
+                  setModel(confirmation.model);
+                  setEffort(confirmation.effort);
+                  setMode("full");
+                  setSelected([focus]);
+                }}
+              >
+                使用该账号复查配置
+              </Button>
             </p>
           )}
 

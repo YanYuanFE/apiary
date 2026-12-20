@@ -48,3 +48,27 @@ func TestErrorClassifiersIgnoreEchoedRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestWholeResponseFailureEnvelope(t *testing.T) {
+	for _, body := range []string{
+		`{"status":"completed","error":null,"output":[]}`,
+		`{"status":"completed","error":{"message":"no"},"output":[{"type":"message"}]}`,
+		`{"error":false,"choices":[]}`,
+		`{"error":{}}`,
+		`{"output":[{"type":"function_call","arguments":"{\"error\":\"failed\"}"}]}`,
+	} {
+		if e := WholeResponseError([]byte(body)); e != nil {
+			t.Fatal(body, e)
+		}
+	}
+	for _, body := range []string{
+		`{"type":"error","status":400,"error":{"code":"cyber_policy","headers":{"X-Should-Retry":"false"}}}`,
+		`{"noRetry":true,"error":{"code":"cyber_policy","noRetry":false}}`,
+		`{"type":"response.failed","response":{"noRetry":true,"error":{"code":"cyber_policy"}}}`,
+		`{"status":"failed","error":{"code":"cyber_policy","noRetry":true}}`,
+	} {
+		if e := WholeResponseError([]byte(body)); e == nil || !e.NoRetry || e.Status != 400 || e.Code != "cyber_policy" {
+			t.Fatal(body, e)
+		}
+	}
+}

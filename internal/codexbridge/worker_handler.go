@@ -131,7 +131,10 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 
 	var parsed struct {
 		Models []struct {
-			Slug             string `json:"slug"`
+			Slug   string `json:"slug"`
+			Levels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
 			DisplayName      string `json:"display_name"`
 			BaseInstructions string `json:"base_instructions"`
 			ModelMessages    struct {
@@ -153,10 +156,17 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 		if name == "" {
 			name = m.Slug
 		}
+		var efforts []string
+		for _, level := range m.Levels {
+			if level.Effort != "" && !slices.Contains(efforts, level.Effort) {
+				efforts = append(efforts, level.Effort)
+			}
+		}
 		models = append(models, provider.ModelOption{
-			ID:     m.Slug,
-			Name:   name,
-			Family: provider.ModelPool(provider.ProviderCodex, m.Slug),
+			Efforts: efforts,
+			ID:      m.Slug,
+			Name:    name,
+			Family:  provider.ModelPool(provider.ProviderCodex, m.Slug),
 		})
 		if m.ModelMessages.Template != "" {
 			prompts[m.Slug] = m.ModelMessages.Template
@@ -295,8 +305,12 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 				w.Header().Set("X-Apiary-Quota", string(qb))
 			}
 		}
+		noRetry := retryVetoed(resp.Header)
+		if noRetry {
+			w.Header().Set("X-Apiary-No-Retry", "1")
+		}
 		if resp.StatusCode < 400 {
-			if contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content":`)) && rejectedHistoryPrelude(r.Context(), resp) {
+			if !noRetry && contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content":`)) && rejectedHistoryPrelude(r.Context(), resp) {
 				if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
 					resp.Body.Close()
 					body, contentRetries = stripped, contentRetries+1
@@ -305,7 +319,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			}
 			return resp
 		}
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, provider.WorkerErrorLimit))
 		resp.Body.Close()
 		failure := provider.DecodeStreamError(errBody)
 		var progress responseProgress
@@ -313,19 +327,24 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			progress.observeEnvelope(errBody)
 			progress.writeHeaders(w)
 		}
+		if failure.NoRetry {
+			w.Header().Set("X-Apiary-No-Retry", "1")
+			noRetry = true
+		}
 		if provider.IsPolicyRefusal(failure.Code, failure.Type, failure.Message) {
+			failure.MarkRefusal(w.Header())
 			resp.StatusCode = http.StatusBadRequest
 		} else if rejectedToken(resp.StatusCode, errBody) && !progress.started {
 			// Renew for subsequent turns. Leave this 401 to the gateway so it
 			// can select another account without submitting the generation twice.
 			_, renewErr := h.tm.credentials(r.Context(), true, c)
 			setSignInHeader(w, renewErr)
-		} else if resp.StatusCode == http.StatusBadRequest && !agentMsgRetried && !progress.started && isUnsupportedAgentMessageError(failure.Message, errBody) {
+		} else if resp.StatusCode == http.StatusBadRequest && !noRetry && !agentMsgRetried && !progress.started && isUnsupportedAgentMessageError(failure.Message, errBody) {
 			if rewritten, changed := withoutCodexAgentMessages(body); changed {
 				body, agentMsgRetried = rewritten, true
 				continue
 			}
-		} else if contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
+		} else if !noRetry && contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
 			if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
 				body, contentRetries = stripped, contentRetries+1
 				continue
@@ -799,6 +818,9 @@ func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Res
 	}
 	if terminal.failed {
 		e := provider.DecodeStreamError([]byte(terminal.data))
+		if e.NoRetry {
+			w.Header().Set("X-Apiary-No-Retry", "1")
+		}
 		headers := provider.WithWaitHeaders(resp.Header, e.RetryAfter, e.RetryAfterMs)
 		e.RetryAfter, e.RetryAfterMs = headers.Get("Retry-After"), headers.Get("Retry-After-Ms")
 		e.WriteHTTP(w)

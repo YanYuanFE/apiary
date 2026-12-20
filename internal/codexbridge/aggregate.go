@@ -51,12 +51,7 @@ func (p *responseProgress) observeEnvelope(raw []byte) {
 	if !bytes.Contains(raw, []byte(`"usage"`)) {
 		return
 	}
-	var event struct{ Response json.RawMessage }
-	_ = json.Unmarshal(raw, &event)
-	in, out, cc, cr := provider.ResponseUsage(event.Response)
-	if in == 0 && out == 0 && cc == 0 && cr == 0 {
-		in, out, cc, cr = provider.ResponseUsage(raw)
-	}
+	in, out, cc, cr := provider.ResponseUsage(raw)
 	p.in, p.out, p.cc, p.cr = max(p.in, in), max(p.out, out), max(p.cc, cc), max(p.cr, cr)
 }
 
@@ -140,7 +135,8 @@ func rejectedHistoryPrelude(ctx context.Context, resp *http.Response) bool {
 			return false
 		}
 		if e.failed {
-			rejected = provider.RejectedHistory(provider.DecodeStreamError([]byte(e.data)))
+			failure := provider.DecodeStreamError([]byte(e.data))
+			rejected = !failure.NoRetry && provider.RejectedHistory(failure)
 			return false
 		}
 		switch e.Type {

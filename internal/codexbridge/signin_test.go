@@ -220,3 +220,18 @@ func TestRejectedTokenIgnoresEchoedCredentials(t *testing.T) {
 		t.Fatal("lost vendor error")
 	}
 }
+
+func TestModelListCarriesEfforts(t *testing.T) {
+	dir := t.TempDir()
+	seedCodexAuth(t, dir)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"models":[{"slug":"gpt-5","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"},{"effort":"high"}]}]}`)
+	}))
+	defer s.Close()
+	h := NewWorkerHandler(Config{VolumeDir: dir, HTTPClient: s.Client(), CodexBaseURL: s.URL})
+	defer h.Close()
+	models, status, err := h.fetchModels(t.Context(), true, true)
+	if err != nil || status != 200 || len(models) != 1 || strings.Join(models[0].Efforts, ",") != "medium,high" {
+		t.Fatal(models, status, err)
+	}
+}

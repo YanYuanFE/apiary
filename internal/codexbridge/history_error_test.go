@@ -153,7 +153,15 @@ func TestCodexHistoryRejectionReplayBoundary(t *testing.T) {
 		payload string
 		retry   bool
 	}{
+		{"whole billable", 200, `{"status":"failed","usage":{"input_tokens":99},` + failure + `}`, false},
+		{"whole output", 200, `{"status":"failed","output_text":"partial",` + failure + `}`, false},
+		{"whole numbered policy", 200, `{"type":"error","status":400,"usage":{"input_tokens":99},"error":{"code":"cyber_policy"}}`, false},
+		{"whole nested policy", 200, `{"type":"response.failed","response":{"usage":{"input_tokens":99},"error":{"code":"cyber_policy"}}}`, false},
+		{"whole numeric veto", 200, `{"type":"error","status":429,"noRetry":true,"error":{"code":"rate_limit_exceeded"}}`, false},
+		{"whole policy", 200, `{"status":"failed","usage":{"input_tokens":99},"error":{"code":"cyber_policy"}}`, false},
 		{"detail", 400, `{"detail":"The encrypted content for item rs_123 could not be verified."}`, true},
+		{"veto", 400, `{"noRetry":true,` + failure + `}`, false},
+		{"header", 400, `{` + failure + `}`, false},
 		{"unprocessable", 422, `{` + failure + `}`, true},
 		{"started", 400, `{` + failure + `,"output_text":"partial"}`, false},
 		{"usage", 503, `{` + failure + `,"usage":{"input_tokens":99,"output_tokens":8}}`, false},
@@ -169,6 +177,14 @@ func TestCodexHistoryRejectionReplayBoundary(t *testing.T) {
 				}
 				if n.Add(1) > 1 {
 					fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"ok","output":[{"type":"message","content":"answer"}]}}`+"\n\n")
+					return
+				}
+				if tc.name == "header" {
+					w.Header().Set("X-Should-Retry", "false")
+				}
+				if strings.HasPrefix(tc.name, "whole ") {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, tc.payload)
 					return
 				}
 				if tc.status == 200 {
@@ -191,6 +207,12 @@ func TestCodexHistoryRejectionReplayBoundary(t *testing.T) {
 			} else {
 				if n.Load() != 1 || w.Code < 400 || w.Header().Get("X-Apiary-No-Retry") != "1" {
 					t.Fatal(n.Load(), w.Code, w.Header())
+				}
+				if strings.Contains(tc.name, "policy") && (w.Code != 400 || !strings.Contains(w.Body.String(), "cyber_policy")) {
+					t.Fatal(w.Code, w.Body)
+				}
+				if tc.name == "whole numeric veto" && (w.Code != 429 || w.Header().Get("X-Should-Retry") != "false") {
+					t.Fatal(w.Code, w.Header())
 				}
 				if strings.Contains(tc.payload, "99") && !strings.Contains(w.Header().Get("X-Apiary-Usage"), "in=99") {
 					t.Fatal(w.Header())

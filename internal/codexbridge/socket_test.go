@@ -209,6 +209,8 @@ func TestSocketFallbackBoundaries(t *testing.T) {
 		code, posts       int
 	}{
 		{"metadata only", `{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"meta"}}`, "http reply", 200, 1},
+		{"metadata veto", `{"type":"codex.response.metadata","headers":{"X-Should-Retry":"false"}}`, "codex_stream_cut", 502, 0},
+		{"billable prelude", `{"type":"codex.response.metadata","usage":{"input_tokens":12}}`, `"input_tokens":12`, 200, 0},
 		{"connection limit", `{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`, "http reply", 200, 1},
 		{"reported failure", `{"type":"error","status_code":429,"error":{"code":"usage_limit_reached"},"headers":{"x-codex-primary-used-percent":"100"}}`, "usage_limit_reached", 429, 0},
 		{"quoted status code", `{"type":"error","status_code":"429","error":{"code":"usage_limit_reached","headers":{"x-codex-primary-used-percent":"100"}}}`, "usage_limit_reached", 429, 0},
@@ -235,11 +237,17 @@ func TestSocketFallbackBoundaries(t *testing.T) {
 					return
 				}
 				c.WriteMessage(websocket.TextMessage, []byte(tc.first))
+				if tc.name == "billable prelude" {
+					c.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached"}}`))
+				}
 			}))
 			defer srv.Close()
 			code, header, body := testUpstream(t, socketWorker(t, srv), `[{"role":"user","content":"hello"}]`)
 			if code != tc.code || !strings.Contains(body, tc.want) || int(posts.Load()) != tc.posts {
 				t.Fatalf("got %d %s, %d POSTs", code, body, posts.Load())
+			}
+			if tc.name == "billable prelude" && (!retryVetoed(header) || !strings.Contains(body, "websocket_connection_limit_reached")) {
+				t.Fatal(header, body)
 			}
 			if tc.want == "response.failed" {
 				checkCutFrame(t, body, "r1", "gpt-5", 123, 7)
@@ -311,6 +319,8 @@ func TestSocketRetryFullTurnAfterStaleDelta(t *testing.T) {
 		{"400 on reuse", `{"type":"error","status":400,"error":{"code":"invalid_request_error"}}`, true},
 		{"429 on reuse", `{"type":"error","status_code":429,"error":{"code":"usage_limit_reached"}}`, true},
 		{"billed refusal", `{"type":"error","status":400,"error":{"code":"invalid_encrypted_content"},"usage":{"input_tokens":7}}`, false},
+		{"billed conflict", `{"type":"response.completed","response":{"previous_response_id":"wrong","usage":{"input_tokens":12},"output":[{"type":"message","content":[{"type":"output_text","text":"private"}]}]}}`, false},
+		{"unstarted conflict", `{"type":"response.created","response":{"previous_response_id":"wrong"}}`, true},
 		{"final policy refusal", `{"type":"error","status":400,"error":{"code":"content_policy_violation"}}`, false},
 		{"quoted policy refusal", `{"type":"error","status_code":"400","error":{"code":"content_policy_violation"}}`, false},
 	} {
@@ -386,11 +396,17 @@ func testReusedSocketError(t *testing.T, frame string, retry bool) {
 		h.handleResponses(rec, req)
 		cancel()
 		if i == 1 && !retry {
-			wantCode := "content_policy_violation"
+			wantStatus, wantCode := 400, "content_policy_violation"
+			if strings.Contains(frame, "previous_response_id") {
+				wantStatus, wantCode = 502, "codex_history_conflict"
+				if strings.Contains(rec.Body.String(), "private") || rec.Header().Get("X-Apiary-No-Retry") != "1" || !strings.Contains(rec.Header().Get("X-Apiary-Usage"), "in=12,") {
+					t.Fatal(rec.Header(), rec.Body)
+				}
+			}
 			if strings.Contains(frame, "invalid_encrypted_content") {
 				wantCode = "invalid_encrypted_content"
 			}
-			if rec.Code != 400 || !strings.Contains(rec.Body.String(), wantCode) || opens.Load() != 1 || creates.Load() != 2 {
+			if rec.Code != wantStatus || !strings.Contains(rec.Body.String(), wantCode) || opens.Load() != 1 || creates.Load() != 2 {
 				t.Fatalf("final refusal %d %s, %d connections, %d tries", rec.Code, rec.Body.String(), opens.Load(), creates.Load())
 			}
 			return
@@ -607,5 +623,41 @@ func TestSocketReplayComparison(t *testing.T) {
 	socket.remember("prev", original[:2], original[2:4])
 	if socket.delta(decode(strings.Replace(history, `"phase":"final_answer",`, "", 1))) != nil {
 		t.Error("accepted an edit in the previous input")
+	}
+}
+
+func TestSocketFirstErrorVetoesRetry(t *testing.T) {
+	for _, body := range []string{
+		`{"type":"error","status":400,"noRetry":true,"error":{"code":"previous_response_not_found"}}`,
+		`{"type":"error","status":400,"error":{"noRetry":true,"code":"previous_response_not_found"}}`,
+		`{"type":"error","status":400,"error":{"headers":{"x-should-retry":"false"},"code":"previous_response_not_found"}}`,
+		`{"type":"error","status":400,"headers":{"X-Should-Retry":"false"},"error":{"headers":{"x-should-retry":"true"},"code":"websocket_connection_limit_reached"}}`,
+	} {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Method == "POST" {
+				t.Error("unexpected HTTP fallback")
+				return
+			}
+			ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer ws.Close()
+			if _, _, err := ws.ReadMessage(); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {
+				t.Error(err)
+			}
+		}))
+		status, header, got := testUpstream(t, socketWorker(t, server), `[{"role":"user","content":"hi"}]`)
+		server.Close()
+		if calls.Load() != 1 || status != 400 || !retryVetoed(header) || got != body {
+			t.Fatal(calls.Load(), status, header, got)
+		}
 	}
 }

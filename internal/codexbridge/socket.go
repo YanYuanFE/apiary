@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -187,6 +188,9 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	if err != nil {
 		status := 0
 		if handshake != nil {
+			if retryVetoed(handshake.Header) && handshake.StatusCode >= 400 {
+				return handshake, nil
+			}
 			status = handshake.StatusCode
 			handshake.Body.Close()
 		}
@@ -207,6 +211,10 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	return turn.send(req, &codexSocket{conn: conn}, msg, headers, false, "")
 }
 
+func retryVetoed(h http.Header) bool {
+	return strings.EqualFold(strings.TrimSpace(h.Get("X-Should-Retry")), "false")
+}
+
 type socketTurn struct {
 	model string
 	pool  *socketPool
@@ -220,10 +228,27 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 	ctx := req.Context()
 	stream := &socketStream{turn: t, s: s, stop: context.AfterFunc(ctx, func() { s.conn.Close() })}
 	stream.tail.Model = t.model
+	var progress responseProgress
+	// Never expose content belonging to another history or submit a second
+	// generation after progress. Only carry the usage counts across the hop.
+	stopTurn := func(code, message string) (*http.Response, error) {
+		stream.Close()
+		headers.Set("X-Should-Retry", "false")
+		headers.Set("Content-Type", "application/json")
+		body := map[string]any{"error": provider.StreamError{Code: code, Message: message, Type: "api_error", Status: 502, NoRetry: true}}
+		if progress.in+progress.out+progress.cr+progress.cc > 0 {
+			body["usage"] = map[string]any{"input_tokens": progress.in, "output_tokens": progress.out, "input_tokens_details": map[string]int64{"cached_tokens": progress.cr, "cache_write_tokens": progress.cc}}
+		}
+		data, _ := json.Marshal(body)
+		return &http.Response{StatusCode: 502, Header: headers, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	}
 	failed := func(err error) (*http.Response, error) {
 		stream.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if retryVetoed(headers) || progress.started {
+			return stopTurn("codex_stream_cut", "Codex closed the turn before a valid response.")
 		}
 		if websocket.IsCloseError(err, websocket.CloseMessageTooBig) {
 			t.pool.limits.remember(t.host, len(msg), time.Now())
@@ -242,9 +267,16 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 		if err != nil {
 			return failed(err)
 		}
+		if ev.NoRetry {
+			headers.Set("X-Should-Retry", "false")
+		}
 		switch ev.Type {
 		case "codex.response.metadata", "codex.rate_limits", "response.metadata", "keepalive":
 			ev.addHeaders(headers)
+			progress.observeEnvelope(frame)
+			if progress.started {
+				headers.Set("X-Should-Retry", "false")
+			}
 			if ev.Type == "codex.rate_limits" {
 				addSocketLimitHeaders(headers, frame)
 			}
@@ -252,6 +284,15 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 			continue
 		case "error":
 			e := provider.DecodeStreamError(frame)
+			ev.addHeaders(headers)
+			if e.NoRetry {
+				headers.Set("X-Should-Retry", "false")
+			}
+			// Keep a billable prelude with its terminal event. Returning only
+			// the final frame as an HTTP error would drop the earlier usage.
+			if progress.started {
+				break
+			}
 			if provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
 				stream.Close()
 				headers.Set("Content-Type", "application/json")
@@ -260,10 +301,9 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 			// A reused socket can reject a delta with an ordinary 400 or
 			// 429. Before exposing a reply, try the full turn once on a
 			// fresh connection. Explicit policy refusals above are final.
-			if (reused || e.Code == "websocket_connection_limit_reached" || e.Code == "previous_response_not_found") && !provider.ResponseStarted(frame) {
+			if (reused || e.Code == "websocket_connection_limit_reached" || e.Code == "previous_response_not_found") && !retryVetoed(headers) && !provider.ResponseStarted(frame) {
 				return failed(nil)
 			}
-			ev.addHeaders(headers)
 			if status := ev.errorStatus(); status != 0 {
 				stream.Close()
 				headers = provider.WithCarriedWait(headers, frame)
@@ -275,6 +315,11 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 		// requires a fresh turn with the complete history.
 		if after != "" && ev.Response.Previous != "" && ev.Response.Previous != after &&
 			ev.Type != "response.failed" && ev.Response.Error == nil {
+			ev.addHeaders(headers)
+			progress.observeEnvelope(frame)
+			if progress.started || retryVetoed(headers) || ev.Type != "response.created" && ev.Type != "response.in_progress" && ev.Type != "response.queued" {
+				return stopTurn("codex_history_conflict", "Codex returned a different previous response for this turn.")
+			}
 			return failed(nil)
 		}
 		stream.enqueue(frame, ev)
@@ -360,6 +405,7 @@ func (r *socketStream) enqueue(frame []byte, ev socketEvent) {
 }
 
 type socketEvent struct {
+	NoRetry    bool
 	Sequence   *int64 `json:"sequence_number"`
 	Type       string
 	Status     json.RawMessage
@@ -387,10 +433,14 @@ func (ev socketEvent) errorStatus() int {
 }
 
 func (ev socketEvent) addHeaders(header http.Header) {
+	veto := retryVetoed(header)
 	nested, _ := ev.Error.(map[string]any)
 	errorHeaders, _ := nested["headers"].(map[string]any)
 	for _, fields := range []map[string]any{ev.Headers, errorHeaders} {
 		for k, v := range fields {
+			if strings.EqualFold(k, "X-Should-Retry") && strings.EqualFold(strings.TrimSpace(fmt.Sprint(v)), "false") {
+				veto = true
+			}
 			switch s := v.(type) {
 			case string:
 				header.Set(k, s)
@@ -398,6 +448,9 @@ func (ev socketEvent) addHeaders(header http.Header) {
 				header.Set(k, s.String())
 			}
 		}
+	}
+	if veto {
+		header.Set("X-Should-Retry", "false")
 	}
 }
 

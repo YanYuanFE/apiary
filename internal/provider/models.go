@@ -17,6 +17,7 @@ import (
 
 // ModelOption describes one selectable / routable model for a subscription provider.
 type ModelOption struct {
+	Efforts       []string     `json:"efforts,omitempty"`
 	ContextLength int          `json:"context_length,omitempty"`
 	ID            string       `json:"id"`
 	Name          string       `json:"name"`

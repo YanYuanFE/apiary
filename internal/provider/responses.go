@@ -193,30 +193,49 @@ func (t ResponseTail) FailureEvent(err StreamError) []byte {
 // Invalid or truncated bodies emit nothing so the caller can report a cut.
 func ReplayResponse(raw []byte, emit func(kind string, data []byte) bool) {
 	var reply struct {
-		Object, ID, Status string
-		Error              json.RawMessage
-		Output             []json.RawMessage
+		Object, ID, Type string
+		Status, Error    json.RawMessage
+		Output           []json.RawMessage
 	}
 	if json.Unmarshal(raw, &reply) != nil {
 		return
 	}
-	if reply.Object != "response" || reply.ID == "" {
+	if reply.Object != "response" || reply.ID == "" || reply.Type == "error" || reply.Type == "response.failed" {
 		// An error body can also arrive under HTTP 200. In particular a
 		// policy refusal must never become a retryable transport error.
-		if StreamFailed("", reply.Error, "", nil) {
-			e := DecodeStreamError(raw)
-			data, _ := json.Marshal(map[string]any{"type": "error", "error": e})
+		if e := WholeResponseError(raw); e != nil {
+			// Preserve evidence of output or billable tokens on an error
+			// without an id. A replay decision must see the same progress.
+			e.NoRetry = e.NoRetry || ResponseStarted(raw)
+			var fields struct {
+				Output, Usage json.RawMessage
+				Text          json.RawMessage `json:"output_text"`
+				Response      struct{ Usage json.RawMessage }
+			}
+			_ = json.Unmarshal(raw, &fields)
+			if len(fields.Response.Usage) > 0 {
+				fields.Usage = fields.Response.Usage
+			}
+			event := map[string]any{"type": "error", "error": e}
+			for name, v := range map[string]json.RawMessage{"usage": fields.Usage, "output_text": fields.Text, "output": fields.Output} {
+				if len(v) > 0 {
+					event[name] = v
+				}
+			}
+			data, _ := json.Marshal(event)
 			emit("error", data)
 		}
 		return
 	}
+	var status string
+	_ = json.Unmarshal(reply.Status, &status)
 	kind := "response.completed"
 	switch {
-	case StreamFailed("", nil, reply.Status, reply.Error):
+	case StreamFailed("", nil, status, reply.Error):
 		kind = "response.failed"
-	case reply.Status == "incomplete", reply.Status == "cancelled":
-		kind = "response." + reply.Status
-	case reply.Status != "" && reply.Status != "completed":
+	case status == "incomplete", status == "cancelled":
+		kind = "response." + status
+	case status != "" && status != "completed":
 		return
 	}
 	event := func(name string, seq int) bool {
@@ -239,19 +258,24 @@ func ReplayResponse(raw []byte, emit func(kind string, data []byte) bool) {
 // ResponseUsage returns the inclusive OpenAI input count. The gateway
 // separates read and write tokens exactly once before recording the turn.
 func ResponseUsage(data []byte) (input, output, write, read int64) {
+	type usage struct {
+		Input   int64 `json:"input_tokens"`
+		Output  int64 `json:"output_tokens"`
+		Details struct {
+			Read  int64 `json:"cached_tokens"`
+			Write int64 `json:"cache_write_tokens"`
+		} `json:"input_tokens_details"`
+	}
 	var env struct {
-		Usage struct {
-			Input   int64 `json:"input_tokens"`
-			Output  int64 `json:"output_tokens"`
-			Details struct {
-				Read  int64 `json:"cached_tokens"`
-				Write int64 `json:"cache_write_tokens"`
-			} `json:"input_tokens_details"`
-		}
+		Usage    usage
+		Response struct{ Usage usage }
 	}
 	if json.Unmarshal(data, &env) != nil {
 		return
 	}
-	u := env.Usage
+	u := env.Response.Usage
+	if u == (usage{}) {
+		u = env.Usage
+	}
 	return u.Input, u.Output, u.Details.Write, u.Details.Read
 }

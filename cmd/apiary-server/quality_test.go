@@ -364,10 +364,13 @@ func TestQualityModelsAndLatestDefault(t *testing.T) {
 	}
 	defer db.Close()
 	svc := &qualityService{
-		ctx:    ctx,
-		store:  db,
-		load:   gateway.NewPodLoadTracker(),
-		models: func(context.Context) []provider.ModelOption { return live },
+		ctx:   ctx,
+		store: db,
+		load:  gateway.NewPodLoadTracker(),
+		models: func(context.Context) qualityModelList {
+			return mergeQualityCatalog([]store.HiveAccount{{ID: "live", Status: hive.StatusReady}},
+				map[string]store.CodexCatalog{"live": {Models: live, Refreshed: time.Now()}})
+		},
 	}
 	mux := http.NewServeMux()
 	if err := svc.register(mux); err != nil {

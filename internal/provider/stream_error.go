@@ -47,15 +47,15 @@ func (e StreamError) WriteHTTP(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
 }
 
-func extractHeaderWait(raw json.RawMessage) (retryAfter, retryAfterMs string) {
+func extractRetryHeaders(raw json.RawMessage) (retryAfter, retryAfterMs string, noRetry bool) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return "", ""
+		return "", "", false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var hdrs map[string]any
 	if dec.Decode(&hdrs) != nil || len(hdrs) == 0 {
-		return "", ""
+		return "", "", false
 	}
 	valStr := func(v any) string {
 		switch x := v.(type) {
@@ -70,6 +70,8 @@ func extractHeaderWait(raw json.RawMessage) (retryAfter, retryAfterMs string) {
 	}
 	for k, v := range hdrs {
 		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "x-should-retry":
+			noRetry = noRetry || strings.EqualFold(valStr(v), "false") || v == false
 		case "retry-after":
 			if s := valStr(v); s != "" && retryAfter == "" {
 				retryAfter = s
@@ -80,7 +82,7 @@ func extractHeaderWait(raw json.RawMessage) (retryAfter, retryAfterMs string) {
 			}
 		}
 	}
-	return retryAfter, retryAfterMs
+	return retryAfter, retryAfterMs, noRetry
 }
 
 // WithCarriedWait copies Retry-After / Retry-After-Ms carried inside a JSON error body
@@ -105,7 +107,7 @@ func WithCarriedWait(header http.Header, body []byte) http.Header {
 		if m == nil {
 			return
 		}
-		a, ams := extractHeaderWait(m["headers"])
+		a, ams, _ := extractRetryHeaders(m["headers"])
 		if ra == "" && a != "" {
 			ra = a
 		}
@@ -177,6 +179,52 @@ func ParseRetryAfter(headers map[string]string, now time.Time) time.Duration {
 	return 0
 }
 
+// WorkerErrorLimit bounds inspection on both sides of the private socket.
+const WorkerErrorLimit = 2 << 20
+
+// RefusalHeader carries only a policy code between a Worker and the gateway.
+const RefusalHeader = "X-Apiary-Policy-Refusal"
+
+func (e StreamError) MarkRefusal(h http.Header) {
+	code := e.Code
+	if len(code) > 64 || !IsPolicyError(code) {
+		code = "content_filter"
+	}
+	h.Set(RefusalHeader, code)
+}
+
+// WholeResponseError recognizes an error delivered under HTTP 200. Do not
+// interpret tool arguments or incidental error fields in a normal answer.
+func WholeResponseError(raw []byte) *StreamError {
+	if !bytes.Contains(raw, []byte(`"error"`)) && !bytes.Contains(raw, []byte(`failed"`)) && !bytes.Contains(raw, []byte(`\u`)) {
+		return nil
+	}
+	var v struct {
+		Type                                 string
+		Status, Error                        json.RawMessage
+		Choices, Content, Candidates, Output []json.RawMessage
+		Text                                 string `json:"output_text"`
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return nil
+	}
+	var status string
+	_ = json.Unmarshal(v.Status, &status)
+	if status != "failed" && v.Type != "response.failed" && v.Type != "error" {
+		if len(v.Choices)+len(v.Content)+len(v.Candidates)+len(v.Output) != 0 || v.Text != "" {
+			return nil
+		}
+		var msg string
+		var detail struct{ Code, Type, Message, Status json.RawMessage }
+		if (json.Unmarshal(v.Error, &msg) != nil || strings.TrimSpace(msg) == "") &&
+			(json.Unmarshal(v.Error, &detail) != nil || len(detail.Code)+len(detail.Type)+len(detail.Message)+len(detail.Status) == 0) {
+			return nil
+		}
+	}
+	e := DecodeStreamError(raw)
+	return &e
+}
+
 // DecodeStreamError handles a flat error, an error envelope and response.failed.
 // Call this only for an event already identified as a failure.
 func DecodeStreamError(data []byte) StreamError {
@@ -184,7 +232,10 @@ func DecodeStreamError(data []byte) StreamError {
 	_ = json.Unmarshal(data, &obj)
 	var e StreamError
 	for depth := 0; depth < 3 && obj != nil; depth++ {
-		if ra, rams := extractHeaderWait(obj["headers"]); ra != "" || rams != "" {
+		// A veto on the envelope survives an inner false or missing field.
+		ra, rams, veto := extractRetryHeaders(obj["headers"])
+		e.NoRetry = e.NoRetry || veto || string(obj["noRetry"]) == "true"
+		if ra != "" || rams != "" {
 			if e.RetryAfter == "" && ra != "" {
 				e.RetryAfter = ra
 			}
@@ -209,7 +260,6 @@ func DecodeStreamError(data []byte) StreamError {
 			continue
 		}
 		_ = json.Unmarshal(obj["resets_in_seconds"], &e.ResetsInSeconds)
-		_ = json.Unmarshal(obj["noRetry"], &e.NoRetry)
 		_ = json.Unmarshal(obj["code"], &e.Code)
 		if string(obj["code"]) == "100041" {
 			e.Code = "100041"

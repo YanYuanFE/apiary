@@ -195,6 +195,12 @@ CREATE TABLE IF NOT EXISTS system_settings (
 `
 
 const schemaQuality = `
+CREATE TABLE IF NOT EXISTS codex_model_catalog (
+ account_id TEXT PRIMARY KEY REFERENCES hive_accounts(id) ON DELETE CASCADE,
+ models TEXT NOT NULL DEFAULT '[]',
+ attempted INTEGER NOT NULL,
+ refreshed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS codex_quality_budget(day TEXT PRIMARY KEY, used INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS codex_quality (
  account_id TEXT PRIMARY KEY REFERENCES hive_accounts(id) ON DELETE CASCADE,
