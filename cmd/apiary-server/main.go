@@ -42,6 +42,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/identity"
 	"github.com/apiary-dev/apiary/internal/netstack"
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/quality"
 	apruntime "github.com/apiary-dev/apiary/internal/runtime"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 	"github.com/apiary-dev/apiary/internal/store"
@@ -231,6 +232,13 @@ func main() {
 	}
 
 	localWorkers := newLocalWorkerManager()
+	localWorkers.observeModel = func(id string, o quality.Observation) {
+		ctx, cancel := context.WithTimeout(bgCtx, 2*time.Second)
+		defer cancel()
+		if err := st.ObserveModel(ctx, id, o); err != nil && bgCtx.Err() == nil {
+			log.Printf("record Codex model for %s: %v", id, err)
+		}
+	}
 	defer localWorkers.CloseAll()
 
 	resolveHostToolBin := func(tool, pinnedVer, envVar string) string {
@@ -323,6 +331,11 @@ func main() {
 		volDir := acc.VolumePath
 		if volDir == "" {
 			volDir = filepath.Join(dataDir, "volumes", accountID)
+		}
+		if acc.Provider == provider.ProviderCodex {
+			if err := recoverSubscription(ctx, st, accountID, volDir); err != nil {
+				return "", "", "", err
+			}
 		}
 		workerSock := claudebridge.WorkerSocketPath(dataDir, accountID)
 		_ = os.MkdirAll(volDir, 0o770)
@@ -620,6 +633,11 @@ func main() {
 	g := guard.New(initialGuardCfg)
 
 	mux := http.NewServeMux()
+	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker}
+	if err := probes.register(mux); err != nil {
+		log.Fatal(err)
+	}
+	defer func() { bgCancel(); probes.wg.Wait() }()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":  "ok",
@@ -663,6 +681,33 @@ func main() {
 		return canonical
 	}
 
+	// Replace a cached token manager only under the operation lock and load
+	// fence. A new subscription must never inherit the previous probes or holds.
+	installCodex := func(ctx context.Context, id, dir string, next *codexbridge.Credentials, save func() error) error {
+		if err := recoverSubscription(ctx, st, id, dir); err != nil {
+			return err
+		}
+		prev, _ := codexbridge.LoadCredentials(dir)
+		same := prev != nil && sameSubscription(prev, next)
+		if err := localWorkers.Stop(id); err != nil {
+			return err
+		}
+		ctx = context.WithoutCancel(ctx)
+		if !same {
+			probes.mu.Lock()
+			probes.cancelLocked(id)
+			probes.mu.Unlock()
+			if err := replaceSubscription(ctx, st, id, dir, save); err != nil {
+				return err
+			}
+		} else if err := save(); err != nil {
+			return err
+		}
+		if next.Email != "" || !same {
+			return st.SetHiveEmail(ctx, id, next.Email)
+		}
+		return nil
+	}
 	// The caller holds the account operation lock and has fenced live requests.
 	installAgyCredential := func(w http.ResponseWriter, ctx context.Context, acc store.HiveAccount, raw []byte) bool {
 		email := agybridge.CredentialEmail(raw)
@@ -832,6 +877,13 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
+			var qualityStatus map[string]string
+			if probes.config().AutoPause {
+				qualityStatus, err = st.QualityRouting(ctx)
+				if err != nil {
+					return nil, err
+				}
+			}
 			netMap, netReachable := netdClient.ListHivesCached(ctx)
 			volSnaps := make([]provider.ClaudeVolumeModels, len(accs))
 			// Gated-model knowledge is scoped per group so one contributor group's catalog never
@@ -856,52 +908,6 @@ func main() {
 			seats := make([]scheduler.Seat, 0, len(accs))
 			for i, a := range accs {
 				act, prk := loadTracker.Counts(a.ID)
-				var r5h, r7d, cdUntil time.Time
-				if a.Reset5hAt != "" {
-					r5h, _ = time.Parse(time.RFC3339, a.Reset5hAt)
-				}
-				if a.Reset7dAt != "" {
-					r7d, _ = time.Parse(time.RFC3339, a.Reset7dAt)
-				}
-				if a.CooldownUntil != "" {
-					cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
-				}
-				var famMap, exhaustedPools map[string]time.Time
-				var poolQuotas map[string]provider.PoolQuota
-				extraUsageEnabled := false
-				if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
-					var rawFam map[string]string
-					if json.Unmarshal([]byte(a.FamilyLimitsJSON), &rawFam) == nil && len(rawFam) > 0 {
-						for fam, ts := range rawFam {
-							if fam == provider.PoolQuotaMetadata {
-								_ = json.Unmarshal([]byte(ts), &poolQuotas)
-								continue
-							}
-							if fam == "meta:extra_usage" {
-								extraUsageEnabled = ts == "1"
-								continue
-							}
-							if strings.HasPrefix(fam, "meta:") {
-								continue
-							}
-							t, err := time.Parse(time.RFC3339, ts)
-							if err != nil {
-								continue
-							}
-							if poolName, isQuota := strings.CutPrefix(fam, "quota:"); isQuota {
-								if exhaustedPools == nil {
-									exhaustedPools = make(map[string]time.Time)
-								}
-								exhaustedPools[poolName] = t
-							} else {
-								if famMap == nil {
-									famMap = make(map[string]time.Time)
-								}
-								famMap[fam] = t
-							}
-						}
-					}
-				}
 				var extraIDs, deniedModels []string
 				if a.Provider == provider.ProviderClaudeCode {
 					vm := volSnaps[i]
@@ -914,30 +920,17 @@ func main() {
 					}
 				}
 				netGateDown := provider.UsesContainer(a.Provider) && (!netReachable || !netMap[a.ID].GateOpen)
-				seats = append(seats, scheduler.Seat{
-					AccountID:         a.ID,
-					Provider:          a.Provider,
-					GroupID:           a.GroupID,
-					Status:            a.Status,
-					NoEgress:          !hasRequiredEgress(a) || netGateDown,
-					ActiveConcurrency: act,
-					MaxActive:         a.MaxActiveConcurrency,
-					ParkedSlots:       prk,
-					MaxParked:         a.MaxParkedSlots,
-					Quota5hUsedPct:    a.Quota5hUsedPct,
-					Quota7dUsedPct:    a.Quota7dUsedPct,
-					Reset5hAt:         r5h,
-					Reset7dAt:         r7d,
-					CooldownUntil:     cdUntil,
-					FamilyCooldowns:   famMap,
-					ExhaustedPools:    exhaustedPools,
-					PoolQuotas:        poolQuotas,
-					AllowedModels:     a.AllowedModels,
-					ExtraModels:       extraIDs,
-					DeniedModels:      deniedModels,
-					KnownGatedModels:  knownGatedByGroup[a.GroupID],
-					ExtraUsageEnabled: extraUsageEnabled,
-				})
+				status := qualityStatus[a.ID]
+				seat := a.RoutingSeat()
+				seat.QualityHold = status == quality.Degraded || status == quality.Recovering
+				seat.QualitySuspect = status == quality.Suspect
+				seat.NoEgress = seat.NoEgress || netGateDown
+				seat.ActiveConcurrency = act
+				seat.ParkedSlots = prk
+				seat.ExtraModels = extraIDs
+				seat.DeniedModels = deniedModels
+				seat.KnownGatedModels = knownGatedByGroup[a.GroupID]
+				seats = append(seats, seat)
 			}
 			return seats, nil
 		},
@@ -2399,23 +2392,39 @@ func main() {
 					go func() {
 						pctx, cancel := context.WithTimeout(bgCtx, 15*time.Minute)
 						defer cancel()
+						// Persist only after acquiring the instance lock below.
+						cfg.VolumeDir = ""
 						creds, perr := codexbridge.PollDeviceAuth(pctx, cfg, ch)
 						if perr != nil {
 							log.Printf("codex device-auth %s failed: %v", accountID, perr)
 							return
 						}
+						unlock := lockAccountOp(accountID)
+						defer unlock()
+						current, err := st.GetHiveAccount(pctx, accountID)
+						if err != nil || current.Provider != provider.ProviderCodex || current.CreatedAt != acc.CreatedAt {
+							return
+						}
+						unfence, _, _, ok := loadTracker.TryFenceAccount(accountID, false)
+						if !ok {
+							_ = st.SetAccountAlert(pctx, accountID, "account_busy", "请等待活跃请求完成后重新授权")
+							return
+						}
+						defer unfence()
 						if creds.Email != "" {
 							if dup, derr := st.FindDuplicateHiveByEmail(context.Background(), provider.ProviderCodex, creds.Email, accountID); derr == nil && dup != nil {
-								wipeHiveCredentials(provider.ProviderCodex, volDir)
 								_ = st.SetAccountAlert(context.Background(), accountID, "duplicate_account", fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入", creds.Email, dup.ID))
 								log.Printf("codex device-auth %s rejected duplicate email %s (existing %s)", accountID, creds.Email, dup.ID)
 								eventBus.Broadcast("refresh")
 								return
 							}
-							_ = st.UpdateHiveEmailIfEmpty(context.Background(), accountID, creds.Email)
+						}
+						if err := installCodex(pctx, accountID, volDir, creds, func() error { return codexbridge.SaveCredentials(volDir, creds) }); err != nil {
+							log.Printf("install Codex credentials for %s: %v", accountID, err)
+							return
 						}
 						_ = st.SetAccountAlert(context.Background(), accountID, "", "")
-						markHiveAuthReady(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
+						markHiveAuthReadyLocked(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
 						eventBus.Broadcast("refresh")
 					}()
 					writeJSON(w, http.StatusOK, map[string]any{
@@ -2631,12 +2640,9 @@ func main() {
 							return
 						}
 					}
-					if err := atomicWrite(codexbridge.AuthFilePath(volDir), rawCreds); err != nil {
+					if err := installCodex(r.Context(), accountID, volDir, creds, func() error { return atomicWrite(codexbridge.AuthFilePath(volDir), rawCreds) }); err != nil {
 						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 						return
-					}
-					if creds.Email != "" {
-						_ = st.UpdateHiveEmailIfEmpty(r.Context(), accountID, creds.Email)
 					}
 				case provider.ProviderGrok:
 					cred, err := grokbridge.ParseCredentialJSON(rawCreds)

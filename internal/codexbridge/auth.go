@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/quality"
 )
 
 const (
@@ -180,6 +182,7 @@ type DeviceCodeChallenge struct {
 
 // Config configures a Codex worker or auth client.
 type Config struct {
+	ObserveModel func(quality.Observation)
 	VolumeDir    string
 	IssuerURL    string
 	CodexBaseURL string

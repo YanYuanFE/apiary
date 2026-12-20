@@ -53,6 +53,7 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
+import { useCodexQuality } from "./components/CodexQuality";
 import { UsageView } from "./components/UsageView";
 
 type Section =
@@ -685,6 +686,7 @@ export function App() {
   const [guardFilter, setGuardFilter] = useState<"ALL" | "L1" | "L2">("ALL");
   const [guardSearch, setGuardSearch] = useState("");
 
+  const quality = useCodexQuality(sessionState === "unlocked" && section === "hives",hives);
   const refreshAll = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     setRefreshing(true);
@@ -3274,16 +3276,20 @@ export function App() {
                     })}
                   </TabsList>
                 </Tabs>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={refreshingAllUsage}
-                  onClick={() => void handleRefreshAllHiveUsage()}
-                  title="向当前列表中的所有 READY 实例实时拉取最新 5h / 7d 配额用量"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingAllUsage ? "animate-spin" : ""}`} />
-                  {refreshingAllUsage ? "刷新中..." : "刷新全部用量"}
-                </Button>
+                {quality.dialog}
+                <div className="flex flex-wrap gap-2">
+                  {quality.button}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={refreshingAllUsage}
+                    onClick={() => void handleRefreshAllHiveUsage()}
+                    title="向当前列表中的所有 READY 实例实时拉取最新 5h / 7d 配额用量"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingAllUsage ? "animate-spin" : ""}`} />
+                    {refreshingAllUsage ? "刷新中..." : "刷新全部用量"}
+                  </Button>
+                </div>
               </div>
               <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)]">
                 <Table>
@@ -3325,6 +3331,7 @@ export function App() {
                             );
                           })()}
                         </div>
+                        {h.provider === "codex" && quality.badge(h.id)}
                       </TableCell>
                       <TableCell>
                         {(() => {

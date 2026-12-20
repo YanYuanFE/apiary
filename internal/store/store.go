@@ -126,6 +126,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
 		return fmt.Errorf("apply schema v1: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, schemaQuality); err != nil {
+		return fmt.Errorf("apply quality schema: %w", err)
+	}
 	// A NULL group marks pre-pooling checkpoints. Their writer must still be present.
 	var hasGroup int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('response_checkpoints') WHERE name='group_id'`).Scan(&hasGroup); err != nil {
@@ -201,7 +204,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?), (2, ?), (3, ?), (4, ?), (5, ?)`, now, now, now, now, now); err != nil {
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?), (2, ?), (3, ?), (4, ?), (5, ?), (6, ?)`, now, now, now, now, now, now); err != nil {
 		return fmt.Errorf("record migration: %w", err)
 	}
 	return tx.Commit()
@@ -600,10 +603,16 @@ func (s *Store) DeleteHiveAccount(ctx context.Context, accountID, actor string) 
 
 // GetHiveAccount fetches one persisted HiveAccount by ID.
 func (s *Store) GetHiveAccount(ctx context.Context, accountID string) (*HiveAccount, error) {
+	return getHiveAccount(ctx, s.readDB, accountID)
+}
+
+func getHiveAccount(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, accountID string) (*HiveAccount, error) {
 	var a HiveAccount
 	var provStr, statusStr, allowedRaw string
 	var warmupInt int
-	err := s.readDB.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT id, provider, group_id, label, email, status, egress_node_id, runtime_version,
 		       max_active_concurrency, max_parked_slots, quota_5h_used_pct, quota_7d_used_pct,
 		       reset_5h_at, reset_7d_at, family_limits_json, allowed_models_json, cooldown_until,
@@ -879,6 +888,14 @@ func (s *Store) PruneOldLogs(ctx context.Context, retention time.Duration) (int6
 	if err != nil {
 		return 0, err
 	}
+	res4, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_runs WHERE finished < unixepoch(?) AND id NOT IN (SELECT run_id FROM codex_quality_baselines)`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	res5, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_budget WHERE day < date(?)`, cutoff)
+	if err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -886,7 +903,9 @@ func (s *Store) PruneOldLogs(ctx context.Context, retention time.Duration) (int6
 	n1, _ := res1.RowsAffected()
 	n2, _ := res2.RowsAffected()
 	n3, _ := res3.RowsAffected()
-	return n1 + n2 + n3, nil
+	n4, _ := res4.RowsAffected()
+	n5, _ := res5.RowsAffected()
+	return n1 + n2 + n3 + n4 + n5, nil
 }
 
 // RecordFamilyCooldown marks a single model family on accountID as rate-limited until now+dur

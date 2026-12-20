@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/quality"
 	"github.com/google/uuid"
 )
 
@@ -266,7 +267,11 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 	defer resp.Body.Close()
 
+	if h.cfg.ObserveModel != nil {
+		prepared.beginObservation(r.Header, rawBody, resp)
+	}
 	saveTurn := func(completedPayload []byte) {
+		h.reportModel(prepared)
 		if scopeKey == "" {
 			return
 		}
@@ -404,6 +409,7 @@ var (
 )
 
 type preparedResponses struct {
+	observation  *quality.Observation
 	names        map[string]string
 	model        string
 	body         []byte
@@ -750,6 +756,7 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 		tail.Model = prepared[0].model
 	}
 	readResponseEvents(ctx, resp.Body, &tail, func(e responseEvent) bool {
+		e.observeModel(prepared)
 		e.restoreToolNames(prepared)
 		ended = e.failed || provider.ResponseTerminal(e.Type)
 		if e.Type == "codex.rate_limits" {

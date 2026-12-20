@@ -1,3 +1,5 @@
+github.com/Ikaleio/dubias/sdk/go v0.4.0 h1:6fjwLxqwMlUX7Oc36adx+Dnr//AhwROOmHhKq6ign14=
+github.com/Ikaleio/dubias/sdk/go v0.4.0/go.mod h1:m0DEuPKAdepmQgFDtigkPYooBVZv/smNX+WZpp9Ekg8=
 github.com/containers/gvisor-tap-vsock v0.9.1 h1:c/8aVi8VYlds/rm54Ajn/UMn98iCS3RzUzHrb3lIktY=
 github.com/containers/gvisor-tap-vsock v0.9.1/go.mod h1:s4yzDGQf1hab5BTdxnhH3KrB8J3D/EggYQ4TgTenOsQ=
 github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=

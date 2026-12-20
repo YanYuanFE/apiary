@@ -199,7 +199,12 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		return nil, nil
 	}
 	conn.SetReadLimit(16 << 20)
-	return turn.send(req, &codexSocket{conn: conn}, msg, handshake.Header.Clone(), false, "")
+	headers := handshake.Header.Clone()
+	// Per-turn model identity must come from frames, even if a history retry
+	// wraps the socket stream in another reader.
+	headers.Del("OpenAI-Model")
+	headers.Del("X-OpenAI-Model")
+	return turn.send(req, &codexSocket{conn: conn}, msg, headers, false, "")
 }
 
 type socketTurn struct {

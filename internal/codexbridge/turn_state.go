@@ -162,3 +162,15 @@ func (c *codexTurnCache) put(scope, id, state string, now time.Time) {
 	}
 	(*c)[key] = codexTurnStateEntry{state, now}
 }
+
+// AuxiliaryCall identifies Codex calls outside the main conversation.
+func AuxiliaryCall(header http.Header, body []byte, model string) bool {
+	switch CallKind(header, body) {
+	case "guardian", "auto_review", "guardian_review", "memory_consolidation", "memgen", "memory",
+		"thread_title", "thread_title_reconsideration", "title_generation", "title", "thread_description",
+		"thread_summary", "composer_predictions", "collab_spawn", "thread_spawn", "agent_job",
+		"ambient_suggestions", "ambient_suggestion_safety":
+		return true
+	}
+	return model == "codex-auto-review"
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/grokbridge"
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/quality"
 )
 
 type localWorkerSpec struct {
@@ -48,8 +49,9 @@ type localWorkerInstance struct {
 // Each active account exposes the exact same per-account Unix socket contract so Gateway and Probe
 // dispatch seamlessly across both containerized (claude_code) and in-process hives.
 type localWorkerManager struct {
-	mu      sync.Mutex
-	workers map[string]*localWorkerInstance
+	observeModel func(string, quality.Observation)
+	mu           sync.Mutex
+	workers      map[string]*localWorkerInstance
 }
 
 func newLocalWorkerManager() *localWorkerManager {
@@ -110,6 +112,11 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 	switch spec.Provider {
 	case provider.ProviderCodex:
 		handler = codexbridge.NewWorkerHandler(codexbridge.Config{
+			ObserveModel: func(o quality.Observation) {
+				if m.observeModel != nil {
+					m.observeModel(spec.AccountID, o)
+				}
+			},
 			VolumeDir:    spec.VolumeDir,
 			IssuerURL:    os.Getenv("APIARY_CODEX_ISSUER"),
 			CodexBaseURL: os.Getenv("APIARY_CODEX_BASE_URL"),

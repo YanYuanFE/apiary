@@ -188,14 +188,7 @@ func checkpointWait(owner scheduler.Seat, req scheduler.RequestContext) int {
 // An auxiliary Codex call can use a model the conversation's writer cannot
 // serve. In that case only the auxiliary request may omit the compaction.
 func compactionAside(header http.Header, body []byte, model string) bool {
-	switch codexbridge.CallKind(header, body) {
-	case "guardian", "auto_review", "guardian_review", "memory_consolidation", "memgen", "memory",
-		"thread_title", "thread_title_reconsideration", "title_generation", "title", "thread_description",
-		"thread_summary", "composer_predictions", "collab_spawn", "thread_spawn", "agent_job",
-		"ambient_suggestions", "ambient_suggestion_safety":
-		return true
-	}
-	return model == "codex-auto-review"
+	return codexbridge.AuxiliaryCall(header, body, model)
 }
 
 func withoutCompaction(body []byte) ([]byte, bool) {

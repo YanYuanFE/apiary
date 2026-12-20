@@ -53,8 +53,22 @@ func (s Seat) smartRank(now time.Time) (int, float64, [2]time.Time) {
 	return tier, used, windows
 }
 
+// CompareQuality orders suspected accounts behind other available accounts.
+func CompareQuality(a, b Seat) int {
+	if a.QualitySuspect != b.QualitySuspect {
+		if a.QualitySuspect {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
 // CompareSmart orders two eligible seats using their live concurrency.
 func CompareSmart(a, b Seat, now time.Time) int {
+	if c := CompareQuality(a, b); c != 0 {
+		return c
+	}
 	if c := compareSmartPriority(a, b, now); c != 0 {
 		return c
 	}

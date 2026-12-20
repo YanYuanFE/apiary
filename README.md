@@ -74,6 +74,10 @@ Chat 请求按 `reasoning_effort`、`reasoning.effort`、`output_config.effort` 
 
 `fastest` 按账号和模型记录流式首个内容片段的延迟及后续生成速度，估算 200 个 Token 的回复耗时。样本权重每 20 分钟减半，1 小时没有新样本的账号将重新参与测速。当候选中同时有已测速和未测速的账号时，每 5 次非粘性选择会轮流优先尝试一个未测速账号。
 
+## Codex 账号质量
+
+在「已接入订阅」打开「Codex 质量」，可按账号快检、完整检测、深测或查看上游模型偏差。首次校准请先在已知健康的账号完成完整检测，选择「设为正常基线」。自动巡检与自动停调默认关闭，开启后按整个 Codex 账号管理新请求。检测会消耗订阅额度，详见[检测口径、用量限制和恢复流程](./docs/codex-quality.md)。
+
 ## 设计文档
 
 - 架构调研：[docs/claude-subscription-pool-cloud-research-2026-12-01.md](./docs/claude-subscription-pool-cloud-research-2026-12-01.md)

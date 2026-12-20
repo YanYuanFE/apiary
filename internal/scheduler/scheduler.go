@@ -24,6 +24,8 @@ const (
 
 // Seat represents a Hive Pod's live scheduling snapshot.
 type Seat struct {
+	QualityHold       bool
+	QualitySuspect    bool
 	AccountID         string
 	Provider          provider.ProviderName
 	GroupID           string // optional sub-pool / contributor group isolation key
@@ -128,7 +130,7 @@ func (s Seat) Eligible(req RequestContext) bool {
 		return true
 	}
 
-	if s.Status != hive.StatusReady {
+	if s.QualityHold || s.Status != hive.StatusReady {
 		return false
 	}
 	if req.Provider == provider.ProviderClaudeCode {
@@ -472,7 +474,10 @@ func Pick(seats []Seat, req RequestContext, strategy Strategy) []Seat {
 	}
 
 	if sticky != nil {
-		return append([]Seat{*sticky}, eligible...)
+		eligible = append([]Seat{*sticky}, eligible...)
+	}
+	if !req.IsToolWakeup {
+		slices.SortStableFunc(eligible, CompareQuality)
 	}
 	return eligible
 }
