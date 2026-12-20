@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/gateway"
 	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/provider"
@@ -99,10 +101,9 @@ func refreshWorkerUsage(rctx context.Context, dataDir string, st *store.Store, c
 	uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 	uResp.Body.Close()
 	uCancel()
-	if uResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(a.Provider, uResp) {
-		cooldownTracker.ClearAccount(a.ID)
-		_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusAuthExpired, "usage_poller", `{"reason":"usage_401"}`)
-		return true
+	if uResp.StatusCode == http.StatusUnauthorized {
+		dir := filepath.Join(dataDir, "volumes", a.ID)
+		return workerRejection(a, dir, uResp.Header).expire(rctx, st, cooldownTracker, "usage_poller", `{"reason":"usage_401"}`)
 	}
 	if uResp.StatusCode == http.StatusForbidden {
 		var errEnv struct {
@@ -163,6 +164,30 @@ func restoreAgyUsage(ctx context.Context, st *store.Store, a store.HiveAccount, 
 	return st.RestoreAgySignIn(ctx, a.ID) == nil
 }
 
-func keepsSignIn(p provider.ProviderName, r *http.Response) bool {
-	return p == provider.ProviderGrok && r.Header.Get("X-Apiary-Sign-In") == "kept"
+type signInRejection struct {
+	account, dir, mark string
+	provider           provider.ProviderName
+	kept               bool
+}
+
+func workerRejection(a store.HiveAccount, dir string, h http.Header) signInRejection {
+	return signInRejection{account: a.ID, dir: dir, provider: a.Provider, mark: h.Get(codexbridge.SignInHeader), kept: h.Get("X-Apiary-Sign-In") == "kept"}
+}
+
+// The worker's verdict is private. Check it against the credential on disk
+// at commit time, including when a slow quota poll outlives a new sign-in.
+func (v signInRejection) expire(ctx context.Context, st *store.Store, cooldowns *accountCooldownTracker, actor, reason string) bool {
+	if v.provider == provider.ProviderGrok && v.kept {
+		return false
+	}
+	apply := func() error { return st.TransitionHiveStatus(ctx, v.account, hive.StatusAuthExpired, actor, reason) }
+	if v.provider == provider.ProviderCodex {
+		if !codexbridge.WithRejectedSignIn(v.dir, v.mark, apply) {
+			return false
+		}
+	} else if apply() != nil {
+		return false
+	}
+	cooldowns.ClearAccount(v.account)
+	return true
 }

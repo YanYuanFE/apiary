@@ -3,9 +3,7 @@ package codexbridge
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,49 +25,9 @@ func whamUsageURL(codexBase string) string {
 // FetchUsage actively queries ChatGPT's /backend-api/wham/usage endpoint using Codex headers.
 func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.UsageReport, int, error) {
 	cfg.normalize()
-	doOnce := func(forceRefresh bool) (*http.Response, error) {
-		tok, accountID, err := tm.Token(ctx, forceRefresh)
-		if err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, whamUsageURL(cfg.CodexBaseURL), nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		if accountID != "" {
-			req.Header.Set("chatgpt-account-id", accountID)
-		}
-		req.Header.Set("Accept", "application/json")
-		ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
-		return getUsage(cfg.HTTPClient, req)
-	}
-
-	resp, err := doOnce(false)
+	body, status, err := tm.fetchAccountJSON(ctx, cfg, whamUsageURL(cfg.CodexBaseURL), 2<<20, getUsage, true)
 	if err != nil {
-		if errors.Is(err, ErrAuthExpired) {
-			return nil, http.StatusUnauthorized, err
-		}
-		return nil, http.StatusBadGateway, fmt.Errorf("fetch wham usage: %w", err)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		retryResp, rerr := doOnce(true)
-		if rerr != nil {
-			if errors.Is(rerr, ErrAuthExpired) {
-				return nil, http.StatusUnauthorized, rerr
-			}
-			return nil, http.StatusBadGateway, fmt.Errorf("fetch wham usage retry: %w", rerr)
-		}
-		resp = retryResp
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, http.StatusBadGateway, fmt.Errorf("read wham usage body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("wham usage HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, status, fmt.Errorf("fetch wham usage: %w", err)
 	}
 	rep, err := ParseWhamUsageJSON(body, time.Now().UTC())
 	if err != nil {

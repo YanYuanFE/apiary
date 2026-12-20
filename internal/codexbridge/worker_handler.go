@@ -75,6 +75,7 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, code, err := FetchUsage(r.Context(), h.cfg, h.tm)
 	if err != nil {
+		setSignInHeader(w, err)
 		writeErr(w, code, "api_error", "codex_usage_error", err.Error())
 		return
 	}
@@ -84,7 +85,7 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
-	models, statusCode, err := h.fetchModels(r.Context(), forceRefresh)
+	models, statusCode, err := h.fetchModels(r.Context(), forceRefresh, true)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil || len(models) == 0 {
 		errMsg := ""
@@ -97,6 +98,7 @@ func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 		// when live Codex model discovery fails (different ChatGPT plans expose different models,
 		// and a 401 token_expired must surface clearly instead of pretending to be healthy).
 		if statusCode == http.StatusUnauthorized {
+			setSignInHeader(w, err)
 			w.WriteHeader(http.StatusUnauthorized)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -112,7 +114,7 @@ func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]provider.ModelOption, int, error) {
+func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew bool) ([]provider.ModelOption, int, error) {
 	h.modelsMu.Lock()
 	if !forceRefresh && time.Since(h.modelsFetched) < 10*time.Minute && len(h.cachedModels) > 0 {
 		out := append([]provider.ModelOption(nil), h.cachedModels...)
@@ -121,48 +123,10 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	}
 	h.modelsMu.Unlock()
 
-	doFetch := func(forceTokenRefresh bool) ([]byte, int, error) {
-		tok, accountID, err := h.tm.Token(ctx, forceTokenRefresh)
-		if err != nil {
-			if errors.Is(err, ErrAuthExpired) {
-				return nil, http.StatusUnauthorized, err
-			}
-			return nil, http.StatusBadGateway, err
-		}
-		ver := h.cfg.effectiveCodexVersion()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.CodexBaseURL+"/models?client_version="+ver, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		if accountID != "" {
-			req.Header.Set("chatgpt-account-id", accountID)
-		}
-		req.Header.Set("Accept", "application/json")
-		ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
-
-		resp, err := h.cfg.HTTPClient.Do(req)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		return body, resp.StatusCode, nil
-	}
-
-	body, statusCode, err := doFetch(false)
+	url := h.cfg.CodexBaseURL + "/models?client_version=" + h.cfg.effectiveCodexVersion()
+	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, url, 4<<20, (*http.Client).Do, renew)
 	if err != nil {
 		return nil, statusCode, err
-	}
-	// If the cached access_token just expired (401), force one OAuth refresh before failing.
-	if statusCode == http.StatusUnauthorized {
-		body, statusCode, err = doFetch(true)
-		if err != nil {
-			return nil, statusCode, err
-		}
-	}
-	if statusCode != http.StatusOK {
-		return nil, statusCode, fmt.Errorf("codex models HTTP %d", statusCode)
 	}
 
 	var parsed struct {
@@ -221,7 +185,8 @@ func (h *WorkerHandler) defaultInstructions(ctx context.Context, model string) s
 	}
 	if empty {
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _, _ = h.fetchModels(mctx, false)
+		// A speculative metadata lookup must not spend the generation’s refresh.
+		_, _, _ = h.fetchModels(mctx, false, false)
 		cancel()
 		h.modelsMu.Lock()
 		s = h.basePrompts[model]
@@ -306,21 +271,25 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		client.Set(liteHeader, "true")
 	}
 	protectedCheckpoint := r.Header.Get("X-Apiary-Checkpoint") == "1"
-	var refreshed, forceRefresh, agentMsgRetried bool
+	var agentMsgRetried bool
 	// At most one retry without stale reasoning, then one without a
 	// foreign compaction if that too was explicitly refused.
 	contentRetries := 0
 	for {
-		resp, err := h.doUpstream(r.Context(), r.Header.Get("X-Apiary-Gateway-Key-Id"), body, cacheKey, turnKey, incomingTurnState, client, forceRefresh)
+		c, err := h.tm.credentials(r.Context(), false, nil)
+		var resp *http.Response
+		if err == nil {
+			resp, err = h.doUpstream(r.Context(), r.Header.Get("X-Apiary-Gateway-Key-Id"), body, cacheKey, turnKey, incomingTurnState, client, c)
+		}
 		if err != nil {
 			if errors.Is(err, ErrAuthExpired) {
+				setSignInHeader(w, err)
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "codex_auth_expired", err.Error())
 			} else {
 				writeErr(w, http.StatusBadGateway, "api_error", "codex_upstream_error", err.Error())
 			}
 			return nil
 		}
-		forceRefresh = false
 		if quota := ParseCodexLimitHeaders(resp.Header, time.Now().UTC()); quota != nil {
 			if qb, err := json.Marshal(quota); err == nil {
 				w.Header().Set("X-Apiary-Quota", string(qb))
@@ -346,9 +315,11 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		}
 		if provider.IsPolicyRefusal(failure.Code, failure.Type, failure.Message) {
 			resp.StatusCode = http.StatusBadRequest
-		} else if resp.StatusCode == http.StatusUnauthorized && !refreshed && !progress.started {
-			refreshed, forceRefresh = true, true
-			continue
+		} else if rejectedToken(resp.StatusCode, errBody) && !progress.started {
+			// Renew for subsequent turns. Leave this 401 to the gateway so it
+			// can select another account without submitting the generation twice.
+			_, renewErr := h.tm.credentials(r.Context(), true, c)
+			setSignInHeader(w, renewErr)
 		} else if resp.StatusCode == http.StatusBadRequest && !agentMsgRetried && !progress.started && isUnsupportedAgentMessageError(failure.Message, errBody) {
 			if rewritten, changed := withoutCodexAgentMessages(body); changed {
 				body, agentMsgRetried = rewritten, true
@@ -693,11 +664,15 @@ func codexConversationKey(instructions string, input []any) string {
 
 var codexClientVersionRE = regexp.MustCompile(`\d+\.\d+\.\d+`)
 
-func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byte, cacheKey, turnKey, incomingTurnState string, client http.Header, forceRefresh bool) (*http.Response, error) {
-	tok, accountID, err := h.tm.Token(ctx, forceRefresh)
-	if err != nil {
-		return nil, err
+func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byte, cacheKey, turnKey, incomingTurnState string, client http.Header, c *Credentials) (*http.Response, error) {
+	if c == nil {
+		var err error
+		c, err = h.tm.credentials(ctx, false, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
+	tok, accountID := c.AccessToken, c.AccountID
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.CodexBaseURL+"/responses", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -772,6 +747,18 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 			}
 		}
 		progress.observe(e)
+		if e.Type == "response.cancelled" && !e.failed && ctx.Err() == nil {
+			// The upstream stopped of its own accord. A client interrupt has
+			// its own terminal on the downstream socket and never retries.
+			var meta provider.ResponseIdentity
+			_ = json.Unmarshal(e.Response, &meta)
+			tail.Observe(nil, meta)
+			if e.Sequence != nil {
+				tail.Next = max(tail.Next, *e.Sequence)
+			}
+			e.name = "response.failed"
+			e.data = string(tail.FailureEvent(cancelledReply(progress.started)))
+		}
 		if ended {
 			progress.writeUsageComment(w)
 		}
@@ -796,12 +783,20 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 	}
 }
 
+func cancelledReply(started bool) provider.StreamError {
+	return provider.StreamError{Code: "upstream_cancelled", Type: "api_error", Status: 502, Message: "ChatGPT cancelled the response before completion", NoRetry: started}
+}
+
 func (h *WorkerHandler) aggregateSSEToJSON(w http.ResponseWriter, resp *http.Response, onCompleted func([]byte), prepared ...*preparedResponses) {
 	ctx := context.Background()
 	if resp.Request != nil {
 		ctx = resp.Request.Context()
 	}
 	terminal := collectTerminal(ctx, resp.Body, w, prepared...)
+	if terminal.Type == "response.cancelled" && !terminal.failed && ctx.Err() == nil {
+		cancelledReply(w.Header().Get("X-Apiary-No-Retry") == "1").WriteHTTP(w)
+		return
+	}
 	if terminal.failed {
 		e := provider.DecodeStreamError([]byte(terminal.data))
 		headers := provider.WithWaitHeaders(resp.Header, e.RetryAfter, e.RetryAfterMs)

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,19 +62,21 @@ type qualityJob struct {
 	cancel  context.CancelFunc
 }
 type qualityService struct {
-	ctx      context.Context
-	store    *store.Store
-	dir      string
-	lock     func(string) func()
-	start    func(context.Context, string) (string, bool, error)
-	stop     func(context.Context, string)
-	load     *gateway.PodLoadTracker
-	mu       sync.Mutex
-	settings qualitySettings
-	jobs     map[string]*qualityJob
-	pending  []string
-	running  int
-	wg       sync.WaitGroup
+	ctx            context.Context
+	store          *store.Store
+	dir            string
+	lock           func(string) func()
+	start          func(context.Context, string) (string, bool, error)
+	stop           func(context.Context, string)
+	models         func(context.Context) []provider.ModelOption
+	load           *gateway.PodLoadTracker
+	mu             sync.Mutex
+	settings       qualitySettings
+	customSettings bool
+	jobs           map[string]*qualityJob
+	pending        []string
+	running        int
+	wg             sync.WaitGroup
 }
 
 func (q *qualityService) register(mux *http.ServeMux) error {
@@ -82,8 +86,11 @@ func (q *qualityService) register(mux *http.ServeMux) error {
 	if err != nil {
 		return err
 	}
-	if found && (json.Unmarshal([]byte(raw), &q.settings) != nil || !q.settings.valid()) {
-		return errors.New("invalid codex_quality settings")
+	if found {
+		if json.Unmarshal([]byte(raw), &q.settings) != nil || !q.settings.valid() {
+			return errors.New("invalid codex_quality settings")
+		}
+		q.customSettings = true
 	}
 	mux.HandleFunc("/api/v1/codex/quality", q.handle)
 	q.wg.Go(func() {
@@ -105,6 +112,102 @@ func (q *qualityService) config() qualitySettings {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.settings
+}
+
+var (
+	codexGPTVersionRe = regexp.MustCompile(`^gpt-(\d+)(?:\.(\d+))?(?:\b|[-.])`)
+	codexOVersionRe   = regexp.MustCompile(`^o(\d+)(?:\.(\d+))?(?:\b|[-.])`)
+)
+
+type codexModelRank struct {
+	tier     int
+	major    int
+	minor    int
+	flagship int
+}
+
+func rankCodexModel(id string) codexModelRank {
+	low := strings.ToLower(strings.TrimSpace(id))
+	flagship := 1
+	for _, kw := range []string{"mini", "nano", "spark", "review", "reserve"} {
+		if strings.Contains(low, kw) {
+			flagship = 0
+			break
+		}
+	}
+	if m := codexGPTVersionRe.FindStringSubmatch(low); m != nil {
+		maj, _ := strconv.Atoi(m[1])
+		min, _ := strconv.Atoi(m[2])
+		return codexModelRank{tier: 3, major: maj, minor: min, flagship: flagship}
+	}
+	if m := codexOVersionRe.FindStringSubmatch(low); m != nil {
+		maj, _ := strconv.Atoi(m[1])
+		min, _ := strconv.Atoi(m[2])
+		return codexModelRank{tier: 2, major: maj, minor: min, flagship: flagship}
+	}
+	if strings.HasPrefix(low, "gpt-") {
+		return codexModelRank{tier: 1, flagship: flagship}
+	}
+	return codexModelRank{tier: 0, flagship: flagship}
+}
+
+func compareCodexModelRank(a, b codexModelRank) int {
+	if a.tier != b.tier {
+		return b.tier - a.tier
+	}
+	if a.major != b.major {
+		return b.major - a.major
+	}
+	if a.minor != b.minor {
+		return b.minor - a.minor
+	}
+	if a.flagship != b.flagship {
+		return b.flagship - a.flagship
+	}
+	return 0
+}
+
+func normalizeQualityModels(raw []provider.ModelOption) []provider.ModelOption {
+	if len(raw) == 0 {
+		raw = provider.BuiltinModels(provider.ProviderCodex)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]provider.ModelOption, 0, len(raw))
+	for _, m := range raw {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[id] || !quality.ValidModel(id) {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = id
+		}
+		out = append(out, provider.ModelOption{ID: id, Name: name, Family: m.Family})
+	}
+	if len(out) == 0 {
+		return provider.BuiltinModels(provider.ProviderCodex)
+	}
+	slices.SortStableFunc(out, func(a, b provider.ModelOption) int {
+		return compareCodexModelRank(rankCodexModel(a.ID), rankCodexModel(b.ID))
+	})
+	return out
+}
+
+func pickLatestCodexModel(models []provider.ModelOption) string {
+	norm := normalizeQualityModels(models)
+	if len(norm) > 0 {
+		return norm[0].ID
+	}
+	return "gpt-5.4"
+}
+
+func (q *qualityService) availableModels(ctx context.Context) []provider.ModelOption {
+	var raw []provider.ModelOption
+	if q.models != nil {
+		raw = q.models(ctx)
+	}
+	return normalizeQualityModels(raw)
 }
 
 func (q *qualityService) enqueue(id string, p quality.Profile, source string) bool {
@@ -338,13 +441,27 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 			jobs[id] = *j
 		}
 		settings := q.settings
+		custom := q.customSettings
 		q.mu.Unlock()
+		models := q.availableModels(ctx)
+		defaultModel := pickLatestCodexModel(models)
+		if !custom && defaultModel != "" {
+			settings.Model = defaultModel
+		}
 		remaining, err := q.store.QualityBudget(ctx, time.Now(), settings.Daily)
 		if err != nil {
 			failed()
 			return
 		}
-		writeJSON(w, 200, map[string]any{"accounts": states, "jobs": jobs, "settings": settings, "remaining": remaining, "baselines": bases})
+		writeJSON(w, 200, map[string]any{
+			"accounts":      states,
+			"jobs":          jobs,
+			"settings":      settings,
+			"remaining":     remaining,
+			"baselines":     bases,
+			"models":        models,
+			"default_model": defaultModel,
+		})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -379,6 +496,7 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 		err := q.store.UpsertSetting(ctx, settingsKey, string(b), "admin")
 		if err == nil {
 			q.settings = req.Settings
+			q.customSettings = true
 			for id, j := range q.jobs {
 				if j.Source == "auto" {
 					q.cancelLocked(id)

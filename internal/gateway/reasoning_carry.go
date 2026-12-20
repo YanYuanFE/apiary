@@ -2,13 +2,13 @@ package gateway
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +44,7 @@ type reasoningEntry struct {
 // including later rounds and retries, within a bounded per-gateway cache.
 type reasoningCarry struct {
 	mu      sync.Mutex
+	seals   map[[32]byte]grokSealState
 	entries map[string]*reasoningEntry
 	order   []*reasoningEntry
 	used    int
@@ -60,6 +61,20 @@ func (s *reasoningCarry) prune(now time.Time) {
 		s.order[0] = nil
 		s.order = s.order[1:]
 	}
+}
+
+// Remove both lookup and budget references to the rejected ciphertext.
+func (s *reasoningCarry) revoke(ids map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.order = slices.DeleteFunc(s.order, func(e *reasoningEntry) bool {
+		if !ids[e.id] {
+			return false
+		}
+		delete(s.entries, e.id)
+		s.used -= e.size
+		return true
+	})
 }
 
 func (s *reasoningCarry) lookup(scope reasoningScope, id string) *reasoningEntry {
@@ -225,12 +240,10 @@ func (a *reasoningAttempt) restore(req *IRRequest) bool {
 	return len(a.replayed) != 0
 }
 
-// Codex already retries unreadable history inside its worker. For Grok,
-// retry only a clear, unbilled rejection of a request we added seals to.
-// Never touch a Responses client's own input or a stream in progress.
-func (a *reasoningAttempt) rejected(resp *http.Response) bool {
-	if a == nil || a.scope.provider != provider.ProviderGrok || len(a.replayed) == 0 ||
-		resp.StatusCode != http.StatusBadRequest || resp.Header.Get("X-Apiary-Usage") != "" ||
+// Inspect only a complete, unbilled client rejection. Restore the reader
+// even on errors so the ordinary forwarder can return the original body.
+func grokRejectedHTTP(resp *http.Response) bool {
+	if (resp.StatusCode != 400 && resp.StatusCode != 422) || workerNoRetry(resp.Header) ||
 		strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return false
 	}
@@ -241,16 +254,9 @@ func (a *reasoningAttempt) rejected(resp *http.Response) bool {
 		io.Closer
 	}{br, resp.Body}
 	raw, err := br.Peek(limit)
-	if err != io.EOF || !json.Valid(raw) || bytes.Contains(raw, []byte(`"usage"`)) ||
-		bytes.Contains(raw, []byte(`"output"`)) || !provider.RejectedHistory(provider.DecodeStreamError(raw)) {
+	if err != io.EOF || provider.ResponseStarted(raw) {
 		return false
 	}
-	// Re-encode the original request after invalidating just these entries.
-	// Their IDs still unwrap, so tool declarations and results stay paired.
-	a.store.mu.Lock()
-	defer a.store.mu.Unlock()
-	for id := range a.replayed {
-		delete(a.store.entries, id)
-	}
-	return true
+	e := provider.DecodeStreamError(raw)
+	return !e.NoRetry && provider.RejectedHistory(e)
 }

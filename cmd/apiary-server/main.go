@@ -632,8 +632,57 @@ func main() {
 	}
 	g := guard.New(initialGuardCfg)
 
+	listLiveCodexModels := func(ctx context.Context) []provider.ModelOption {
+		accs, err := st.ListHiveAccounts(ctx, provider.ProviderCodex)
+		if err != nil || len(accs) == 0 {
+			return provider.BuiltinModels(provider.ProviderCodex)
+		}
+		var live []provider.ModelOption
+		for _, a := range accs {
+			if a.Status != hive.StatusReady || !localWorkers.IsRunning(a.ID) {
+				continue
+			}
+			sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
+			mctx, mcancel := context.WithTimeout(ctx, 3*time.Second)
+			client, cerr := waitForWorkerUnixClientWithWait(mctx, sockPath, 3*time.Second, 500*time.Millisecond)
+			if cerr != nil {
+				mcancel()
+				continue
+			}
+			mreq, _ := http.NewRequestWithContext(mctx, http.MethodGet, "http://worker/_internal/models", nil)
+			mresp, merr := client.Do(mreq)
+			if merr != nil {
+				mcancel()
+				continue
+			}
+			var payload struct {
+				Models []provider.ModelOption `json:"models"`
+			}
+			decErr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&payload)
+			_ = mresp.Body.Close()
+			mcancel()
+			if decErr == nil && mresp.StatusCode == http.StatusOK && len(payload.Models) > 0 {
+				live = payload.Models
+				break
+			}
+		}
+		if len(live) == 0 {
+			live = provider.BuiltinModels(provider.ProviderCodex)
+		}
+		out := append([]provider.ModelOption(nil), live...)
+		for _, a := range accs {
+			for _, id := range a.AllowedModels {
+				id = strings.TrimSpace(id)
+				if id != "" && !strings.Contains(id, "*") {
+					out = append(out, provider.ModelOption{ID: id, Name: id, Family: provider.ModelPool(provider.ProviderCodex, id)})
+				}
+			}
+		}
+		return out
+	}
+
 	mux := http.NewServeMux()
-	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker}
+	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker, models: listLiveCodexModels}
 	if err := probes.register(mux); err != nil {
 		log.Fatal(err)
 	}
@@ -933,6 +982,12 @@ func main() {
 				seats = append(seats, seat)
 			}
 			return seats, nil
+		},
+		OnCodexSignInRejected: func(ctx context.Context, id, mark string) {
+			v := signInRejection{account: id, dir: filepath.Join(dataDir, "volumes", id), provider: provider.ProviderCodex, mark: mark}
+			if v.expire(ctx, st, cooldownTracker, "gateway", `{"reason":"upstream_401"}`) {
+				eventBus.Broadcast("refresh")
+			}
 		},
 		OnUpstreamStatusDetail: func(ctx context.Context, accountID, model string, statusCode int, errCode string, retryAfter time.Duration) {
 			resolvePool := func() string {
@@ -1724,9 +1779,7 @@ func main() {
 			defer uResp.Body.Close()
 			uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
 			if uResp.StatusCode != http.StatusOK {
-				if uResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(acc.Provider, uResp) {
-					cooldownTracker.ClearAccount(accountID)
-					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "usage_probe", `{"reason":"usage_401"}`)
+				if uResp.StatusCode == http.StatusUnauthorized && workerRejection(*acc, volDir, uResp.Header).expire(r.Context(), st, cooldownTracker, "usage_probe", `{"reason":"usage_401"}`) {
 					eventBus.Broadcast("refresh")
 				} else if uResp.StatusCode == http.StatusForbidden {
 					var errEnv struct {
@@ -1890,8 +1943,8 @@ func main() {
 				if msg == "" {
 					msg = strings.TrimSpace(string(tBody))
 				}
-				if tResp.StatusCode == http.StatusUnauthorized && !keepsSignIn(acc.Provider, tResp) {
-					_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "admin", `{"via":"test_401"}`)
+				if tResp.StatusCode == http.StatusUnauthorized {
+					workerRejection(*acc, resolveVolumeDir(*acc), tResp.Header).expire(r.Context(), st, cooldownTracker, "admin", `{"via":"test_401"}`)
 				} else if tResp.StatusCode == http.StatusForbidden {
 					if gateway.ClassifyForbidden("", msg, string(tBody)) == gateway.ForbiddenRestricted {
 						_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusBanned, "admin", `{"via":"test_403_restricted"}`)
@@ -2056,8 +2109,9 @@ func main() {
 			}
 			derr := json.NewDecoder(io.LimitReader(mresp.Body, 4<<20)).Decode(&parsed)
 			if mresp.StatusCode == http.StatusUnauthorized {
-				_ = st.TransitionHiveStatus(r.Context(), accountID, hive.StatusAuthExpired, "models_probe", `{"reason":"models_401"}`)
-				eventBus.Broadcast("refresh")
+				if workerRejection(*acc, resolveVolumeDir(*acc), mresp.Header).expire(r.Context(), st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
+					eventBus.Broadcast("refresh")
+				}
 				writeJSON(w, http.StatusUnauthorized, map[string]any{
 					"id":       accountID,
 					"provider": acc.Provider,
@@ -2672,7 +2726,7 @@ func main() {
 							return
 						}
 					}
-					if err := installCodex(r.Context(), accountID, volDir, creds, func() error { return atomicWrite(codexbridge.AuthFilePath(volDir), rawCreds) }); err != nil {
+					if err := installCodex(r.Context(), accountID, volDir, creds, func() error { return codexbridge.SaveCredentialJSON(volDir, rawCreds) }); err != nil {
 						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 						return
 					}

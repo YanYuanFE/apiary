@@ -185,6 +185,16 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","stat
 
 `},
 		{"charged-header", `{"error":{"code":"server_error","status":503}}`},
+		{"cancelled", `data: {"type":"response.cancelled","response":{"id":"r","status":"cancelled"}}
+
+`},
+		{"policy-long", `data: {"type":"response.failed","response":{"status":"failed"},"error":{"code":"cyber_policy","message":"` + strings.Repeat("private detail", 512) + `"}}` + "\n\n"},
+		{"policy-cyber", `data: {"type":"response.failed","response":{"error":{"code":"cyber_policy","message":"private detail","status":503}}}
+
+`},
+		{"policy-high-risk", `data: {"type":"error","error":{"type":"invalid_request_error","message":"The request was rejected because it was considered high risk"}}
+
+`},
 		{"policy-http", `{"error":{"type":"safety_violations","message":"Request blocked"}}`},
 		{"policy", `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"content_policy_violation","message":"Request blocked"}}}
 
@@ -221,7 +231,7 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","stat
 					} else {
 						w.Header().Set("Content-Type", "text/event-stream")
 					}
-					if id == "b" && tc.name == "blank" {
+					if id == "b" && (tc.name == "blank" || tc.name == "cancelled") {
 						fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"ok","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"from b"}]}]}}
 
 `)
@@ -239,17 +249,28 @@ data: {"type":"response.failed","response":{"error":{"code":"server_error","stat
 			gw.SeatsFunc = func(ctx context.Context) ([]scheduler.Seat, error) {
 				return []scheduler.Seat{{AccountID: "a", Provider: provider.ProviderCodex, Status: hive.StatusReady}, {AccountID: "b", Provider: provider.ProviderCodex, Status: hive.StatusReady}}, nil
 			}
+			var penalized bool
+			gw.OnUpstreamStatus = func(_ context.Context, _, _ string, status int) { penalized = status >= 400 }
 			r := parityPost(gw, key, "/v1/responses", `{"stream":true,"input":"hello","model":"gpt-5.4-mini"}`)
 			close(tried)
 			all := ""
 			for id := range tried {
 				all += id
 			}
-			if tc.name == "blank" {
+			if tc.name == "blank" || tc.name == "cancelled" {
 				if all != "ab" || r.Code != 200 || !strings.Contains(r.Body.String(), "from b") || strings.Contains(r.Body.String(), "retry a") {
 					t.Fatal(all, r.Code, r.Body.String())
 				}
 				return
+			}
+			if strings.HasPrefix(tc.name, "policy") {
+				events, err := gw.Store.ListGuardEvents(t.Context(), 10)
+				if err != nil || penalized || len(events) != 1 || events[0].Action != "UPSTREAM_REFUSAL" || events[0].AccountID != "a" || strings.Contains(fmt.Sprint(events), "private detail") {
+					t.Fatal(err, penalized, events, r.Body.String())
+				}
+				if tc.name == "policy-cyber" && (events[0].Rule != "cyber_policy" || !strings.Contains(r.Body.String(), "cyber_policy")) {
+					t.Fatal(events, r.Body.String())
+				}
 			}
 			if strings.HasPrefix(tc.name, "charged") && (all != "a" || r.Code != 503 || r.Header().Get("X-Apiary-No-Retry") != "") {
 				t.Fatal(all, r.Code, r.Header(), r.Body.String())
@@ -843,5 +864,20 @@ func TestTLSRecordErrorFailsOverWithoutRestingAccount(t *testing.T) {
 		if strings.HasPrefix(call, "acc-1:502") {
 			t.Fatalf("TLS record error must not rest acc-1, got status calls: %v", upstreamStatusCalls)
 		}
+	}
+}
+
+func TestWholePolicyRefusalCountsUsageDuringTranslation(t *testing.T) {
+	fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Apiary-Usage", "in=33,out=0,cc=0,cr=0")
+		io.WriteString(w, `{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}`)
+	})
+	gw, k, _ := parityGateway(t, provider.ProviderCodex, fwd)
+	rec := parityPost(gw, k, "/v1/chat/completions", `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`)
+	logs, _, err := gw.Store.QueryRequestLogs(t.Context(), store.RequestLogsFilter{})
+	if rec.Code != 400 || err != nil || len(logs) != 1 || logs[0].InputTokens != 33 || logs[0].ErrorCode != "content_filter" || len(gw.sessionAffinity) > 0 {
+		t.Fatal(rec.Code, rec.Body, logs, err)
 	}
 }

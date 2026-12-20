@@ -115,14 +115,14 @@ func WithCarriedWait(header http.Header, body []byte) http.Header {
 	}
 	for depth := 0; depth < 3 && obj != nil; depth++ {
 		capture(obj)
-		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
+		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
 			var next map[string]json.RawMessage
 			if json.Unmarshal(v, &next) == nil {
 				obj = next
 				continue
 			}
 		}
-		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
+		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
 			var next map[string]json.RawMessage
 			if json.Unmarshal(v, &next) == nil {
 				obj = next
@@ -198,12 +198,12 @@ func DecodeStreamError(data []byte) StreamError {
 				e.Status = n
 			}
 		}
-		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
+		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
 			obj = nil
 			_ = json.Unmarshal(v, &obj)
 			continue
 		}
-		if v := obj["error"]; len(v) > 0 && v[0] == '{' {
+		if v := obj["response"]; len(v) > 0 && v[0] == '{' {
 			obj = nil
 			_ = json.Unmarshal(v, &obj)
 			continue
@@ -211,6 +211,9 @@ func DecodeStreamError(data []byte) StreamError {
 		_ = json.Unmarshal(obj["resets_in_seconds"], &e.ResetsInSeconds)
 		_ = json.Unmarshal(obj["noRetry"], &e.NoRetry)
 		_ = json.Unmarshal(obj["code"], &e.Code)
+		if string(obj["code"]) == "100041" {
+			e.Code = "100041"
+		}
 		_ = json.Unmarshal(obj["type"], &e.Type)
 		_ = json.Unmarshal(obj["message"], &e.Message)
 		if e.Message == "" {
@@ -247,7 +250,13 @@ func DecodeStreamError(data []byte) StreamError {
 	case IsFlaggedInvalidPrompt(e.Code, e.Message):
 		e.Status = http.StatusBadRequest
 		e.Type = "invalid_request_error"
-	case IsPolicyError(e.Code) || IsPolicyError(e.Type):
+	case IsPolicyRefusal(e.Code, e.Type, e.Message):
+		if !IsPolicyError(e.Code) && !vendorPolicyCode(e.Code, e.Message) {
+			e.Code = "content_filter"
+			if IsPolicyError(e.Type) {
+				e.Code = e.Type
+			}
+		}
 		e.Status = http.StatusBadRequest
 	case e.Status == 0:
 		e.Status = StreamFailureStatus(e.Code, e.Message)
@@ -269,7 +278,23 @@ func DecodeStreamError(data []byte) StreamError {
 	return e
 }
 
+// ErrorWords is only for classification. A relay may append the whole
+// conversation to an error string. Preserve the original for the caller.
+func ErrorWords(msg string) string {
+	if !strings.ContainsAny(msg, "qQ") {
+		return msg
+	}
+	if at := echoedRequest.FindStringSubmatchIndex(msg); at != nil {
+		return msg[:at[2]]
+	}
+	return msg
+}
+
 var (
+	echoedRequest            = regexp.MustCompile(`(?i)(?:^|[^[:alnum:]]|\\[nrt])(request[ _]?(?:payload|body)(?:\\?")?(?:\s|\\[nrt])*[:=](?:\s|\\[nrt])*[\[{])`)
+	nimScreenedRE            = regexp.MustCompile(`(?i)^input rejected by content safety screening\.?$`)
+	senseTimeRE              = regexp.MustCompile(`(?i)\binappropriate input/output\b`)
+	policyCodeRE             = regexp.MustCompile(`^[a-z]+_policy$`)
 	safeguardsFlaggedRe      = regexp.MustCompile(`(?i)\bsafeguards flagged this message\b`)
 	anthropicAUPRe           = regexp.MustCompile(`(?i)anthropic\.com/legal/aup\b`)
 	anthropicRefusedRe       = regexp.MustCompile(`(?i)\b(?:this )?request was refused by anthropic(?:'s)?\b`)
@@ -280,36 +305,46 @@ var (
 // IsAnthropicSafeguards identifies Anthropic AUP/safeguards refusal messages so gateways
 // never retry or sweep remaining Claude accounts on the same rejected prompt (#10216).
 func IsAnthropicSafeguards(msg string) bool {
+	msg = ErrorWords(msg)
 	return safeguardsFlaggedRe.MatchString(msg) || anthropicAUPRe.MatchString(msg) || anthropicRefusedRe.MatchString(msg)
 }
 
 func IsAnthropicContentFilter(msg string) bool {
-	return anthropicContentFilterRe.MatchString(strings.TrimSpace(msg))
+	return anthropicContentFilterRe.MatchString(strings.TrimSpace(ErrorWords(msg)))
 }
 
 // IsFlaggedInvalidPrompt recognizes OpenAI/Codex invalid_prompt policy rejections without
 // rewriting the code away from "invalid_prompt" (#10412).
 func IsFlaggedInvalidPrompt(code, msg string) bool {
-	return strings.EqualFold(strings.TrimSpace(code), "invalid_prompt") && flaggedInvalidPromptRe.MatchString(msg)
+	return strings.EqualFold(strings.TrimSpace(code), "invalid_prompt") && flaggedInvalidPromptRe.MatchString(ErrorWords(msg))
 }
 
 // A policy rejection is final for this request, regardless of the envelope's status.
 func IsPolicyError(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "safeguards", "refusal", "content_filter",
+	code = strings.ToLower(strings.TrimSpace(code))
+	switch code {
+	case "safeguards", "refusal", "content_filter", "content-filter", "content_check_error",
+		"censorship_blocked", "sensitive", "data_inspection_failed", "datainspectionfailed",
+		"safety", "prohibited_content", "blocklist", "spii", "image_safety",
 		"content_policy_violation", "content_policy_rejected", "content_check_rejected",
 		"safety_violations", "safety_violation":
 		return true
 	}
-	return false
+	return policyCodeRE.MatchString(code) || strings.HasSuffix(code, "sensitivecontentdetected")
+}
+
+func vendorPolicyCode(code, msg string) bool {
+	msg = ErrorWords(msg)
+	return code == "1301" && strings.Contains(msg, "敏感") || code == "100041" && senseTimeRE.MatchString(msg)
 }
 
 // IsPolicyRefusal checks structured codes/types plus Anthropic safeguards/content-filter and
 // flagged invalid_prompt messages.
 func IsPolicyRefusal(code, typ, msg string) bool {
+	msg = ErrorWords(msg)
 	return IsPolicyError(code) || IsPolicyError(typ) ||
 		IsAnthropicSafeguards(msg) || IsAnthropicContentFilter(msg) ||
-		IsFlaggedInvalidPrompt(code, msg)
+		IsFlaggedInvalidPrompt(code, msg) || vendorPolicyCode(code, msg) || nimScreenedRE.MatchString(strings.TrimSpace(msg)) || strings.TrimSpace(msg) == "The request was rejected because it was considered high risk"
 }
 
 // IsFreeUsageExhausted identifies xAI/Grok's explicit free-tier rolling-window
@@ -339,6 +374,10 @@ func QuotaFailureStatus(code string) int {
 //   - rate limit / quota exhaustion -> 429
 //   - all other upstream stream failures -> 502
 func StreamFailureStatus(errCode, errMsg string) int {
+	errMsg = ErrorWords(errMsg)
+	if strings.Contains(strings.ToLower(errMsg), "signed genai history") {
+		return http.StatusBadGateway
+	}
 	if IsPolicyRefusal(errCode, "", errMsg) {
 		return http.StatusBadRequest
 	}
@@ -396,6 +435,7 @@ func ResponseErrorHeaders(h http.Header) map[string]string {
 // A provider can return a generic invalid_request_error and identify an
 // unreadable item only in the message. Keep the match local to that item.
 var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](content|summary|reasoning)` +
+	`|reasoning[ _]items[ _]with[ _]encrypted[ _]content[ _]are[ _]not[ _]supported` +
 	`|encrypted[ _]content.{0,80}could not be (verified|decrypted)` +
 	`|could not (verify|decrypt).{0,40}encrypted[ _]content` +
 	`|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)` +
@@ -408,7 +448,7 @@ func RejectedHistory(e StreamError) bool {
 		return false
 	}
 	return rejectedHistoryPattern.MatchString(e.Code) || rejectedHistoryPattern.MatchString(e.Type) ||
-		rejectedHistoryPattern.MatchString(e.Message)
+		rejectedHistoryPattern.MatchString(ErrorWords(e.Message))
 }
 
 // ResponseStarted checks both HTTP error envelopes and streamed Responses

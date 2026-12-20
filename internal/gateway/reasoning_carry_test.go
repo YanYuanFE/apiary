@@ -44,12 +44,13 @@ const sealedDone = `data: {"type":"response.completed","response":{"id":"resp_te
 
 `
 
-func TestReasoningCarryToolLoop(t *testing.T) {
+func singleWorkerForwarder(t *testing.T, handler http.HandlerFunc) Forwarder {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "apiary-carry-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := claudebridge.WorkerSocketPath(dir, "a")
 	if err = os.MkdirAll(filepath.Dir(sock), 0700); err != nil {
 		t.Fatal(err)
@@ -58,22 +59,32 @@ func TestReasoningCarryToolLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv := http.Server{Handler: handler}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	fwd, purge := NewManagedUnixWorkerForwarder(dir)
+	t.Cleanup(func() { purge("a") })
+	return fwd
+}
+
+func TestReasoningCarryToolLoop(t *testing.T) {
 	bodies := make(chan string, 4)
-	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		bodies <- string(b)
 		if strings.Contains(string(b), "opaque-a") && strings.Contains(string(b), "refuse") {
+			if strings.Contains(string(b), "refuse-sse") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"error","error":{"message":"Reasoning items with encrypted content are not supported"}}`+"\n\n")
+				return
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"message":"Could not decrypt the provided encrypted_content."}}`)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, sealedStream+sealedDone)
-	})}
-	go srv.Serve(ln)
-	defer srv.Close()
-	fwd, purge := NewManagedUnixWorkerForwarder(dir)
-	defer purge("a")
+	})
 	for p, model := range map[provider.ProviderName]string{provider.ProviderCodex: "gpt-5.4", provider.ProviderGrok: "grok-4.7"} {
 		gw, key, other := parityGateway(t, p, fwd)
 		for _, stream := range []bool{false, true} {
@@ -116,7 +127,11 @@ func TestReasoningCarryToolLoop(t *testing.T) {
 					t.Fatal(sent)
 				}
 				if p == provider.ProviderGrok {
-					_, refused := post(key, strings.Replace(next, `"B"`, `"refuse"`, 1))
+					marker := `"refuse"`
+					if stream {
+						marker = `"refuse-sse"`
+					}
+					_, refused := post(key, strings.Replace(next, `"B"`, marker, 1))
 					if !strings.Contains(refused, "opaque-a") || len(bodies) != 1 {
 						t.Fatal("expected exactly one retry", refused, len(bodies))
 					}
@@ -238,9 +253,8 @@ func TestReasoningCarryRetainsOrdinaryErrors(t *testing.T) {
 		{400, "", `{"error":{"message":"unknown tool"}}`},
 		{400, "", strings.Repeat(" ", 64<<10) + refused},
 	} {
-		a := &reasoningAttempt{store: &reasoningCarry{}, scope: reasoningScope{provider: provider.ProviderGrok}, replayed: map[string]bool{"key": true}}
 		resp := &http.Response{StatusCode: tc.status, Header: http.Header{"X-Apiary-Usage": {tc.usage}}, Body: io.NopCloser(strings.NewReader(tc.body))}
-		if a.rejected(resp) {
+		if grokRejectedHTTP(resp) {
 			t.Fatal("unexpected retry")
 		}
 		b, err := io.ReadAll(resp.Body)
@@ -328,5 +342,179 @@ func TestReasoningCarryRejectsReasoningText(t *testing.T) {
 		if err != nil || strings.Contains(string(got), "opaque-a") || strings.Contains(string(got), "not replayable") || strings.Count(string(got), "opaque-b") != 1 {
 			t.Errorf("%s: %s %v", p, got, err)
 		}
+	}
+}
+
+func TestGrokNativeSealedHistory(t *testing.T) {
+	const denied = `{"error":{"message":"Reasoning items with encrypted content are not supported"}}`
+	const ok = `{"id":"ok","status":"completed","output":[{"type":"reasoning","encrypted_content":"own"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]}]}`
+	const request = `{"model":"grok-4.7","store":false,"input":[{"type":"reasoning","encrypted_content":"own"},{"type":"reasoning","encrypted_content":"foreign"},{"type":"function_call","call_id":"call_x","name":"x","arguments":"{}","encrypted_content":"tool-seal"},{"type":"function_call_output","call_id":"call_x","output":"ok"},{"type":"message","role":"user","content":"continue","extension":9007199254740993}]}`
+	for _, stream := range []bool{false, true} {
+		bodies := make(chan string, 12)
+		fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			bodies <- string(b)
+			reject := strings.Contains(string(b), "foreign")
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if reject {
+					io.WriteString(w, `data: {"type":"response.failed","response":`+denied+"}\n\n")
+					return
+				}
+				io.WriteString(w, `data: {"type":"response.completed","response":`+ok+"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if reject {
+				w.WriteHeader(400)
+				io.WriteString(w, denied)
+				return
+			}
+			io.WriteString(w, ok)
+		})
+		gw, key, other := parityGateway(t, provider.ProviderGrok, fwd)
+		send := func(k, body string) []string {
+			rec := parityPost(gw, k, "/v1/responses", body)
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "reply") {
+				t.Fatal(rec.Code, rec.Body)
+			}
+			var sent []string
+			for len(bodies) > 0 {
+				sent = append(sent, <-bodies)
+			}
+			return sent
+		}
+		send(key, `{"model":"grok-4.7","store":false,"input":"hi"}`)
+		got := send(key, request)
+		if len(got) != 2 || !strings.Contains(got[0], "foreign") || !strings.Contains(got[1], `"own"`) || strings.Contains(got[1], "foreign") || strings.Contains(got[1], "tool-seal") || strings.Count(got[1], "call_x") != 2 || !strings.Contains(got[1], "9007199254740993") {
+			t.Fatal(stream, got)
+		}
+		if next := send(key, request); len(next) != 1 || next[0] != got[1] {
+			t.Fatal("refused seal replayed", next)
+		}
+		if next := send(other, request); len(next) != 2 || !strings.Contains(next[0], "foreign") || strings.Contains(next[1], `"own"`) {
+			t.Fatal("cross-key ownership", next)
+		}
+		if len(gw.history.byID) > 0 {
+			t.Fatal("cached store:false request")
+		}
+	}
+}
+
+func TestGrokSealedReplayProgress(t *testing.T) {
+	const input = `{"model":"grok-4.7","stream":true,"input":[{"type":"reasoning","encrypted_content":"secret"},{"role":"user","content":"q"}]}`
+	const failure = `data: {"type":"response.failed","response":{"error":{"code":"invalid_encrypted_content"}}}` + "\n\n"
+	for _, wire := range []string{
+		`data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n" + failure,
+		`data: {"type":"response.in_progress","response":{"usage":{"input_tokens":3}}}` + "\n\n" + failure,
+		`data: {"type":"response.failed","response":{"error":{"code":"cyber_policy","message":"invalid_encrypted_content"}}}` + "\n\n",
+		`data: {"type":"error","error":{"message":"invalid_encrypted_content","noRetry":true}}` + "\n\n",
+		`data: {"type":"error","error":{"code":"invalid_request_error","message":"bad request"}}` + "\n\n",
+	} {
+		sent := make(chan bool, 8)
+		fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			sent <- true
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, wire)
+		})
+		gw, key, _ := parityGateway(t, provider.ProviderGrok, fwd)
+		rec := parityPost(gw, key, "/v1/responses", input)
+		if len(sent) != 1 || len(gw.reasoningCarry.seals) != 0 {
+			t.Fatal(wire, rec.Code, rec.Body, len(sent))
+		}
+	}
+}
+
+func TestGrokSealedStages(t *testing.T) {
+	const body = `{"input":[{"type":"reasoning","encrypted_content":"known"},{"type":"reasoning","encrypted_content":"foreign"},{"type":"compaction","encrypted_content":"checkpoint"},{"role":"user","content":"keep"}]}`
+	for _, protected := range []bool{true, false} {
+		a := &reasoningAttempt{store: &reasoningCarry{}, scope: reasoningScope{provider: provider.ProviderGrok, account: "a"}}
+		a.noteGrokItem([]byte(`{"type":"reasoning","encrypted_content":"known"}`))
+		r := grokReplay{attempt: a, checkpoint: protected}
+		b, ok := r.next([]byte(body))
+		if !ok || strings.Contains(string(b), "foreign") || !strings.Contains(string(b), "known") {
+			t.Fatal(string(b))
+		}
+		b, ok = r.next(b)
+		if !ok || strings.Contains(string(b), "known") || !strings.Contains(string(b), "checkpoint") {
+			t.Fatal(string(b))
+		}
+		b, ok = r.next(b)
+		if ok == protected || strings.Contains(string(b), "checkpoint") != protected || !strings.Contains(string(b), "keep") {
+			t.Fatal(string(b))
+		}
+		if _, ok = r.next(b); ok {
+			t.Fatal("unbounded replay")
+		}
+		a.scope.account = "b"
+		if _, changed := (&grokReplay{attempt: a}).filter([]byte(body)); changed {
+			t.Fatal("account B inherited account A's refusal")
+		}
+	}
+}
+
+func TestGrokRejectsReplayAcrossAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		veto   bool
+	}{
+		{502, `{"error":{"code":"invalid_encrypted_content"},"usage":{"input_tokens":3}}`, false},
+		{502, `{"error":{"code":"invalid_encrypted_content"},"output_text":"started"}`, false},
+		{400, `{"error":{"code":"invalid_encrypted_content"}}`, true},
+		{200, `data: {"type":"error","error":{"code":"invalid_encrypted_content"}}` + "\n\n", true},
+	} {
+		calls := make(chan string, 10)
+		fwd := singleWorkerForwarder(t, func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			if tc.veto {
+				w.Header().Set("X-Should-Retry", "false")
+			}
+			if tc.status == 200 {
+				w.Header().Set("Content-Type", "text/event-stream")
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		})
+		gw, key, _ := parityGateway(t, provider.ProviderGrok, func(ctx context.Context, s scheduler.Seat, r *http.Request, b []byte, w http.ResponseWriter) (int, bool) {
+			calls <- s.AccountID
+			if s.AccountID != "a" {
+				return 500, false
+			}
+			return fwd(ctx, s, r, b, w)
+		})
+		seats, _ := gw.SeatsFunc(t.Context())
+		second := seats[0]
+		second.AccountID = "b"
+		gw.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) { return append(seats, second), nil }
+		rec := parityPost(gw, key, "/v1/responses", `{"model":"grok-4.7","input":[{"type":"reasoning","encrypted_content":"secret"},{"role":"user","content":"q"}]}`)
+		if len(calls) != 1 || <-calls != "a" || len(gw.reasoningCarry.seals) != 0 {
+			t.Fatal(tc, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestGrokSealOwnershipFromStream(t *testing.T) {
+	const nested = `{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: MESSAGE\nhi"},{"type":"encrypted_content","encrypted_content":"owned"}]}`
+	a := &reasoningAttempt{store: &reasoningCarry{}, scope: reasoningScope{provider: provider.ProviderGrok, account: "a"}}
+	w := &historyWriter{ResponseWriter: httptest.NewRecorder(), turn: &historyTurn{}, grok: a}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(200)
+	fmt.Fprintf(w, `data: {"type":"response.output_item.done","item":%s}`+"\n\n"+sealedDone, nested)
+	w.save(new(responseHistory))
+	b, ok := (&grokReplay{attempt: a}).next([]byte(`{"input":[` + nested + `,{"type":"reasoning","encrypted_content":"foreign"}]}`))
+	if !ok || !strings.Contains(string(b), "owned") || strings.Contains(string(b), "foreign") {
+		t.Fatal(string(b))
+	}
+}
+
+func TestGrokReplayPreservesLargeCode(t *testing.T) {
+	code := strings.Repeat("<&>", 1<<20)
+	body := []byte(`{"input":[{"type":"reasoning","encrypted_content":"bad"},{"role":"user","content":"` + code + `"}]}`)
+	a := &reasoningAttempt{store: &reasoningCarry{}, scope: reasoningScope{provider: provider.ProviderGrok, account: "a"}}
+	out, ok := (&grokReplay{attempt: a}).next(body)
+	if !ok || len(out) >= len(body) || !strings.Contains(string(out), code) {
+		t.Fatal(ok, len(body), len(out))
 	}
 }

@@ -686,7 +686,11 @@ export function App() {
   const [guardFilter, setGuardFilter] = useState<"ALL" | "L1" | "L2">("ALL");
   const [guardSearch, setGuardSearch] = useState("");
 
-  const quality = useCodexQuality(sessionState === "unlocked" && section === "hives",hives);
+  const quality = useCodexQuality(
+    sessionState === "unlocked" && section === "hives",
+    hives,
+    modelCatalog?.models?.codex,
+  );
   const refreshAll = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     setRefreshing(true);

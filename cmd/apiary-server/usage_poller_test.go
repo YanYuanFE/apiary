@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -9,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/identity"
 	"github.com/apiary-dev/apiary/internal/provider"
@@ -88,5 +92,59 @@ func TestExpiredAgyRecoveryAndSharedPool(t *testing.T) {
 	got, err := st.GetHiveAccount(ctx, a.ID)
 	if err != nil || !updated || got.Status != hive.StatusReady {
 		t.Fatal(updated, got, err)
+	}
+}
+
+func TestWorkerSignInVerdictRequiresCurrentCredential(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := store.HiveAccount{ID: "codex-usage", Provider: provider.ProviderCodex, Status: hive.StatusReady}
+	if err := st.CreateHiveAccount(ctx, a, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		io.WriteString(w, `{"error":{"code":"token_expired"}}`)
+	}))
+	defer upstream.Close()
+	read := func(token string) http.Header {
+		if err := codexbridge.SaveCredentials(dir, &codexbridge.Credentials{AccessToken: token}); err != nil {
+			t.Fatal(err)
+		}
+		worker := codexbridge.NewWorkerHandler(codexbridge.Config{VolumeDir: dir, HTTPClient: upstream.Client(), CodexBaseURL: upstream.URL})
+		defer worker.Close()
+		mux := http.NewServeMux()
+		worker.Register(mux)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/_internal/usage", nil))
+		if w.Code != 401 || w.Header().Get(codexbridge.SignInHeader) == "" {
+			t.Fatal(w.Code, w.Body)
+		}
+		return w.Header()
+	}
+	old, current := read("old"), read("current")
+	expire := func(h http.Header) bool {
+		return workerRejection(a, dir, h).expire(ctx, st, newAccountCooldownTracker(), "test", "{}")
+	}
+	if expire(nil) || expire(old) {
+		t.Fatal("expired new sign-in after stale or generic 401")
+	}
+	if got, err := st.GetHiveAccount(ctx, a.ID); err != nil || got.Status != hive.StatusReady {
+		t.Fatal(got, err)
+	}
+	if !expire(current) {
+		t.Fatal("ignored current rejection")
+	}
+	if got, err := st.GetHiveAccount(ctx, a.ID); err != nil || got.Status != hive.StatusAuthExpired {
+		t.Fatal(got, err)
 	}
 }

@@ -100,6 +100,10 @@ func (h *responseHistory) put(t *historyTurn, id string, output []byte) {
 		e.chunks = append(e.chunks, t.parent.chunks...)
 	}
 	fresh := joinItems(t.input, output)
+	if len(output) == 0 {
+		// The input may be a small view into a much larger request.
+		fresh = bytes.Clone(fresh)
+	}
 	if len(fresh) > 0 {
 		e.chunks = append(e.chunks, &historyChunk{items: fresh})
 	}
@@ -154,8 +158,8 @@ func (h *responseHistory) prepare(scope historyScope, body []byte, warmup bool) 
 }
 
 func (h *responseHistory) prepareReserved(scope historyScope, body []byte, warmup bool, hold *bodyReservation) ([]byte, *historyTurn, error) {
-	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil || q == nil {
+	q := objectView(body)
+	if q == nil {
 		return nil, nil, errors.New("expected Responses JSON object")
 	}
 	var prev string
@@ -265,6 +269,7 @@ func historyError(err error) (int, string) {
 type historyWriter struct {
 	http.ResponseWriter
 	turn            *historyTurn
+	grok            *reasoningAttempt
 	status          int
 	stream          bool
 	buf, data       bytes.Buffer
@@ -436,6 +441,17 @@ func (w *historyWriter) save(h *responseHistory) string {
 			// Its output already includes the kept messages and replaces the
 			// original history, including the input used to compact it.
 			w.turn = &historyTurn{scope: w.turn.scope}
+		}
+	}
+	if w.grok != nil {
+		for _, item := range w.items {
+			w.grok.noteGrokItem(item)
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(reply.Output, &items) == nil {
+			for _, item := range items {
+				w.grok.noteGrokItem(item)
+			}
 		}
 	}
 	h.put(w.turn, reply.ID, output)

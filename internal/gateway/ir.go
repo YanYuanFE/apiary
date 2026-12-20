@@ -57,7 +57,7 @@ type IRPart struct {
 // IRMessage is a single conversation turn in canonical form.
 type IRMessage struct {
 	sealed []json.RawMessage // Responses reasoning preceding this assistant turn
-	Role   string            // "user" | "assistant" | "tool"
+	Role   string            // user, assistant, tool, or an in-turn system/developer instruction
 	Parts  []IRPart
 }
 
@@ -113,6 +113,7 @@ type IRFormat struct {
 // IRRequest is the canonical representation shared across /v1/messages,
 // /v1/chat/completions, and /v1/responses (modeled after Magpie's gateway/ir.go).
 type IRRequest struct {
+	codexInstructions bool // Codex accepts instruction items in place
 	agyTools          bool
 	messagesThinking  bool // enabled or adaptive, even if the client supplied no effort
 	includeSealed     bool
@@ -186,6 +187,9 @@ func ParseIRRequest(proto provider.Protocol, body []byte) (*IRRequest, error) {
 
 // EncodeIRRequest serializes a canonical IRRequest into the target wire protocol.
 func EncodeIRRequest(proto provider.Protocol, req *IRRequest) ([]byte, error) {
+	if proto != provider.ProtocolResponses || !req.codexInstructions {
+		req = req.withTurnReminders(proto == provider.ProtocolMessages)
+	}
 	if req.ToolChoice.Mode == "required" && len(req.Tools) == 0 && !req.WebSearch {
 		return nil, fmt.Errorf("tool_choice requires a callable tool")
 	}
@@ -313,12 +317,28 @@ func parseMessagesRequest(body []byte) (*IRRequest, error) {
 		}
 	}
 
+	replied := false
 	for _, m := range raw.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "assistant" || role == "tool" {
+			replied = true
+		}
+		if (role == "system" || role == "developer") && !replied {
+			if txt := extractTextFromAny(m.Content); txt != "" {
+				if req.System != "" {
+					req.System += "\n\n"
+				}
+				req.System += txt
+			}
+			continue
+		}
 		if role == "" {
 			role = "user"
 		}
 		parts := parseAnthropicContent(m.Content)
+		replied = replied || slices.ContainsFunc(parts, func(p IRPart) bool {
+			return p.Kind == IRPartToolResult || p.Kind == IRPartToolCall || p.Kind == IRPartThinking
+		})
 		if len(parts) > 0 {
 			req.Messages = append(req.Messages, IRMessage{Role: role, Parts: parts})
 		}
@@ -679,12 +699,18 @@ func parseChatRequest(body []byte) (*IRRequest, error) {
 	}
 
 	var sysParts []string
+	replied := false
 	for _, m := range raw.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
+		replied = replied || role == "assistant" || role == "tool"
 		switch role {
 		case "system", "developer":
 			if txt := extractTextFromAny(m.Content); txt != "" {
-				sysParts = append(sysParts, txt)
+				if replied {
+					req.Messages = append(req.Messages, instructionTurn(role, txt))
+				} else {
+					sysParts = append(sysParts, txt)
+				}
 			}
 		case "tool":
 			req.Messages = append(req.Messages, IRMessage{
@@ -1091,13 +1117,29 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 		// parallel replies immediately after the assistant's calls.
 		var notices []IRMessage
 		flushNotices := func() { req.Messages = append(req.Messages, notices...); notices = nil }
-		inCalls, answered := false, false
+		inCalls, answered, replied := false, false, false
 		for _, item := range inp {
 			m, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
 			typ, _ := m["type"].(string)
+			role, _ := m["role"].(string)
+			role = strings.ToLower(strings.TrimSpace(role))
+			// Even a sealed reasoning item with no visible summary marks a reply.
+			replied = replied || role == "assistant" || typ == "reasoning" || strings.HasPrefix(typ, "function_call") || strings.HasPrefix(typ, "custom_tool_call") || strings.HasPrefix(typ, "tool_search")
+			if role == "system" || role == "developer" {
+				if txt := extractTextFromAny(m["content"]); txt != "" {
+					if !replied {
+						sysExtra = append(sysExtra, txt)
+					} else if inCalls {
+						notices = append(notices, instructionTurn(role, txt))
+					} else {
+						req.Messages = append(req.Messages, instructionTurn(role, txt))
+					}
+				}
+				continue
+			}
 			switch typ {
 			case "additional_tools":
 				continue
@@ -1217,14 +1259,6 @@ func parseResponsesRequest(body []byte) (*IRRequest, error) {
 					}
 				}
 			default:
-				role, _ := m["role"].(string)
-				role = strings.ToLower(strings.TrimSpace(role))
-				if role == "system" || role == "developer" {
-					if txt := extractTextFromAny(m["content"]); txt != "" {
-						sysExtra = append(sysExtra, txt)
-					}
-					continue
-				}
 				if role == "" {
 					role = "user"
 				}

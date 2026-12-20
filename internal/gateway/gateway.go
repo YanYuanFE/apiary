@@ -21,6 +21,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 	"github.com/apiary-dev/apiary/internal/store"
+	"github.com/google/uuid"
 )
 
 // Forwarder dispatches an authorized, guard-checked turn to the selected Hive Pod.
@@ -479,6 +480,7 @@ type Gateway struct {
 	ModelsFunc             func(ctx context.Context) ([]provider.ModelOption, error)
 	ModelsForGroupFunc     func(ctx context.Context, groupID string) ([]provider.ModelOption, error)
 	Forward                Forwarder
+	OnCodexSignInRejected  func(ctx context.Context, accountID, mark string)
 	OnPurgeAccount         func(accountID string)
 	LoadTracker            *PodLoadTracker
 	Traffic                *TrafficMeter
@@ -807,6 +809,21 @@ func (gw *Gateway) peekSessionAffinity(gatewayKeyID, affKey string) string {
 	return r.accountID
 }
 
+const affinityTTL = 30 * time.Minute
+
+// Only discard the failed attempt's soft binding. Another request may have
+// answered this session in the meantime, even on the same account.
+func (gw *Gateway) forgetUnanswered(key, account string, started time.Time) {
+	if key == "" {
+		return
+	}
+	gw.parkedMu.Lock()
+	defer gw.parkedMu.Unlock()
+	if old, ok := gw.sessionAffinity[key]; ok && old.accountID == account && !old.expiresAt.After(started.Add(affinityTTL)) {
+		delete(gw.sessionAffinity, key)
+	}
+}
+
 func (gw *Gateway) recordSessionAffinity(gatewayKeyID, affKey, accountID, model string) {
 	if affKey == "" || accountID == "" {
 		return
@@ -826,7 +843,7 @@ func (gw *Gateway) recordSessionAffinity(gatewayKeyID, affKey, accountID, model 
 		gatewayKeyID: gatewayKeyID,
 		accountID:    accountID,
 		model:        model,
-		expiresAt:    now.Add(30 * time.Minute),
+		expiresAt:    now.Add(affinityTTL),
 	}
 	gw.parkedMu.Unlock()
 }
@@ -1050,6 +1067,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		reqID = r.Header.Get("X-Oneapi-Request-Id")
 	}
 
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
 	// 1. Pre-flight L1 + L2 guard (Fail-Closed). Blocked requests return 400 immediately and NEVER retry/switch accounts.
 	if gw.Guard != nil {
 		dec := gw.Guard.Inspect(r.Context(), inspectable)
@@ -1426,6 +1446,10 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				turnCtx = context.WithValue(turnCtx, checkpointReaderKey{}, true)
 			}
 		}
+		var rejectedSignIn string
+		if seat.Provider == provider.ProviderCodex {
+			turnCtx = context.WithValue(turnCtx, codexRejectionKey{}, &rejectedSignIn)
+		}
 		turnCtx = gw.withReasoningCarry(turnCtx, seat, keyRec.ID, keyRec.BoundGroupID, affKey)
 		turnCtx = context.WithValue(turnCtx, retryHeadersKey{}, &retryHeaders)
 		turnCtx = withUsageCallback(turnCtx, func(inTok, outTok, ccTok, crTok int64) {
@@ -1458,8 +1482,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		turnStart := time.Now()
 		dst := w
 		var capture *historyWriter
-		if history != nil || watchCheckpoint {
-			capture = &historyWriter{ResponseWriter: w, turn: history, watchCheckpoint: watchCheckpoint}
+		var grok *reasoningAttempt
+		if seat.Provider == provider.ProviderGrok && r.URL.Path == "/v1/responses" {
+			grok, _ = turnCtx.Value(reasoningContextKey{}).(*reasoningAttempt)
+		}
+		if history != nil || watchCheckpoint || grok != nil {
+			capture = &historyWriter{ResponseWriter: w, turn: history, grok: grok, watchCheckpoint: watchCheckpoint}
 			if history == nil {
 				// store:false still needs the digest. An empty scope prevents
 				// retaining any conversation in the continuation cache.
@@ -1525,6 +1553,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		latencyMs := time.Since(turnStart).Milliseconds()
+		if provider.IsPolicyRefusal(turnErrCode, "", turnErrMsg) {
+			errCode, errMsg = turnErrCode, turnErrMsg
+		}
 		if turnErrCode != "" && (errCode == "" || errCode == http.StatusText(code)) {
 			errCode = turnErrCode
 		}
@@ -1534,14 +1565,16 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		// Match Magpie's Canceled semantics: client-initiated disconnects (499) keep status_code=499
 		// in request_logs but do not count as upstream failures in error-rate rollups.
 		isErr := (code >= 400 && code != 499) || errCode != ""
-		if capture != nil && terminal != "response.cancelled" && code != 499 && !isErr && !retryable && r.Context().Err() == nil {
+		cancelled := terminal == "response.cancelled" || code == 499 || r.Context().Err() != nil
+		answered := !cancelled && !retryable && !isErr && code >= 200 && code < 400
+		if capture != nil && answered {
 			if wake == nil || !wake.shared || capture.turn != nil && wake.mergeHistory(tr, capture.turn) {
 				digest := capture.save(&gw.history)
 				gw.recordCheckpoint(r.Context(), digest, seat)
 			}
 		}
 		ttftMs := tw.ttftMs
-		if isErr || code == 499 || terminal == "response.cancelled" {
+		if !answered {
 			ttftMs = 0
 		} else if ttftMs > 0 {
 			tokens, window := tw.decodeSample(turnOut, latencyMs)
@@ -1565,8 +1598,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 			gw.consumeToolBatch(keyRec.ID, consumed, wake.origin)
 		}
-		if !retryable && !isErr && code >= 200 && code < 400 && affKey != "" {
+		if answered && affKey != "" {
 			gw.recordSessionAffinity(keyRec.ID, affKey, seat.AccountID, meta.Model)
+		} else if !isToolWakeup && !strings.HasSuffix(r.URL.Path, "/responses/compact") && code != 499 && r.Context().Err() == nil &&
+			(terminal == "response.cancelled" || errCode == "upstream_cancelled" || (!retryable && tw.isSSE && isErr && tw.statusCode < 400)) {
+			gw.forgetUnanswered(affKey, seat.AccountID, turnStart)
 		}
 
 		if gw.Traffic != nil && (turnIn > 0 || turnOut > 0 || turnCC > 0 || turnCR > 0) {
@@ -1635,7 +1671,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			delete(busy529Seats, seat.AccountID)
-			if statusForPolicy >= 200 && statusForPolicy < 300 {
+			if answered {
 				gw.servedModel(seat, meta.Model)
 			}
 		}
@@ -1651,8 +1687,26 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		// The account callback applies pool-wide restrictions. Model overload
 		// was recorded above and must never also rest unrelated models.
-		if !isBusyRetryable && !unreadable && code != 499 && r.Context().Err() == nil && !provider.IsPolicyRefusal(errCode, "", errMsg) && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
-			if plainForbiddenAlike {
+		policyRefused := provider.IsPolicyRefusal(errCode, "", errMsg)
+		if policyRefused && gw.Store != nil {
+			// Keep audit metadata only. Never copy a prompt or a provider's error
+			// message (which can quote it) into guard_events.
+			rule := "content_filter"
+			if provider.IsPolicyError(errCode) && len(errCode) <= 64 {
+				rule = errCode
+			}
+			if provider.IsAnthropicSafeguards(errMsg) {
+				rule = "safeguards"
+			}
+			_ = gw.Store.RecordGuardEvent(acctCtx, store.GuardEvent{RequestID: reqID, AccountID: seat.AccountID, GatewayKeyID: keyRec.ID, Model: meta.Model, Layer: "L3", Action: "UPSTREAM_REFUSAL", Rule: rule, LatencyMs: latencyMs})
+		}
+		if !isBusyRetryable && !unreadable && !cancelled && !policyRefused && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
+			if seat.Provider == provider.ProviderCodex && statusForPolicy == http.StatusUnauthorized {
+				// A plain proxy 401 is not a statement about this credential.
+				if rejectedSignIn != "" && gw.OnCodexSignInRejected != nil {
+					gw.OnCodexSignInRejected(acctCtx, seat.AccountID, rejectedSignIn)
+				}
+			} else if plainForbiddenAlike {
 				if gw.OnUnforbid != nil {
 					for _, prevAccID := range plainForbiddenSeats {
 						gw.OnUnforbid(acctCtx, prevAccID, meta.Model)
@@ -1702,7 +1756,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			nextRel  func()
 			nextOK   bool
 		)
-		canFailover := (code != http.StatusBadRequest || unreadable) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
+		canFailover := !policyRefused && (code != http.StatusBadRequest || unreadable) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
 		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
 		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
 			if freshSeats, serr := gw.seatsForModel(r.Context(), meta.Model); serr == nil {
@@ -1910,6 +1964,10 @@ var proxyOverloadGuess = regexp.MustCompile(`(?i)\bthe origin(?: web)?(?: server
 // isPatienceBusyStatus matches Magpie vendorOverloaded (529, or 5xx explicitly reporting overload)
 // so dead worker sockets / bare 503 dial errors fail fast while upstream overload triggers patience retries.
 func isPatienceBusyStatus(status int, errCode, errMsg string) bool {
+	errMsg = provider.ErrorWords(errMsg)
+	if strings.Contains(strings.ToLower(errMsg), "signed genai history") {
+		return false
+	}
 	if provider.IsPolicyRefusal(errCode, "", errMsg) {
 		return false
 	}
@@ -2004,7 +2062,7 @@ var tlsRecordErrorRE = regexp.MustCompile(`bad record MAC|received record with v
 // TLS record decryption errors means an intermediate proxy mangled the stream before the
 // upstream read the request. Fail over to the next candidate without resting the account.
 func isTLSRecordError(status int, errMsg, raw string) bool {
-	return status == http.StatusBadGateway && (tlsRecordErrorRE.MatchString(errMsg) || tlsRecordErrorRE.MatchString(raw))
+	return status == http.StatusBadGateway && (tlsRecordErrorRE.MatchString(provider.ErrorWords(errMsg)) || tlsRecordErrorRE.MatchString(provider.ErrorWords(raw)))
 }
 
 func extractIncomingToolUseIDs(body []byte) []string {

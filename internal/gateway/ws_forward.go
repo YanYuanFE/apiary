@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -162,9 +163,15 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			postBody, warmupModel, isWarmup, err := buildHTTPBodyFromWSFrame(item.msg, queryModel)
+			postBody, warmupModel, isWarmup, err := buildReservedWSBody(item.msg, queryModel, current)
 			if err != nil {
-				if writeWSErr(http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error()) != nil {
+				status, code := 400, "invalid_request"
+				if err == errBodyBusy {
+					status, code = 503, "body_busy"
+				} else if err == errBodySize {
+					status, code = 413, "request_too_large"
+				}
+				if writeWSErr(status, historyErrorType(err), code, err.Error()) != nil {
 					return
 				}
 				continue
@@ -261,8 +268,7 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			turnReq.Header.Del("Sec-WebSocket-Version")
 			turnReq.Header.Del("Sec-WebSocket-Extensions")
 			turnReq.Header.Set("Content-Type", "application/json")
-			turnReq.Body = newBytesReadCloser(postBody, current)
-			turnReq.ContentLength = int64(len(postBody))
+			setSocketPostBody(turnReq, postBody, current)
 
 			active.begin(turnCancel)
 			bridge := &wsSSEBridgeWriter{
@@ -307,41 +313,43 @@ func (gw *Gateway) handleResponsesWS(w http.ResponseWriter, r *http.Request) {
 // buildHTTPBodyFromWSFrame converts a WebSocket `response.create` frame (top-level or nested
 // under `response`) into a canonical HTTP POST /v1/responses JSON payload with `stream: true`.
 func buildHTTPBodyFromWSFrame(raw []byte, fallbackModel string) ([]byte, string, bool, error) {
-	var env map[string]any
-	if err := decodeWire(raw, &env); err != nil || env == nil {
+	return buildReservedWSBody(raw, fallbackModel, nil)
+}
+
+func buildReservedWSBody(raw []byte, fallbackModel string, hold *bodyReservation) ([]byte, string, bool, error) {
+	payload := objectView(raw)
+	if payload == nil {
 		return nil, "", false, fmt.Errorf("response.create must be a JSON object")
 	}
-	typ, _ := env["type"].(string)
-	if typ != "response.create" {
+	var typ string
+	if json.Unmarshal(payload["type"], &typ) != nil || typ != "response.create" {
 		return nil, "", false, fmt.Errorf("unsupported WebSocket event type %q (expected response.create)", typ)
 	}
-
-	payload := env
-	if nested, ok := env["response"].(map[string]any); ok && nested != nil {
-		payload = nested
+	if nested := payload["response"]; len(nested) > 0 && nested[0] == '{' {
+		payload = objectView(nested)
 	} else {
 		delete(payload, "type")
 	}
-
-	m, _ := payload["model"].(string)
+	var m string
+	_ = json.Unmarshal(payload["model"], &m)
 	m = strings.TrimSpace(m)
 	if m == "" && fallbackModel != "" {
 		m = fallbackModel
-		payload["model"] = m
+		payload["model"], _ = json.Marshal(m)
 	}
+	warmup := string(payload["generate"]) == "false"
+	if !warmup {
+		delete(payload, "generate")
+		payload["stream"] = json.RawMessage("true")
+	}
+	out, err := payload.encodePOST(hold)
+	return out, m, warmup, err
+}
 
-	if gen, ok := payload["generate"].(bool); ok && !gen {
-		rawWarmup, _ := json.Marshal(payload)
-		return rawWarmup, m, true, nil
-	}
-	delete(payload, "generate")
-	payload["stream"] = true
-
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return nil, "", false, err
-	}
-	return b, m, false, nil
+func setSocketPostBody(req *http.Request, body []byte, hold *bodyReservation) {
+	req.Body = newBytesReadCloser(body, hold)
+	req.ContentLength = int64(len(body))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 }
 
 type bytesReadCloser struct {

@@ -73,7 +73,7 @@ func TestCodexUpstreamSocket(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
 		body := []byte(`{"stream":true,"model":"gpt-5","input":` + input + `}`)
-		resp, err := h.doUpstream(ctx, scope, body, session, session, "", nil, false)
+		resp, err := h.doUpstream(ctx, scope, body, session, session, "", nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,7 +144,7 @@ func testUpstream(t *testing.T, h *WorkerHandler, input string) (int, http.Heade
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	raw := []byte(`{"stream":true,"model":"gpt-5","input":` + input + `}`)
-	resp, err := h.doUpstream(ctx, "caller", raw, "chat", "chat", "", nil, false)
+	resp, err := h.doUpstream(ctx, "caller", raw, "chat", "chat", "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +497,7 @@ func TestSocketCancellationStopsFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 	h := socketWorker(t, srv)
-	resp, err := h.doUpstream(ctx, "one", []byte(`{"stream":true,"input":[]}`), "s", "s", "", nil, false)
+	resp, err := h.doUpstream(ctx, "one", []byte(`{"stream":true,"input":[]}`), "s", "s", "", nil, nil)
 	if resp != nil {
 		resp.Body.Close()
 		t.Fatal("unexpected response")

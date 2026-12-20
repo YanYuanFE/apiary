@@ -147,3 +147,61 @@ func messagesExchanges(turns []IRMessage, live bool) []IRMessage {
 	}
 	return out
 }
+
+func instructionTurn(role, text string) IRMessage {
+	return IRMessage{Role: role, Parts: []IRPart{{Kind: IRPartText, Text: text}}}
+}
+
+// Leading instructions have already joined System in the protocol reader.
+// Keep later reminders with this turn, after all sibling tool results and
+// before the next user text. Never rewrite the cached conversation prefix.
+func (r *IRRequest) withTurnReminders(messages bool) *IRRequest {
+	var out []IRMessage
+	var reminders []IRPart
+	flush := func() {
+		if len(reminders) == 0 {
+			return
+		}
+		// On Messages a result and a trailing reminder share a user turn.
+		if n := len(out); messages && n > 0 && (out[n-1].Role == "tool" || out[n-1].Role == "user") {
+			prev := &out[n-1]
+			prev.Parts = append(prev.Parts[:len(prev.Parts):len(prev.Parts)], reminders...)
+		} else {
+			out = append(out, IRMessage{Role: "user", Parts: reminders})
+		}
+		reminders = nil
+	}
+	for i, m := range r.Messages {
+		if m.Role == "system" || m.Role == "developer" {
+			if out == nil {
+				out = make([]IRMessage, i, len(r.Messages))
+				copy(out, r.Messages)
+			}
+			for _, p := range m.Parts {
+				if p.Kind == IRPartText && p.Text != "" {
+					reminders = append(reminders, IRPart{Kind: IRPartText, Text: "<system-reminder>\n" + p.Text + "\n</system-reminder>"})
+				}
+			}
+			continue
+		}
+		if out == nil {
+			continue
+		}
+		if len(reminders) > 0 && m.Role != "tool" {
+			if m.Role == "user" {
+				m.Parts = append(reminders, m.Parts...)
+				reminders = nil
+			} else {
+				flush()
+			}
+		}
+		out = append(out, m)
+	}
+	if out == nil {
+		return r
+	}
+	flush()
+	c := *r
+	c.Messages = out
+	return &c
+}

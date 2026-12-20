@@ -333,3 +333,65 @@ func TestSubscriptionRollbackAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestQualityModelsAndLatestDefault(t *testing.T) {
+	live := []provider.ModelOption{
+		{ID: "gpt-reserve", Name: "GPT-Reserve"},
+		{ID: "gpt-6-luna", Name: "GPT-6-Luna"},
+		{ID: "gpt-5.6-terra", Name: "GPT-5.6-Terra"},
+		{ID: "gpt-5.6-luna", Name: "GPT-5.6-Luna"},
+		{ID: "codex-auto-review", Name: "Codex Auto Review"},
+	}
+	if got := pickLatestCodexModel(live); got != "gpt-6-luna" {
+		t.Fatalf("pickLatestCodexModel(live)=%q, want gpt-6-luna", got)
+	}
+	if got := pickLatestCodexModel(provider.BuiltinModels(provider.ProviderCodex)); got != "gpt-5.4" {
+		t.Fatalf("pickLatestCodexModel(builtin)=%q, want gpt-5.4", got)
+	}
+	if got := pickLatestCodexModel([]provider.ModelOption{
+		{ID: "gpt-6.1-mini", Name: "GPT-6.1 Mini"},
+		{ID: "gpt-6.1-sol", Name: "GPT-6.1 Sol"},
+		{ID: "gpt-6-luna", Name: "GPT-6 Luna"},
+	}); got != "gpt-6.1-sol" {
+		t.Fatalf("pickLatestCodexModel(6.1)=%q, want gpt-6.1-sol", got)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "quality-models.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := &qualityService{
+		ctx:    ctx,
+		store:  db,
+		load:   gateway.NewPodLoadTracker(),
+		models: func(context.Context) []provider.ModelOption { return live },
+	}
+	mux := http.NewServeMux()
+	if err := svc.register(mux); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); svc.wg.Wait() }()
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/codex/quality", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var snap struct {
+		DefaultModel string                 `json:"default_model"`
+		Settings     qualitySettings        `json:"settings"`
+		Models       []provider.ModelOption `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.DefaultModel != "gpt-6-luna" || snap.Settings.Model != "gpt-6-luna" {
+		t.Fatalf("unexpected default/settings model: %+v", snap)
+	}
+	if len(snap.Models) != len(live) || snap.Models[0].ID != "gpt-6-luna" {
+		t.Fatalf("expected latest model first in sorted list, got %+v", snap.Models)
+	}
+}

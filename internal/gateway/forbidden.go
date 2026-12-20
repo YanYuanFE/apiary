@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 // ForbiddenClass classifies an upstream HTTP 403 response following Magpie's routing.go
@@ -25,7 +27,7 @@ const (
 )
 
 var (
-	forbiddenVerifyRe = regexp.MustCompile(`(?i)verify your account in your browser|verification required|please verify your account`)
+	forbiddenVerifyRe     = regexp.MustCompile(`(?i)verify your account in your browser|verification required|please verify your account`)
 	forbiddenRestrictedRe = regexp.MustCompile(`(?i)` +
 		`this service has been disabled in this account|` +
 		`disabled in this account for violation of terms of service|` +
@@ -51,7 +53,7 @@ func ClassifyForbidden(errCode, errMsg, rawBody string) ForbiddenClass {
 	case "agy_account_disabled", "agy_license_invalid", "agy_not_eligible", "deactivated_workspace":
 		return ForbiddenRestricted
 	}
-	combined := strings.TrimSpace(errMsg + " " + rawBody)
+	combined := strings.TrimSpace(provider.ErrorWords(errMsg) + " " + provider.ErrorWords(rawBody))
 	if combined == "" {
 		return ForbiddenPlain
 	}

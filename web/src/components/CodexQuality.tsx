@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Square,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import {
   CartesianGrid,
@@ -15,22 +26,39 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import { Input } from "./ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "./ui/select";
+import { Separator } from "./ui/separator";
+import { Switch } from "./ui/switch";
 
 type Account = {
   id: string;
   label: string;
+  email?: string;
   provider: string;
   status: string;
   group_id?: string;
+};
+type ModelOption = {
+  id: string;
+  name: string;
+  family?: string;
 };
 type Settings = {
   auto: boolean;
@@ -69,6 +97,8 @@ type Snapshot = {
   accounts: Record<string, Summary>;
   jobs: Record<string, Job>;
   remaining: number;
+  models?: ModelOption[];
+  default_model?: string;
   baselines: (Profile & {
     id: number;
     account_id: string;
@@ -109,12 +139,20 @@ type Run = Profile & {
   };
 };
 
+type ConfirmState = {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  variant?: "default" | "destructive";
+  onConfirm: () => Promise<void>;
+};
+
 const endpoint = "/api/v1/codex/quality";
 const modes: Record<string, string> = {
   quick: "快检 · 4 题",
   full: "完整 · 12 题",
   deep: "深测 · 36 题",
-  fingerprint: "Dubias · 3 次",
+  fingerprint: "Dubias 指纹",
 };
 const labels: Record<string, string> = {
   unknown: "未检测",
@@ -124,7 +162,7 @@ const labels: Record<string, string> = {
   recovering: "恢复观察",
   uncalibrated: "待校准",
   no_control: "缺少健康对照",
-  different_profile: "与暂停时设置不同",
+  different_profile: "与暂停时配置不同",
   invalid: "检测失败",
   auxiliary: "辅助参考",
   no_submission: "未提交",
@@ -140,9 +178,7 @@ const domains: Record<string, string> = {
   instruction: "指令",
   tool_use: "工具",
 };
-const muted = "text-[var(--muted-foreground)]";
-const field =
-  "rounded-md border border-[var(--input)] bg-white px-2 py-1.5 text-[13px]";
+
 const date = (s?: string) =>
   s
     ? new Date(s).toLocaleString("zh-CN", {
@@ -156,10 +192,31 @@ const points = (v?: number | null) => (v == null ? "—" : v.toFixed(1));
 const profile = (p: Profile) => [p.bank, p.model, p.effort, p.mode].join("/");
 const held = (s?: Summary) =>
   s?.status === "degraded" || s?.status === "recovering";
-function status(s?: Summary) {
+const accountName = (a?: Account, fallback = "") =>
+  a?.email?.trim() || a?.label?.trim() || a?.id || fallback;
+
+function statusLabel(s?: Summary) {
   if (s?.status === "unknown" && s.score != null) return "待校准";
-  return labels[s?.status || "unknown"];
+  return labels[s?.status || "unknown"] || s?.status || "未检测";
 }
+
+function statusVariant(
+  st?: string,
+): "success" | "warning" | "danger" | "neutral" {
+  switch (st) {
+    case "healthy":
+      return "success";
+    case "suspect":
+    case "recovering":
+      return "warning";
+    case "degraded":
+    case "invalid":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}
+
 function ObservationLine({ item }: { item: Observation }) {
   return (
     <span className="break-all">
@@ -168,7 +225,11 @@ function ObservationLine({ item }: { item: Observation }) {
   );
 }
 
-export function useCodexQuality(active: boolean, hives: Account[]) {
+export function useCodexQuality(
+  active: boolean,
+  hives: Account[],
+  fallbackModels?: ModelOption[],
+) {
   const [data, setData] = useState<Snapshot>();
   const [target, setTarget] = useState<string | null>(null);
   const [error, setError] = useState(false);
@@ -178,7 +239,7 @@ export function useCodexQuality(active: boolean, hives: Account[]) {
     try {
       const res = await fetch(endpoint, { cache: "no-store" });
       if (!res.ok) throw Error();
-      const value = await res.json();
+      const value = (await res.json()) as Snapshot;
       if (n === seq.current) {
         setData(value);
         setError(false);
@@ -201,7 +262,9 @@ export function useCodexQuality(active: boolean, hives: Account[]) {
       clearInterval(timer);
     };
   }, [active, busy, reload]);
+
   const accounts = hives.filter((h) => h.provider === "codex");
+
   return {
     button: accounts.length > 0 && (
       <Button variant="outline" size="sm" onClick={() => setTarget("")}>
@@ -217,8 +280,8 @@ export function useCodexQuality(active: boolean, hives: Account[]) {
         : s?.status === "suspect"
           ? "text-amber-700"
           : s?.status === "healthy"
-            ? "text-teal-700"
-            : muted;
+            ? "text-emerald-700"
+            : "text-[var(--muted-foreground)]";
       return (
         <button
           type="button"
@@ -231,13 +294,15 @@ export function useCodexQuality(active: boolean, hives: Account[]) {
               ? j.total
                 ? `检测中 ${j.done}/${j.total}`
                 : "排队中"
-              : `质量 · ${status(s)}${s?.score != null ? " · " + points(s.score) : ""}`}
+              : `质量 · ${statusLabel(s)}${s?.score != null ? " · " + points(s.score) : ""}`}
           {!!s?.mismatches && (
             <span className="ml-1 text-amber-700">模型偏差 {s.mismatches}</span>
           )}
           {held(s) && data?.settings.auto_pause && " · 已停调"}
           {s?.checked && (
-            <span className={`ml-2 ${muted}`}>{date(s.checked)}</span>
+            <span className="ml-2 text-[var(--muted-foreground)]">
+              {date(s.checked)}
+            </span>
           )}
         </button>
       );
@@ -247,25 +312,38 @@ export function useCodexQuality(active: boolean, hives: Account[]) {
         open={target !== null}
         onOpenChange={(v) => !v && setTarget(null)}
       >
-        <DialogContent className="max-w-5xl gap-3">
+        <DialogContent className="max-w-5xl gap-4">
           <DialogHeader>
-            <DialogTitle>Codex 账号质量</DialogTitle>
+            <DialogTitle className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[var(--accent)]" />
+              Codex 账号质量检测
+            </DialogTitle>
             <DialogDescription>
-              检测消耗所选账号的订阅额度。质量状态覆盖账号下的全部模型，独立于授权与配额。
+              从当前可用 Codex 模型拉取列表进行检测；质量状态覆盖账号全部模型。
             </DialogDescription>
           </DialogHeader>
           {error ? (
-            <Button onClick={reload}>读取失败，重试</Button>
+            <div className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-4">
+              <span className="text-sm text-[var(--muted-foreground)]">
+                读取质量数据失败
+              </span>
+              <Button size="sm" variant="outline" onClick={reload}>
+                重试
+              </Button>
+            </div>
           ) : data && target !== null ? (
             <Panel
               key={target}
               initial={target}
               data={data}
               accounts={accounts}
+              fallbackModels={fallbackModels}
               reload={reload}
             />
           ) : (
-            <p>正在读取…</p>
+            <p className="py-6 text-center text-sm text-[var(--muted-foreground)]">
+              正在读取质量数据…
+            </p>
           )}
         </DialogContent>
       </Dialog>
@@ -277,27 +355,71 @@ function Panel({
   initial,
   accounts,
   data,
+  fallbackModels,
   reload,
 }: {
   initial: string;
   accounts: Account[];
   data: Snapshot;
+  fallbackModels?: ModelOption[];
   reload: () => Promise<void>;
 }) {
-  const [selected, setSelected] = useState(initial ? [initial] : []),
-    [focus, setFocus] = useState(initial || accounts[0]?.id || "");
-  const [mode, setMode] = useState("quick"),
-    [cfg, setCfg] = useState(data.settings),
-    [saving, setSaving] = useState(false);
-  const [history, setHistory] = useState<{ id: string; runs: Run[] }>(),
-    [chosen, setChosen] = useState<number>();
+  const models = useMemo<ModelOption[]>(() => {
+    const raw =
+      data.models && data.models.length > 0
+        ? data.models
+        : fallbackModels && fallbackModels.length > 0
+          ? fallbackModels
+          : [{ id: data.settings.model || "gpt-5.4", name: data.settings.model || "gpt-5.4" }];
+    const seen = new Set<string>();
+    const list: ModelOption[] = [];
+    for (const m of raw) {
+      if (!m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      list.push(m);
+    }
+    return list;
+  }, [data.models, fallbackModels, data.settings.model]);
+
+  const latestModel = useMemo(() => {
+    if (data.default_model && models.some((m) => m.id === data.default_model)) {
+      return data.default_model;
+    }
+    return models[0]?.id || data.settings.model || "gpt-5.4";
+  }, [data.default_model, data.settings.model, models]);
+
+  const initialModel = useMemo(() => {
+    if (data.settings.model && models.some((m) => m.id === data.settings.model)) {
+      return data.settings.model;
+    }
+    return latestModel;
+  }, [data.settings.model, latestModel, models]);
+
+  const [selected, setSelected] = useState<string[]>(initial ? [initial] : []);
+  const [focus, setFocus] = useState(initial || accounts[0]?.id || "");
+  const [model, setModel] = useState(initialModel);
+  const [mode, setMode] = useState("quick");
+  const [saving, setSaving] = useState(false);
+  const [history, setHistory] = useState<{ id: string; runs: Run[] }>();
+  const [chosen, setChosen] = useState<number>();
   const [historyError, setHistoryError] = useState(false);
-  const state = data.accounts[focus],
-    job = data.jobs[focus];
+  const [openSamples, setOpenSamples] = useState<Record<string, boolean>>({});
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+
+  useEffect(() => {
+    if (!models.some((m) => m.id === model)) {
+      setModel(latestModel);
+    }
+  }, [models, model, latestModel]);
+
+  const effort = data.settings.effort || "high";
+  const state = data.accounts[focus];
+  const job = data.jobs[focus];
   const runs = history?.id === focus ? history.runs : [];
   const current = runs.find((r) => r.id === chosen) ?? runs[0];
   const ids = accounts.filter((a) => selected.includes(a.id)).map((a) => a.id);
   const group = accounts.find((a) => a.id === focus)?.group_id ?? "";
+
   useEffect(() => {
     let live = true;
     if (!focus) return;
@@ -310,7 +432,7 @@ function Panel({
         return res.json();
       })
       .then((result) => {
-        if (live) setHistory({ id: focus, runs: result.runs });
+        if (live) setHistory({ id: focus, runs: result.runs ?? [] });
       })
       .catch(() => {
         if (live) setHistoryError(true);
@@ -319,217 +441,283 @@ function Panel({
       live = false;
     };
   }, [focus, !!job, state?.latest]);
-  async function action(name: string, body: object = {}) {
-    setSaving(true);
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: name, account_id: focus, ...body }),
-      });
-      const result = await resp.json();
-      if (!resp.ok) throw Error(result.error);
-      if (name === "run") {
-        setChosen(undefined);
-        toast.success(
-          `已安排 ${result.queued.length} 个账号${result.skipped.length ? "，跳过 " + result.skipped.join("、") + "（不可用、模型未授权或已有任务）" : ""}`,
-        );
-      } else
-        toast.success(
-          (
-            {
-              baseline: "已更新该组同配置基线",
-              clear: "已清除质量状态，保留检测历史",
-              cancel: "已取消",
-              settings: "巡检设置已保存",
-            } as Record<string, string>
-          )[name],
-        );
-      await reload();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "操作失败");
-    } finally {
-      setSaving(false);
-    }
-  }
+
+  const action = useCallback(
+    async (name: string, body: object = {}) => {
+      setSaving(true);
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: name, account_id: focus, ...body }),
+        });
+        const result = await resp.json();
+        if (!resp.ok) throw Error(result.error);
+        if (name === "run") {
+          setChosen(undefined);
+          toast.success(
+            `已安排 ${result.queued.length} 个账号${result.skipped.length ? "，跳过 " + result.skipped.join("、") + "（不可用、模型未授权或已有任务）" : ""}`,
+          );
+        } else {
+          toast.success(
+            (
+              {
+                baseline: "已更新该组同配置基线",
+                clear: "已清除质量状态，保留检测历史",
+                cancel: "已取消检测任务",
+                settings: "自动巡检设置已更新",
+              } as Record<string, string>
+            )[name],
+          );
+        }
+        await reload();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "操作失败");
+      } finally {
+        setSaving(false);
+      }
+    },
+    [focus, reload],
+  );
+
+  const saveToggle = useCallback(
+    async (patch: Partial<Settings>) => {
+      const next: Settings = {
+        ...data.settings,
+        model: patch.model ?? model,
+        effort,
+        hours: data.settings.hours || 24,
+        recovery_hours: data.settings.recovery_hours || 6,
+        daily: data.settings.daily || 8,
+        ...patch,
+      };
+      await action("settings", { settings: next });
+    },
+    [action, data.settings, effort, model],
+  );
+
   const baseline = data.baselines.find(
     (b) =>
       b.group_id === group &&
       b.mode === mode &&
-      b.model === cfg.model &&
-      b.effort === cfg.effort,
+      b.model === model &&
+      b.effort === effort,
   );
+
+  const allChecked: boolean | "indeterminate" =
+    ids.length === 0
+      ? false
+      : ids.length === accounts.length
+        ? true
+        : "indeterminate";
+
   return (
     <div className="space-y-4 text-[13px]">
-      <div className="flex flex-wrap items-center gap-2">
-        <Input
-          className="w-40"
-          aria-label="检测模型"
-          value={cfg.model}
-          onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
-        />
-        <select
-          className={field}
-          aria-label="推理强度"
-          value={cfg.effort}
-          onChange={(e) => setCfg({ ...cfg, effort: e.target.value })}
-        >
-          {["low", "medium", "high", "xhigh"].map((k) => (
-            <option key={k}>{k}</option>
-          ))}
-        </select>
-        <select
-          className={field}
-          aria-label="检测模式"
-          value={mode}
-          onChange={(e) => setMode(e.target.value)}
-        >
-          {Object.entries(modes).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
-          ))}
-        </select>
+      {/* Primary minimal controls */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="w-60">
+          <Select value={model} onValueChange={setModel}>
+            <SelectTrigger aria-label="检测模型">
+              <SelectValue placeholder="选择检测模型" />
+            </SelectTrigger>
+            <SelectContent>
+              {models.map((m) => (
+                <SelectItem key={m.id} value={m.id}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{m.name}</span>
+                    {m.id === latestModel && (
+                      <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--accent-foreground)]">
+                        最新
+                      </span>
+                    )}
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="w-40">
+          <Select value={mode} onValueChange={setMode}>
+            <SelectTrigger aria-label="检测模式">
+              <SelectValue placeholder="检测模式" />
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(modes).map(([k, v]) => (
+                <SelectItem key={k} value={k}>
+                  {v}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
         <Button
           className="ml-auto"
           size="sm"
           disabled={saving || !ids.length}
           onClick={() =>
-            action("run", {
+            void action("run", {
               accounts: ids,
               mode,
-              model: cfg.model,
-              effort: cfg.effort,
+              model,
+              effort,
             })
           }
         >
-          检测选中账号 ({ids.length})
+          <Play className="h-3.5 w-3.5" />
+          开始检测 ({ids.length})
         </Button>
       </div>
-      <p className={muted}>
-        {mode === "fingerprint"
-          ? "首次下载约 7.5 MB 公共参考库，在本地进行指纹匹配。结果仅供参考。"
-          : `每题可能请求多轮，最多同时检测 2 个账号。当前查看账号所在组${baseline ? "基线 " + points(baseline.score) + " 分 · " + baseline.account_id : "暂无同配置基线，仅记录得分"}。`}
-      </p>
-      <details className="rounded-lg border border-[var(--border)] px-3 py-2">
-        <summary className="cursor-pointer font-medium">
-          自动巡检{data.settings.auto ? "已开启" : "已关闭"} · 自动停调
-          {data.settings.auto_pause ? "已开启" : "已关闭"} · 今日剩余{" "}
-          {data.remaining} 次
-        </summary>
-        <div className="mt-3 flex flex-wrap items-center gap-4">
-          <label>
-            <input
-              type="checkbox"
-              checked={cfg.auto}
-              onChange={(e) => setCfg({ ...cfg, auto: e.target.checked })}
-            />{" "}
-            定期巡检全部可用账号
+
+      {/* Minimal instant-save automation bar */}
+      <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-5">
+          <label className="flex cursor-pointer items-center gap-2 select-none">
+            <Switch
+              checked={data.settings.auto}
+              disabled={saving}
+              onCheckedChange={(checked) => void saveToggle({ auto: checked })}
+              aria-label="自动巡检"
+            />
+            <span className="font-medium text-[var(--foreground)]">
+              自动巡检
+            </span>
           </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={cfg.auto_pause}
-              onChange={(e) => setCfg({ ...cfg, auto_pause: e.target.checked })}
-            />{" "}
-            疑似账号降优先级，确认后暂停新请求
-          </label>
-          {(["hours", "recovery_hours", "daily"] as const).map((k) => (
-            <label key={k}>
-              {
-                {
-                  hours: "间隔（小时）",
-                  recovery_hours: "复查（小时）",
-                  daily: "每日次数（UTC）",
-                }[k]
+
+          <label className="flex cursor-pointer items-center gap-2 select-none">
+            <Switch
+              checked={data.settings.auto_pause}
+              disabled={saving}
+              onCheckedChange={(checked) =>
+                void saveToggle({ auto_pause: checked })
               }
-              <input
-                className={field + " ml-1 w-20"}
-                type="number"
-                min="1"
-                max={k === "daily" ? 1000 : 168}
-                value={cfg[k]}
-                onChange={(e) =>
-                  setCfg({ ...cfg, [k]: Number(e.target.value) })
-                }
-              />
-            </label>
-          ))}
-          <Button
-            size="sm"
-            disabled={saving}
-            onClick={() => action("settings", { settings: cfg })}
-          >
-            保存巡检设置
-          </Button>
+              aria-label="降智自动停调"
+            />
+            <span className="font-medium text-[var(--foreground)]">
+              降智自动停调
+            </span>
+          </label>
         </div>
-        <p className={muted + " mt-2"}>
-          巡检使用 {cfg.model} · {cfg.effort}。低于基线 85%
-          时复查完整题库。连续两次完整检测低于
-          65%，且同组近期健康对照占多数才确认。连续两次同配置完整检测达到 85%
-          后恢复。关闭自动巡检后需手动复查。
-        </p>
-      </details>
-      <div className="grid gap-4 md:grid-cols-[215px_minmax(0,1fr)]">
-        <div className="max-h-96 overflow-auto rounded-lg border border-[var(--border)] md:max-h-[55vh]">
-          <label className="sticky top-0 flex items-center gap-2 bg-[var(--muted)] p-2.5 font-medium">
-            <input
-              type="checkbox"
-              checked={ids.length === accounts.length && ids.length > 0}
-              onChange={(e) =>
-                setSelected(e.target.checked ? accounts.map((a) => a.id) : [])
+
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
+          {data.settings.auto && data.settings.model !== model && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-xs text-[var(--accent)]"
+              disabled={saving}
+              onClick={() => void saveToggle({ model })}
+            >
+              <Sparkles className="h-3 w-3" />
+              巡检切换至 {model}
+            </Button>
+          )}
+          <span className="tabular-nums">
+            {mode === "fingerprint"
+              ? "指纹仅供参考"
+              : baseline
+                ? `组基线 ${points(baseline.score)} 分`
+                : "暂无同配置基线"}
+          </span>
+          <span>·</span>
+          <span className="tabular-nums">今日剩余 {data.remaining} 次</span>
+        </div>
+      </div>
+
+      {/* Main split workspace */}
+      <div className="grid gap-4 md:grid-cols-[230px_minmax(0,1fr)]">
+        {/* Account selector */}
+        <div className="max-h-96 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--card)] md:max-h-[54vh]">
+          <div className="sticky top-0 z-10 flex items-center gap-2.5 border-b border-[var(--border)] bg-[var(--muted)]/85 px-3 py-2.5 backdrop-blur-xs">
+            <Checkbox
+              checked={allChecked}
+              aria-label="全选 Codex 账号"
+              onCheckedChange={(checked) =>
+                setSelected(checked ? accounts.map((a) => a.id) : [])
               }
             />
-            全选 Codex ({accounts.length})
-          </label>
-          {accounts.map((a) => (
-            <div
-              key={a.id}
-              className={`flex items-center gap-2 px-2.5 py-2 ${focus === a.id ? "bg-blue-50" : "hover:bg-slate-50"}`}
-            >
-              <input
-                type="checkbox"
-                aria-label={"选择 " + a.id}
-                checked={ids.includes(a.id)}
-                onChange={(e) =>
-                  setSelected(
-                    e.target.checked
-                      ? [...ids, a.id]
-                      : ids.filter((k) => k !== a.id),
-                  )
-                }
-              />
-              <button
-                className="min-w-0 flex-1 text-left"
-                onClick={() => {
-                  setFocus(a.id);
-                  setChosen(undefined);
-                }}
-              >
-                <div className="truncate font-medium">{a.label || a.id}</div>
-                <div className={muted + " text-xs"}>
-                  {data.jobs[a.id]
-                    ? "检测中"
-                    : status(data.accounts[a.id]) +
-                      " · " +
-                      points(data.accounts[a.id]?.score)}
-                  {a.status !== "READY" && " · " + a.status}
+            <span className="text-xs font-semibold text-[var(--foreground)]">
+              Codex 账号 ({accounts.length})
+            </span>
+          </div>
+          <div className="divide-y divide-[var(--border)]/60">
+            {accounts.map((a) => {
+              const s = data.accounts[a.id];
+              const j = data.jobs[a.id];
+              const isFocused = focus === a.id;
+              return (
+                <div
+                  key={a.id}
+                  className={`flex items-center gap-2.5 px-3 py-2 transition-colors ${
+                    isFocused
+                      ? "bg-[var(--accent-soft)]"
+                      : "hover:bg-[var(--muted)]/50"
+                  }`}
+                >
+                  <Checkbox
+                    aria-label={"选择 " + a.id}
+                    checked={ids.includes(a.id)}
+                    onCheckedChange={(checked) =>
+                      setSelected(
+                        checked
+                          ? [...ids, a.id]
+                          : ids.filter((k) => k !== a.id),
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => {
+                      setFocus(a.id);
+                      setChosen(undefined);
+                    }}
+                  >
+                    <div
+                      className="truncate font-medium text-[var(--foreground)]"
+                      title={accountName(a)}
+                    >
+                      {accountName(a)}
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                      <span>
+                        {j
+                          ? j.total
+                            ? `检测中 ${j.done}/${j.total}`
+                            : "排队中"
+                          : `${statusLabel(s)} · ${points(s?.score)}`}
+                      </span>
+                      {a.status !== "READY" && (
+                        <span className="truncate opacity-75">· {a.status}</span>
+                      )}
+                    </div>
+                  </button>
                 </div>
-              </button>
-            </div>
-          ))}
+              );
+            })}
+          </div>
         </div>
+
+        {/* Account detail */}
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center gap-2">
-            <strong className="break-all">
-              {focus} · {status(state)}
-            </strong>
+            <span className="font-semibold text-[var(--foreground)] break-all">
+              {accountName(
+                accounts.find((a) => a.id === focus),
+                focus,
+              )}
+            </span>
+            <Badge
+              variant={statusVariant(state?.status)}
+              className="text-xs"
+            >
+              {statusLabel(state)}
+            </Badge>
             {held(state) && (
-              <span>
-                {data.settings.auto_pause
-                  ? "已暂停全部模型的新请求"
-                  : "自动停调关闭"}{" "}
-                · 恢复 {state.pass}/2
+              <span className="text-xs text-[var(--muted-foreground)]">
+                {data.settings.auto_pause ? "已暂停新请求" : "停调未开启"} ·
+                恢复 {state?.pass ?? 0}/2
               </span>
             )}
             {job ? (
@@ -538,9 +726,10 @@ function Panel({
                 className="ml-auto"
                 variant="outline"
                 disabled={saving}
-                onClick={() => action("cancel")}
+                onClick={() => void action("cancel")}
               >
-                取消检测 {job.done}/{job.total}
+                <Square className="h-3 w-3" />
+                取消 ({job.done}/{job.total})
               </Button>
             ) : (
               state && (
@@ -550,76 +739,109 @@ function Panel({
                   variant="outline"
                   disabled={saving}
                   onClick={() =>
-                    window.confirm(
-                      "清除该账号的质量状态及模型偏差记录？历史与基线保留。",
-                    ) && action("clear")
+                    setConfirmState({
+                      title: "清除质量状态",
+                      description:
+                        "将清除该账号当前的质量状态和模型偏差记录，保留历史检测记录与组基线。",
+                      confirmLabel: "确认清除",
+                      variant: "destructive",
+                      onConfirm: () => action("clear"),
+                    })
                   }
                 >
+                  <RotateCcw className="h-3.5 w-3.5" />
                   清除状态
                 </Button>
               )
             )}
           </div>
-          {held(state) && state.confirmation && (
-            <p>
-              恢复检测使用 {state.confirmation.model} ·{" "}
+
+          {held(state) && state?.confirmation && (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              恢复复查配置：{state.confirmation.model} ·{" "}
               {state.confirmation.effort} · 完整模式
             </p>
           )}
+
           {!!state?.observed && (
             <div
-              className={
-                "rounded-md p-2 text-xs " +
-                (state.mismatches
-                  ? "bg-amber-50 text-amber-900"
-                  : "bg-slate-50 text-slate-600")
-              }
+              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                state.mismatches
+                  ? "border-amber-200 bg-amber-50/80 text-amber-900"
+                  : "border-[var(--border)] bg-[var(--muted)]/40 text-[var(--muted-foreground)]"
+              }`}
             >
-              上游模型偏差 {state.mismatches}/{state.observed} ·{" "}
-              {state.last && <ObservationLine item={state.last} />}
-              {state.mismatch && (
-                <div className="mt-1">
-                  最近偏差 · <ObservationLine item={state.mismatch} />
-                  （仅提示）
-                </div>
+              {state.mismatches > 0 && (
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
               )}
+              <div className="min-w-0 space-y-0.5">
+                <div>
+                  上游模型偏差 {state.mismatches}/{state.observed}
+                  {state.last && (
+                    <>
+                      {" · "}
+                      <ObservationLine item={state.last} />
+                    </>
+                  )}
+                </div>
+                {state.mismatch && (
+                  <div>
+                    最近偏差 · <ObservationLine item={state.mismatch} />
+                    （仅提示）
+                  </div>
+                )}
+              </div>
             </div>
           )}
+
           {historyError ? (
-            <p>历史读取失败</p>
+            <div className="rounded-lg border border-[var(--border)] p-4 text-center text-xs text-[var(--muted-foreground)]">
+              历史记录读取失败
+            </div>
           ) : !current ? (
-            <p className={muted}>
+            <div className="rounded-lg border border-dashed border-[var(--border)] p-8 text-center text-xs text-[var(--muted-foreground)]">
               {history?.id === focus
-                ? "还没有检测记录。勾选账号并开始检测。"
-                : "正在读取历史…"}
-            </p>
+                ? "暂无检测记录，勾选账号后点击「开始检测」"
+                : "正在读取检测历史…"}
+            </div>
           ) : (
             <>
-              <select
-                aria-label="检测历史"
-                className={field + " w-full"}
-                value={current.id}
-                onChange={(e) => setChosen(+e.target.value)}
+              <Select
+                value={String(current.id)}
+                onValueChange={(v) => setChosen(Number(v))}
               >
-                {runs.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {date(r.finished)} · {modes[r.mode]} · {r.model} ·{" "}
-                    {r.effort} · {points(r.score)} ·{" "}
-                    {r.source === "auto" ? "自动" : "手动"}
-                  </option>
-                ))}
-              </select>
-              <div className="flex flex-wrap items-center gap-2">
-                <strong className="text-xl tabular-nums">
+                <SelectTrigger aria-label="检测历史">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {runs.map((r) => (
+                    <SelectItem key={r.id} value={String(r.id)}>
+                      {date(r.finished)} · {modes[r.mode] || r.mode} ·{" "}
+                      {r.model} · {points(r.score)} 分 ·{" "}
+                      {r.source === "auto" ? "自动" : "手动"}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)] px-3.5 py-2.5">
+                <strong className="text-2xl font-semibold tracking-tight tabular-nums">
                   {points(current.score)}
                 </strong>
-                <span>
-                  {current.error || labels[current.verdict]}
-                  {current.baseline
-                    ? " · 当时基线 " + points(current.baseline)
-                    : ""}
-                </span>
-                <span className={muted}>
+                <Badge
+                  variant={statusVariant(
+                    current.error ? "invalid" : current.verdict,
+                  )}
+                  className="text-xs"
+                >
+                  {current.error || labels[current.verdict] || current.verdict}
+                </Badge>
+                {current.baseline != null && (
+                  <span className="text-xs text-[var(--muted-foreground)] tabular-nums">
+                    基线 {points(current.baseline)}
+                  </span>
+                )}
+                <span className="text-xs text-[var(--muted-foreground)] tabular-nums">
                   {current.input_tokens} 入 / {current.output_tokens} 出
                 </span>
                 {!!current.score && !current.error && (
@@ -629,59 +851,141 @@ function Panel({
                     className="ml-auto"
                     disabled={saving}
                     onClick={() =>
-                      window.confirm(
-                        "将本次成绩设为本组同配置的正常基线？只应选择已知健康的账号。",
-                      ) && action("baseline", { run_id: current.id })
+                      setConfirmState({
+                        title: "设为正常基线",
+                        description:
+                          "将本次检测成绩设为当前分组同配置的健康基线。请仅对已知正常的账号执行此操作。",
+                        confirmLabel: "确认设置",
+                        onConfirm: () =>
+                          action("baseline", { run_id: current.id }),
+                      })
                     }
                   >
                     设为正常基线
                   </Button>
                 )}
               </div>
+
               {current.fingerprint && (
-                <p>
-                  指纹接近 {current.fingerprint.prediction} ·{" "}
-                  {current.fingerprint.family}{" "}
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 px-3 py-2 text-xs text-[var(--foreground)]">
+                  指纹接近{" "}
+                  <strong>{current.fingerprint.prediction}</strong> ·{" "}
+                  {current.fingerprint.family}
                   {current.fingerprint.probability != null &&
                     ` · 库内概率 ${(100 * current.fingerprint.probability).toFixed(1)}%`}
-                  ，仅供参考
-                </p>
+                  （仅供参考）
+                </div>
               )}
+
               <Charts run={current} runs={runs} />
-              <div className={muted + " text-xs"}>
-                {current.bank} · 按题查看 · 共 {current.samples?.length ?? 0}{" "}
-                个样本
-              </div>
-              <div className="max-h-48 overflow-auto rounded-md border border-[var(--border)]">
-                {current.samples?.map((s) => (
-                  <details
-                    key={s.id + s.round}
-                    className="border-b border-[var(--border)] p-2 text-xs last:border-0"
-                  >
-                    <summary className="cursor-pointer break-all">
-                      <span className="float-right ml-2 tabular-nums">
-                        {labels[s.status] || s.status}{" "}
-                        {s.score != null && points(s.score * 100)}
-                      </span>
-                      {s.round} · {s.id}
-                    </summary>
-                    <p className={muted + " mt-1"}>
-                      {s.turns} 轮 · {s.calls} 次工具 · {s.input_tokens} 入 /{" "}
-                      {s.output_tokens} 出 · {(s.elapsed_ms / 1000).toFixed(1)}{" "}
-                      秒
-                    </p>
-                    {Object.entries(s.checks || {}).map(([k, v]) => (
-                      <span className="mr-2" key={k}>
-                        {v ? "✓" : "×"} {k}
-                      </span>
-                    ))}
-                  </details>
-                ))}
+
+              <Separator />
+
+              <div className="space-y-1.5">
+                <div className="text-xs text-[var(--muted-foreground)]">
+                  {current.bank} · 共 {current.samples?.length ?? 0} 个样本
+                </div>
+                <div className="max-h-48 overflow-auto rounded-lg border border-[var(--border)] divide-y divide-[var(--border)]">
+                  {current.samples?.map((s) => {
+                    const key = `${current.id}:${s.id}:${s.round}`;
+                    const expanded = !!openSamples[key];
+                    return (
+                      <div key={key} className="text-xs">
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-2 px-2.5 py-2 text-left transition-colors hover:bg-[var(--muted)]/50"
+                          onClick={() =>
+                            setOpenSamples((prev) => ({
+                              ...prev,
+                              [key]: !prev[key],
+                            }))
+                          }
+                        >
+                          {expanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                            #{s.round} · {s.id}
+                          </span>
+                          <span className="shrink-0 text-[var(--muted-foreground)] tabular-nums">
+                            {labels[s.status] || s.status}
+                            {s.score != null && ` · ${points(s.score * 100)}`}
+                          </span>
+                        </button>
+                        {expanded && (
+                          <div className="space-y-1.5 bg-[var(--muted)]/25 px-3 py-2 text-[11px] text-[var(--muted-foreground)]">
+                            <div className="tabular-nums">
+                              {s.turns} 轮 · {s.calls} 次工具 · {s.input_tokens}{" "}
+                              入 / {s.output_tokens} 出 ·{" "}
+                              {(s.elapsed_ms / 1000).toFixed(1)} 秒
+                            </div>
+                            {s.checks && Object.keys(s.checks).length > 0 && (
+                              <div className="flex flex-wrap gap-2">
+                                {Object.entries(s.checks).map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className={`inline-flex items-center gap-0.5 ${
+                                      v ? "text-emerald-700" : "text-red-600"
+                                    }`}
+                                  >
+                                    {v ? (
+                                      <Check className="h-3 w-3" />
+                                    ) : (
+                                      <X className="h-3 w-3" />
+                                    )}
+                                    {k}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </>
           )}
         </div>
       </div>
+
+      {/* shadcn/ui confirmation dialog */}
+      <Dialog
+        open={confirmState !== null}
+        onOpenChange={(open) => !open && setConfirmState(null)}
+      >
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{confirmState?.title}</DialogTitle>
+            <DialogDescription>{confirmState?.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={() => setConfirmState(null)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant={confirmState?.variant ?? "default"}
+              disabled={saving}
+              onClick={async () => {
+                const fn = confirmState?.onConfirm;
+                setConfirmState(null);
+                if (fn) await fn();
+              }}
+            >
+              {confirmState?.confirmLabel ?? "确认"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -699,8 +1003,10 @@ function Charts({ run, runs }: { run: Run; runs: Run[] }) {
     .map((r) => ({ time: date(r.finished), score: Number(points(r.score)) }));
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      <div className="min-w-0">
-        <span className={muted}>能力分布</span>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3">
+        <div className="mb-1 text-xs font-medium text-[var(--muted-foreground)]">
+          能力分布
+        </div>
         {radar.every((d) => d.value != null) ? (
           <ResponsiveContainer width="100%" height={165}>
             <RadarChart data={radar} outerRadius="72%">
@@ -714,31 +1020,45 @@ function Charts({ run, runs }: { run: Run; runs: Run[] }) {
               <Radar
                 name="得分"
                 dataKey="value"
-                stroke="#2563eb"
-                fill="#2563eb"
+                stroke="var(--chart-1)"
+                fill="var(--chart-1)"
                 fillOpacity={0.2}
               />
               <Tooltip />
             </RadarChart>
           </ResponsiveContainer>
         ) : (
-          radar
-            .filter((d) => d.value != null)
-            .map((d) => (
-              <div className="mt-4 flex gap-2" key={d.label}>
-                {d.label}
-                <progress
-                  className="min-w-0 flex-1"
-                  max="100"
-                  value={d.value}
-                />
-                {points(d.value)}
-              </div>
-            ))
+          <div className="mt-2 space-y-2.5">
+            {radar
+              .filter((d) => d.value != null)
+              .map((d) => (
+                <div
+                  className="flex items-center gap-2 text-xs"
+                  key={d.label}
+                >
+                  <span className="w-12 shrink-0 text-[var(--muted-foreground)]">
+                    {d.label}
+                  </span>
+                  <div className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--muted)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, d.value ?? 0))}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="w-9 text-right tabular-nums">
+                    {points(d.value)}
+                  </span>
+                </div>
+              ))}
+          </div>
         )}
       </div>
-      <div className="min-w-0">
-        <span className={muted}>同配置得分趋势</span>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3">
+        <div className="mb-1 text-xs font-medium text-[var(--muted-foreground)]">
+          同配置得分趋势
+        </div>
         <ResponsiveContainer width="100%" height={165}>
           <LineChart
             data={trend}
@@ -752,7 +1072,7 @@ function Charts({ run, runs }: { run: Run; runs: Run[] }) {
               dataKey="score"
               name="得分"
               strokeWidth={2}
-              stroke="#0d9488"
+              stroke="var(--chart-2)"
               dot={{ r: 3 }}
               isAnimationActive={false}
             />

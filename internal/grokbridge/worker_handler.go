@@ -530,10 +530,14 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
+		noRetry := grokNoRetry(w, resp)
 		if resp.StatusCode == http.StatusUnauthorized {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
-			if !renewedOnce {
+			if grokErrorProgress(w, errBody) {
+				return
+			}
+			if !renewedOnce && !noRetry && w.Header().Get("X-Apiary-No-Retry") != "1" {
 				renewedOnce = true
 				retryResp, _, retryAuthErr, retryRenewTransient, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, cred, errBody)
 				if rerr != nil {
@@ -547,9 +551,13 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 					writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_error", rerr.Error())
 					return
 				}
+				noRetry = grokNoRetry(w, retryResp)
 				if retryResp.StatusCode == http.StatusUnauthorized {
 					retryBody, _ := io.ReadAll(io.LimitReader(retryResp.Body, 64<<10))
 					retryResp.Body.Close()
+					if grokErrorProgress(w, retryBody) {
+						return
+					}
 					writeKeptRefusal(w, retryBody)
 					return
 				}
@@ -561,6 +569,11 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if resp.StatusCode >= 400 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			resp.Body.Close()
+			if grokErrorProgress(w, errBody) {
+				return
+			}
 			if resp.StatusCode == http.StatusTooManyRequests {
 				rlUntil := h.recordRateLimit(resp.Header)
 				setGrokRateLimitQuotaHeader(w.Header(), rlUntil)
@@ -568,8 +581,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			copyGrokErrorHeaders(w.Header(), resp.Header)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(resp.StatusCode)
-			_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
-			resp.Body.Close()
+			_, _ = w.Write(errBody)
 			return
 		}
 
@@ -578,7 +590,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 			wroteAny, sseErr := h.relaySSE(r.Context(), w, resp)
 			resp.Body.Close()
-			if !wroteAny && sseErr != nil && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(sseErr.Error()) {
+			if !noRetry && !wroteAny && sseErr != nil && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(sseErr.Error()) {
 				continue
 			}
 			if !wroteAny && sseErr != nil {
@@ -590,7 +602,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		resp.Body.Close()
 		if rerr != nil {
-			if len(rawResp) == 0 && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
+			if !noRetry && len(rawResp) == 0 && attempt+1 < maxCutAttempts && r.Context().Err() == nil && grokCutErrRe.MatchString(rerr.Error()) {
 				continue
 			}
 			writeErr(w, http.StatusBadGateway, "api_error", "grok_upstream_read_error", rerr.Error())
@@ -605,6 +617,36 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		_, _ = w.Write(rawResp)
 		return
 	}
+}
+
+func grokNoRetry(w http.ResponseWriter, resp *http.Response) bool {
+	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Should-Retry")), "false") {
+		return false
+	}
+	w.Header().Set("X-Apiary-No-Retry", "1")
+	return true
+}
+
+// A policy refusal does not justify rotating credentials or exhausting quota.
+func grokErrorProgress(w http.ResponseWriter, body []byte) bool {
+	e := provider.DecodeStreamError(body)
+	if e.NoRetry || json.Valid(body) && provider.ResponseStarted(body) {
+		w.Header().Set("X-Apiary-No-Retry", "1")
+		var envelope struct{ Response json.RawMessage }
+		_ = json.Unmarshal(body, &envelope)
+		in, out, cc, cr := provider.ResponseUsage(body)
+		if in+out+cc+cr == 0 {
+			in, out, cc, cr = provider.ResponseUsage(envelope.Response)
+		}
+		if in+out+cc+cr > 0 {
+			w.Header().Set("X-Apiary-Usage", fmt.Sprintf("in=%d,out=%d,cc=%d,cr=%d", in, out, cc, cr))
+		}
+	}
+	if !provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
+		return false
+	}
+	e.WriteHTTP(w)
+	return true
 }
 
 // A newly rotated key was also refused. Return the vendor's 401 body,

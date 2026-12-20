@@ -80,6 +80,7 @@ func (b *bodyReservation) readHTTP(w http.ResponseWriter, r *http.Request) ([]by
 			}
 			return nil, tooLarge
 		}
+		local.Seek(0, io.SeekEnd)
 		return local.raw, nil
 	}
 	ctl := http.NewResponseController(w)

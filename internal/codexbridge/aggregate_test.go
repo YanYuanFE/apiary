@@ -23,6 +23,7 @@ data: {"type":"response.completed","response":{"id":"r1","status":"completed","o
 data: {"type":"response.incomplete","response":{"id":"r1","status":"incomplete"}}`, 200, "partial"},
 		{"incomplete without status", `event: response.incomplete
 data: {"response":{"id":"partial","output":[]}}`, 200, `"status":"incomplete"`},
+		{"cancelled", `data: {"type":"response.cancelled","response":{"id":"r","status":"cancelled"}}`, 502, "upstream_cancelled"},
 		{"bad request", `data: {"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"context_length_exceeded","param":"input","message":"too long"}}}`, 400, `"param":"input"`},
 		{"quota", `data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"spent"}}}`, 429, "usage_limit_reached"},
 		{"flat", `data: {"type":"error","code":"invalid_value","message":"invalid input","status":400}`, 400, "invalid_value"},
@@ -64,7 +65,7 @@ func TestCodexTerminalEvents(t *testing.T) {
 	for _, tc := range []struct{ name, tail, terminal string }{
 		{"eof", "", "response.failed"},
 		{"truncated", `data: {"type":"response.completed"`, "response.failed"},
-		{"cancelled", `data: {"type":"response.cancelled","response":{"id":"r","status":"cancelled"}}`, "response.cancelled"},
+		{"cancelled", `data: {"type":"response.cancelled","response":{"id":"r","status":"cancelled"}}`, "response.failed"},
 		{"failed", `data: {"type":"response.failed","response":{"error":{"code":"bad"}}}`, "response.failed"},
 		{"completed", `data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`, "response.completed"},
 	} {
@@ -107,7 +108,7 @@ func TestCodexWholeJSONReply(t *testing.T) {
 func TestRelayDoesNotCompleteFailedOrCancelledTurns(t *testing.T) {
 	for _, tc := range []struct{ payload, kind string }{
 		{`{"type":"response.completed","response":{"id":"r","error":{"code":"lost"}}}`, "response.failed"},
-		{`{"type":"response.completed","response":{"id":"r","status":"cancelled"}}`, "response.cancelled"},
+		{`{"type":"response.completed","response":{"id":"r","status":"cancelled"}}`, "response.failed"},
 		{`{"type":"response.completed","response":{"id":"r","status":"incomplete"}}`, "response.incomplete"},
 	} {
 		w := httptest.NewRecorder()

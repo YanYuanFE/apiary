@@ -130,7 +130,7 @@ func TestCodexClientVersionFloor(t *testing.T) {
 			defer srv.Close()
 			h := socketWorker(t, srv)
 			h.cfg.CodexVersion = "0.172.3"
-			resp, err := h.doUpstream(t.Context(), "a", []byte(`{"stream":true,"input":[]}`), "", "", "", http.Header{"Version": {tc.client}}, false)
+			resp, err := h.doUpstream(t.Context(), "a", []byte(`{"stream":true,"input":[]}`), "", "", "", http.Header{"Version": {tc.client}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

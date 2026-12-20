@@ -169,3 +169,43 @@ func TestGrok429PropagatesRateLimitQuotaHeader(t *testing.T) {
 		t.Fatalf("expected ~5m virtual rate-limit reset, got %q (err=%v)", rep.Reset5hAt, err)
 	}
 }
+
+func TestGrokNoRetryBeforeRenewalOrReplay(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		body         string
+		veto, stream bool
+		want         int
+	}{
+		{502, `{"error":{"code":"invalid_encrypted_content"},"usage":{"input_tokens":3}}`, false, false, 502},
+		{401, `{"error":{"message":"unauthorized"}}`, true, false, 401},
+		{400, `{"error":{"code":"invalid_encrypted_content"}}`, true, false, 400},
+		{200, `data: {"type":"error","error":{"code":"invalid_encrypted_content"}}` + "\n\n", true, true, 200},
+		{429, `{"error":{"code":"cyber_policy"}}`, false, false, 400},
+	} {
+		home := t.TempDir()
+		raw, _ := json.Marshal(map[string]Credential{"https://auth.x.ai::session": {Key: "test", ExpiresAt: time.Now().Add(time.Hour)}})
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if tc.veto {
+				w.Header().Set("X-Should-Retry", "false")
+			}
+			if tc.stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+			}
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		worker := NewWorkerHandler(Config{GrokBin: filepath.Join(home, "missing"), VolumeDir: home, BaseURL: up.URL, HTTPClient: up.Client()})
+		w := httptest.NewRecorder()
+		worker.handleResponses(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"grok-4.7","input":"hi"}`)))
+		up.Close()
+		if calls.Load() != 1 || w.Code != tc.want || w.Header().Get("X-Apiary-Quota") != "" || tc.status != 429 && w.Header().Get("X-Apiary-No-Retry") != "1" || tc.status == 502 && !strings.Contains(w.Header().Get("X-Apiary-Usage"), "in=3") {
+			t.Error(tc, calls.Load(), w.Code, w.Header(), w.Body)
+		}
+	}
+}

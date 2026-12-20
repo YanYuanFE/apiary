@@ -30,6 +30,7 @@ type keepParkedKey struct{}
 type joinWakeupKey struct{}
 type wakeupPartKey struct{}
 type retryHeadersKey struct{}
+type codexRejectionKey struct{}
 
 // Keep the shared session's upstream authentication status internal.
 func sharedSessionUnavailable(w http.ResponseWriter, status int) bool {
@@ -157,7 +158,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		_ = json.Unmarshal(body, &reqMeta)
 		_, strippedModel := provider.InferProvider(reqMeta.Model)
 
-		translation := protocolTranslation{agyTools: seat.Provider == provider.ProviderAgy, liveTools: getInternalSessionID(ctx) != ""}
+		translation := protocolTranslation{codexInstructions: seat.Provider == provider.ProviderCodex, agyTools: seat.Provider == provider.ProviderAgy, liveTools: getInternalSessionID(ctx) != ""}
 		if fromProto != toProto && toProto == provider.ProtocolResponses {
 			translation.carry, _ = ctx.Value(reasoningContextKey{}).(*reasoningAttempt)
 		}
@@ -182,6 +183,15 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			targetPath = toProto.EndpointPath()
 		}
 
+		var replay *grokReplay
+		if seat.Provider == provider.ProviderGrok && (bytes.Contains(sendBody, []byte("encrypted_content")) || bytes.Contains(sendBody, []byte(`\u`))) {
+			if a, _ := ctx.Value(reasoningContextKey{}).(*reasoningAttempt); a != nil && (fromProto == provider.ProtocolResponses || len(a.replayed) > 0) {
+				replay = &grokReplay{attempt: a, checkpoint: ctx.Value(checkpointKey{}) == true}
+				if fromProto == provider.ProtocolResponses {
+					sendBody, _ = replay.filter(sendBody)
+				}
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker"+targetPath, bytes.NewReader(sendBody))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "api_error", "forward_build_error", err.Error())
@@ -228,16 +238,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
-		resp, err := requestWorker(client, req)
-		if err == nil && ctx.Err() == nil && translation.carry.rejected(resp) {
-			if retry, _, e := translation.request(fromProto, toProto, body, strippedModel); e == nil {
-				resp.Body.Close()
-				next := req.Clone(ctx)
-				next.Body = io.NopCloser(bytes.NewReader(retry))
-				next.ContentLength, next.GetBody = int64(len(retry)), nil
-				resp, err = requestWorker(client, next)
-			}
-		}
+		resp, prelude, err := replay.request(client, req, sendBody)
 		if err != nil {
 			// If caller disconnected (499), never failover to another account.
 			if ctx.Err() != nil {
@@ -253,6 +254,14 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			return http.StatusGatewayTimeout, false
 		}
 		defer resp.Body.Close()
+		if workerNoRetry(resp.Header) {
+			resp.Header.Set("X-Apiary-No-Retry", "1")
+		}
+		if resp.StatusCode == 401 && seat.Provider == provider.ProviderCodex {
+			if mark, _ := ctx.Value(codexRejectionKey{}).(*string); mark != nil {
+				*mark = resp.Header.Get(codexbridge.SignInHeader)
+			}
+		}
 
 		keepParked := resp.Header.Get("X-Apiary-Keep-Parked") == "1"
 		if keep, _ := ctx.Value(keepParkedKey{}).(*bool); keep != nil && keepParked {
@@ -281,10 +290,22 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		// Only a foreign reader may fail over on an unreadable seal. Inspect
 		// without consuming other client errors or replaying billable output.
 		reader := ctx.Value(checkpointReaderKey{}) == true && resp.Header.Get("X-Apiary-No-Retry") != "1"
-		if reader && resp.StatusCode >= 400 {
+		if resp.StatusCode >= 400 {
 			raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			e := provider.DecodeStreamError(raw)
-			if err == nil && provider.RejectedHistory(e) && !provider.ResponseStarted(raw) {
+			if err == nil && provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
+				if onUsage != nil {
+					if rawUsage := resp.Header.Get("X-Apiary-Usage"); rawUsage != "" {
+						onUsage(parseUsageFields(rawUsage, ","))
+					}
+				}
+				return writeRefusal(ctx, w, e)
+			}
+			if err == nil && (e.NoRetry || json.Valid(raw) && provider.ResponseStarted(raw)) {
+				resp.Header.Set("X-Apiary-No-Retry", "1")
+				reader = false
+			}
+			if reader && err == nil && provider.RejectedHistory(e) && !provider.ResponseStarted(raw) {
 				if cb := getErrorCallback(ctx); cb != nil {
 					cb(e.Code, e.Message, "")
 				}
@@ -305,10 +326,6 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				*dst = headers
 			}
 			decodedErr := provider.DecodeStreamError(rawSnippet)
-			if provider.IsPolicyRefusal(decodedErr.Code, decodedErr.Type, decodedErr.Message) {
-				decodedErr.WriteHTTP(w)
-				return decodedErr.Status, false
-			}
 			if sharedTurn || keepParked && resp.StatusCode == http.StatusTooManyRequests {
 				if keepParked && resp.StatusCode == http.StatusTooManyRequests {
 					w.Header().Set("Retry-After", "2")
@@ -367,6 +384,31 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 			}
 		}
 
+		if !compact && !isSSE && resp.StatusCode == 200 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+			// Look only at small whole replies. Larger generated content must
+			// continue straight through, with no unbounded buffering.
+			const limit = 64 << 10
+			if resp.ContentLength <= limit {
+				br := bufio.NewReaderSize(resp.Body, limit+1)
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{br, resp.Body}
+				if raw, err := br.Peek(limit + 1); err == io.EOF {
+					if e := policyStop("", raw); e != nil {
+						if onUsage != nil {
+							if usage := resp.Header.Get("X-Apiary-Usage"); usage == "" {
+								onUsage(provider.ResponseUsage(raw))
+							} else if convert {
+								onUsage(parseUsageFields(usage, ","))
+							}
+						}
+						return writeRefusal(ctx, w, *e)
+					}
+				}
+			}
+		}
+
 		if compact {
 			const maxCompactRespBytes = 32 << 20
 			respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxCompactRespBytes+1))
@@ -388,7 +430,15 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		}
 
 		if isSSE && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			peek := peekSSEBeforeCommitWithTimeout(ctx, resp.Body, defaultSSEPeekTTL)
+			var peek ssePeekResult
+			if prelude != nil {
+				peek = *prelude
+			} else {
+				peek = peekSSEBeforeCommitWithTimeout(ctx, resp.Body, defaultSSEPeekTTL)
+			}
+			if peek.rest != nil {
+				defer peek.rest.Close()
+			}
 			if ctx.Err() != nil {
 				return 499, false
 			}
@@ -409,7 +459,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 					}
 					return peek.status, true
 				}
-				if !sharedTurn && !peek.started && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
+				if !sharedTurn && !peek.started && resp.Header.Get("X-Apiary-No-Retry") != "1" && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
 					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
 						h := resp.Header
 						if e := peek.failure; e != nil {
@@ -431,6 +481,9 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 					return 503, false
 				}
 				if peek.failure != nil {
+					if e := peek.failure; provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
+						return writeRefusal(ctx, w, *e)
+					}
 					peek.failure.WriteHTTP(w)
 				} else {
 					writeErr(w, peek.status, "api_error", peek.errCode, peek.errMsg)
@@ -438,9 +491,7 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 				return peek.status, false
 			}
 			restBody := peek.rest
-			if restBody != nil {
-				defer restBody.Close()
-			} else {
+			if restBody == nil {
 				restBody = resp.Body
 			}
 			resp.Body = struct {
@@ -497,6 +548,20 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		return resp.StatusCode, false
 	}
 	return forward, purgeClient
+}
+
+// Telemetry buffers only a short error preview. Do not lose a structured
+// refusal if its message exceeds the preview's byte limit.
+func writeRefusal(ctx context.Context, w http.ResponseWriter, e provider.StreamError) (int, bool) {
+	if cb := getErrorCallback(ctx); cb != nil {
+		cb(e.Code, e.Message, "")
+	}
+	e.WriteHTTP(w)
+	return e.Status, false
+}
+
+func workerNoRetry(h http.Header) bool {
+	return h.Get("X-Apiary-Usage") != "" || h.Get("X-Apiary-No-Retry") == "1" || strings.EqualFold(strings.TrimSpace(h.Get("X-Should-Retry")), "false")
 }
 
 func retryableWorkerStatus(status int) bool {

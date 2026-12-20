@@ -215,6 +215,19 @@ func peekSSEBeforeCommitWithTimeout(ctx context.Context, rc io.ReadCloser, maxWa
 			return true, true, e.Code, e.Message
 		}
 
+		if refusal := policyStop(typ, payload); refusal != nil {
+			failure = refusal
+			return true, true, refusal.Code, refusal.Message
+		}
+
+		// Only an upstream cancellation with no billable progress may be
+		// retried. Client interrupts are handled by the request context.
+		if typ == "response.cancelled" || (provider.ResponseTerminal(typ) && resp.Status == "cancelled") {
+			started = started || provider.ResponseStarted(payload)
+			failure = &provider.StreamError{Status: 502, Code: "upstream_cancelled", Type: "api_error", Message: "Upstream cancelled the response before completion"}
+			return true, true, failure.Code, failure.Message
+		}
+
 		// 2. Pure framing / metadata / reasoning / lead events with no substantive answer or tool call yet -> keep peeking.
 		// Matches Magpie's eventThinking + eventLead (fallback.go:4435-4542), including codex.*
 		// (codex.rate_limits, codex.response.metadata) and response.metadata.

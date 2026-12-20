@@ -530,11 +530,31 @@ func LoadCredentials(volumeDir string) (*Credentials, error) {
 
 // SaveCredentials atomically writes creds to <volumeDir>/auth.json with 0600 permissions.
 func SaveCredentials(volumeDir string, creds *Credentials) error {
-	if err := os.MkdirAll(volumeDir, 0o700); err != nil {
-		return err
-	}
+	mu := credentialLock(volumeDir)
+	mu.Lock()
+	defer mu.Unlock()
+	return saveCredentials(volumeDir, creds)
+}
+
+func saveCredentials(volumeDir string, creds *Credentials) error {
 	b, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
+		return err
+	}
+	return writeCredentialBytes(volumeDir, b)
+}
+
+// SaveCredentialJSON retains the original CLI layout and extension fields
+// on admin imports. The caller has already validated the credentials.
+func SaveCredentialJSON(volumeDir string, b []byte) error {
+	mu := credentialLock(volumeDir)
+	mu.Lock()
+	defer mu.Unlock()
+	return writeCredentialBytes(volumeDir, b)
+}
+
+func writeCredentialBytes(volumeDir string, b []byte) error {
+	if err := os.MkdirAll(volumeDir, 0o700); err != nil {
 		return err
 	}
 	dest := AuthFilePath(volumeDir)
@@ -560,51 +580,65 @@ func NewTokenManager(cfg Config) *TokenManager {
 
 // Token returns a valid access token and chatgpt_account_id, refreshing proactively when near expiry.
 func (tm *TokenManager) Token(ctx context.Context, forceRefresh bool) (accessToken, accountID string, err error) {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
-	if tm.creds == nil || forceRefresh {
-		if loaded, lerr := LoadCredentials(tm.cfg.VolumeDir); lerr == nil {
-			tm.creds = loaded
-		} else if tm.creds == nil {
-			return "", "", fmt.Errorf("codex credentials unavailable: %w", lerr)
-		}
+	c, err := tm.credentials(ctx, forceRefresh, nil)
+	if err != nil {
+		return "", "", err
 	}
-
-	needsRefresh := forceRefresh ||
-		tm.creds.AccessToken == "" ||
-		(!tm.creds.ExpiresAt.IsZero() && time.Now().Add(refreshMargin).After(tm.creds.ExpiresAt))
-
-	if needsRefresh {
-		if tm.creds.RefreshToken == "" {
-			if tm.creds.AccessToken != "" && !forceRefresh {
-				return tm.creds.AccessToken, tm.creds.AccountID, nil
-			}
-			return "", "", fmt.Errorf("%w: codex refresh_token missing; re-authentication required", ErrAuthExpired)
-		}
-		refreshed, rerr := tm.refreshLocked(ctx, tm.creds, forceRefresh)
-		if rerr != nil {
-			return "", "", rerr
-		}
-		tm.creds = refreshed
-		_ = SaveCredentials(tm.cfg.VolumeDir, refreshed)
-	}
-	return tm.creds.AccessToken, tm.creds.AccountID, nil
+	return c.AccessToken, c.AccountID, nil
 }
 
-func isPermanentCodexRefreshFailure(status int, body string) bool {
-	if status == http.StatusUnauthorized {
-		return true
+func (c *Credentials) usable() bool {
+	return c.AccessToken != "" && (c.RefreshToken == "" || c.ExpiresAt.IsZero() || time.Now().Add(refreshMargin).Before(c.ExpiresAt))
+}
+
+// A snapshot is immutable. If the sign-in changed during a request, retry
+// with that new sign-in instead of refreshing it on the old one's behalf.
+func (tm *TokenManager) credentials(ctx context.Context, force bool, stale *Credentials) (*Credentials, error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.creds == nil || force {
+		loaded, err := LoadCredentials(tm.cfg.VolumeDir)
+		if err != nil {
+			return nil, fmt.Errorf("codex credentials unavailable: %w", err)
+		}
+		tm.creds = loaded
+		if stale != nil && signInID(stale) != signInID(loaded) {
+			force = false
+		}
 	}
-	if status == http.StatusBadRequest {
-		l := strings.ToLower(body)
-		return strings.Contains(l, "invalid_grant") ||
-			strings.Contains(l, "refresh_token_reused") ||
-			strings.Contains(l, "refresh_token_expired") ||
-			strings.Contains(l, "session has ended") ||
-			strings.Contains(l, "token_revoked")
+	cur := tm.creds
+	if !force && cur.usable() {
+		return cur, nil
 	}
-	return false
+	if cur.RefreshToken == "" {
+		return nil, &rejectedSignIn{signInID(cur)}
+	}
+	refreshed, err := tm.refreshLocked(ctx, cur, force)
+	mu := credentialLock(tm.cfg.VolumeDir)
+	mu.Lock()
+	defer mu.Unlock()
+	current, loadErr := LoadCredentials(tm.cfg.VolumeDir)
+	if loadErr != nil {
+		return nil, loadErr
+	}
+	if signInID(current) != signInID(cur) {
+		tm.creds = current
+		if current.AccessToken == "" {
+			return nil, errors.New("codex sign-in changed during refresh")
+		}
+		return current, nil
+	}
+	if err != nil {
+		if errors.Is(err, ErrAuthExpired) {
+			return nil, &rejectedSignIn{signInID(cur)}
+		}
+		return nil, err
+	}
+	if err := saveCredentials(tm.cfg.VolumeDir, refreshed); err != nil {
+		return nil, fmt.Errorf("save refreshed sign-in: %w", err)
+	}
+	tm.creds = refreshed
+	return refreshed, nil
 }
 
 func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, forced bool) (*Credentials, error) {
@@ -644,7 +678,7 @@ func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, for
 		if isPermanentCodexRefreshFailure(resp.StatusCode, msg) {
 			return nil, fmt.Errorf("%w: codex token refresh HTTP %d: %s", ErrAuthExpired, resp.StatusCode, msg)
 		}
-		return nil, fmt.Errorf("codex token refresh HTTP %d: %s", resp.StatusCode, msg)
+		return nil, fmt.Errorf("codex token refresh HTTP %d", resp.StatusCode)
 	}
 	return parseTokenResponse(body, cur)
 }
