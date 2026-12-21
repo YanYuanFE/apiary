@@ -1055,20 +1055,52 @@ func (s *Store) ClearFamilyCooldown(ctx context.Context, accountID, family strin
 	return true, tx.Commit()
 }
 
-// ClearAccountCooldown clears all account-level and model-family cooldowns for accountID
+// ClearAccountCooldown clears all account-level and model-family cooldowns (plus stale alerts)
+// for accountID while preserving non-alert meta:* metadata (e.g. meta:plan_type, meta:extra_usage),
 // and restores COOLDOWN/RESTING accounts back to READY (Magpie-style "Try now" / Unrest).
 func (s *Store) ClearAccountCooldown(ctx context.Context, accountID string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.writeDB.ExecContext(ctx, `
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var raw string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT family_limits_json FROM hive_accounts WHERE id = ?`, accountID,
+	).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	limits := make(map[string]string)
+	_ = json.Unmarshal([]byte(raw), &limits)
+	kept := make(map[string]string)
+	for k, v := range limits {
+		if strings.HasPrefix(k, "meta:") && k != "meta:alert_code" && k != "meta:alert_message" {
+			kept[k] = v
+		}
+	}
+	encoded := "{}"
+	if len(kept) > 0 {
+		if b, merr := json.Marshal(kept); merr == nil {
+			encoded = string(b)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE hive_accounts
 		SET status = CASE WHEN status IN ('COOLDOWN', 'RESTING') THEN 'READY' ELSE status END,
 		    cooldown_until = '',
-		    family_limits_json = '{}',
+		    family_limits_json = ?,
 		    updated_at = ?
 		WHERE id = ?`,
-		now, accountID,
-	)
-	return err
+		encoded, now, accountID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecoverExpiredCooldowns transitions COOLDOWN / RESTING accounts whose cooldown_until has passed back to READY

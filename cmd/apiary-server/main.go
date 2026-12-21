@@ -145,6 +145,8 @@ func main() {
 		cancel    context.CancelFunc
 	}
 	var siwcLoginSessions sync.Map // accountID -> *siwcPendingSession
+	loadTracker := gateway.NewPodLoadTracker()
+	cooldownTracker := newAccountCooldownTracker()
 	var startNonContainerWorker func(ctx context.Context, accountID string, alreadyLocked bool)
 	markHiveAuthReadyInternal := func(ctx context.Context, accountID, actor, detail string, alreadyLocked bool) {
 		acc, err := st.GetHiveAccount(ctx, accountID)
@@ -159,6 +161,13 @@ func main() {
 		if err := st.TransitionHiveStatus(ctx, accountID, hive.StatusReady, actor, detail); err != nil {
 			log.Printf("transition %s -> READY warning: %v", accountID, err)
 		}
+		// Reauthorization with fresh credentials must clear stale rate-limit / 403 cooldowns
+		// while preserving non-alert meta:* metadata (e.g. plan_type).
+		cooldownTracker.ClearAccount(accountID)
+		if err := st.ClearAccountCooldown(ctx, accountID); err != nil {
+			log.Printf("clear cooldown for %s after auth warning: %v", accountID, err)
+		}
+		loadTracker.Signal()
 		if !provider.UsesContainer(acc.Provider) && startNonContainerWorker != nil {
 			startNonContainerWorker(ctx, accountID, alreadyLocked)
 		}
@@ -461,8 +470,6 @@ func main() {
 		}
 	}
 
-	loadTracker := gateway.NewPodLoadTracker()
-	cooldownTracker := newAccountCooldownTracker()
 	trafficMeter := gateway.NewTrafficMeter()
 	eventBus := newSSEHub()
 
@@ -1684,6 +1691,9 @@ func main() {
 					}
 					nextStatus = hive.StatusProbeEgress
 				}
+				cooldownTracker.ClearAccount(accountID)
+				_ = st.ClearAccountCooldown(r.Context(), accountID)
+				loadTracker.Signal()
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":        accountID,
@@ -1737,6 +1747,9 @@ func main() {
 					}
 					nextStatus = hive.StatusProbeEgress
 				}
+				cooldownTracker.ClearAccount(accountID)
+				_ = st.ClearAccountCooldown(r.Context(), accountID)
+				loadTracker.Signal()
 				eventBus.Broadcast("refresh")
 				writeJSON(w, http.StatusOK, map[string]any{
 					"id":        accountID,

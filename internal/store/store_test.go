@@ -727,3 +727,63 @@ func TestPausedAccountPreservesAlertAndClearFamilyClearsQuota(t *testing.T) {
 		t.Fatalf("expected quota:grok and alert cleared, got %s", acc.FamilyLimitsJSON)
 	}
 }
+
+func TestClearAccountCooldownPreservesMetadata(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ident, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	if err := st.CreateHiveAccount(ctx, HiveAccount{
+		ID:       "codex-reauth-01",
+		Provider: provider.ProviderCodex,
+		Label:    "Codex Reauth",
+		Status:   hive.StatusReady,
+	}, ident, "admin"); err != nil {
+		t.Fatalf("create hive: %v", err)
+	}
+	if err := st.MergeHiveQuotaReport(ctx, "codex-reauth-01", provider.ProviderCodex, &provider.UsageReport{
+		UsageScope:     "full",
+		PlanType:       "pro",
+		HasCredits:     true,
+		CreditsBalance: "100.0",
+		Windows:        []provider.UsageWindow{{Key: "7d", Utilization: 4}},
+	}); err != nil {
+		t.Fatalf("merge quota: %v", err)
+	}
+	if err := st.RecordFamilyCooldown(ctx, "codex-reauth-01", "quota:gpt", 2*time.Hour); err != nil {
+		t.Fatalf("record family cooldown: %v", err)
+	}
+	if err := st.SetAccountAlert(ctx, "codex-reauth-01", "subscription_sharing_user_not_eligible", "not eligible"); err != nil {
+		t.Fatalf("set alert: %v", err)
+	}
+	if err := st.RecordAccountCooldown(ctx, "codex-reauth-01", 2*time.Hour); err != nil {
+		t.Fatalf("record account cooldown: %v", err)
+	}
+	if err := st.TransitionHiveStatus(ctx, "codex-reauth-01", hive.StatusCooldown, "gateway", `{"reason":"test"}`); err != nil {
+		t.Fatalf("transition cooldown: %v", err)
+	}
+
+	if err := st.ClearAccountCooldown(ctx, "codex-reauth-01"); err != nil {
+		t.Fatalf("ClearAccountCooldown: %v", err)
+	}
+	acc, err := st.GetHiveAccount(ctx, "codex-reauth-01")
+	if err != nil {
+		t.Fatalf("get hive: %v", err)
+	}
+	if acc.Status != hive.StatusReady || acc.CooldownUntil != "" {
+		t.Fatalf("expected READY with empty cooldown_until, got status=%s cooldown=%q", acc.Status, acc.CooldownUntil)
+	}
+	if strings.Contains(acc.FamilyLimitsJSON, `"quota:gpt"`) || strings.Contains(acc.FamilyLimitsJSON, `"meta:alert_code"`) || strings.Contains(acc.FamilyLimitsJSON, `"meta:alert_message"`) {
+		t.Fatalf("expected cooldown and alert keys removed, got %s", acc.FamilyLimitsJSON)
+	}
+	if !strings.Contains(acc.FamilyLimitsJSON, `"meta:plan_type":"pro"`) || !strings.Contains(acc.FamilyLimitsJSON, `"meta:extra_usage":"1"`) {
+		t.Fatalf("expected non-alert metadata preserved, got %s", acc.FamilyLimitsJSON)
+	}
+}
