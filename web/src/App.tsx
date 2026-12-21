@@ -981,19 +981,22 @@ export function App() {
     }
   }, [authTargetId, authUrl, authTargetHive?.status, authTargetHive?.email, authDialogDone]);
 
-  // Fallback 2s polling while waiting for background Grok CLI login in either dialog.
+  // Fallback 2s polling while waiting for background Codex/Grok device-auth in either dialog.
   useEffect(() => {
     const createWaiting =
       hiveDialogOpen &&
       Boolean(draftHiveId) &&
       Boolean(createAuthUrl) &&
       !createAuthDone &&
-      newHiveProvider === "grok";
+      (newHiveProvider === "codex" || newHiveProvider === "grok");
     const standaloneWaiting =
       Boolean(authTargetId) &&
       Boolean(authUrl) &&
       !authDialogDone &&
-      (authTargetProviderOverride === "grok" || authTargetHive?.provider === "grok");
+      (authTargetProviderOverride === "codex" ||
+        authTargetProviderOverride === "grok" ||
+        authTargetHive?.provider === "codex" ||
+        authTargetHive?.provider === "grok");
     if (!createWaiting && !standaloneWaiting) return;
     const timer = window.setInterval(() => {
       void refreshAll();
@@ -2747,7 +2750,7 @@ export function App() {
                                       </span>
                                     </div>
                                   )}
-                                  {newHiveProvider === "grok" ? (
+                                  {newHiveProvider === "codex" || newHiveProvider === "grok" ? (
                                     <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
                                       <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                                       <span>
@@ -2755,38 +2758,25 @@ export function App() {
                                       </span>
                                     </div>
                                   ) : (
-                                    <div className="space-y-2">
-                                      {newHiveProvider === "codex" && (
-                                        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
-                                          在浏览器完成 Sign in with ChatGPT 授权并允许订阅共享后，页面会跳转到{" "}
-                                          <code className="rounded bg-[var(--muted)] px-1 py-0.5 font-mono text-[11px]">
-                                            http://127.0.0.1:1455/auth/callback?...
-                                          </code>
-                                          （显示无法访问属正常），请复制地址栏完整链接粘贴到下方提交。
-                                        </p>
-                                      )}
-                                      <div className="flex items-center gap-2">
-                                        <Input
-                                          value={createAuthCode}
-                                          onChange={(e) => setCreateAuthCode(e.target.value)}
-                                          placeholder={
-                                            newHiveProvider === "codex"
-                                              ? "粘贴浏览器地址栏完整的 http://127.0.0.1:1455/auth/callback?... 链接"
-                                              : newHiveProvider === "agy"
-                                                ? "粘贴 Google 页面显示的授权码"
-                                                : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
-                                          }
-                                        />
-                                        <Button
-                                          variant="accent"
-                                          size="sm"
-                                          className="shrink-0"
-                                          disabled={createAuthBusy || !createAuthCode.trim()}
-                                          onClick={() => void handleCompleteCreateOAuth()}
-                                        >
-                                          {createAuthBusy ? "提交中..." : "提交授权"}
-                                        </Button>
-                                      </div>
+                                    <div className="flex items-center gap-2">
+                                      <Input
+                                        value={createAuthCode}
+                                        onChange={(e) => setCreateAuthCode(e.target.value)}
+                                        placeholder={
+                                          newHiveProvider === "agy"
+                                            ? "粘贴 Google 页面显示的授权码"
+                                            : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
+                                        }
+                                      />
+                                      <Button
+                                        variant="accent"
+                                        size="sm"
+                                        className="shrink-0"
+                                        disabled={createAuthBusy || !createAuthCode.trim()}
+                                        onClick={() => void handleCompleteCreateOAuth()}
+                                      >
+                                        {createAuthBusy ? "提交中..." : "提交授权码"}
+                                      </Button>
                                     </div>
                                   )}
                                 </div>
@@ -4572,7 +4562,7 @@ export function App() {
                 <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--muted)]/50 p-4 text-[13px] text-[var(--muted-foreground)]">
                   <p>
                     {authTargetProvider === "codex"
-                      ? "点击下方按钮将生成 Sign in with ChatGPT (SIWC) 授权链接；在浏览器完成登录后复制地址栏完整回调链接回填即可。"
+                      ? "点击下方按钮将通过该实例绑定出口发起 OpenAI Codex 设备码授权。"
                       : authTargetProvider === "grok"
                         ? "点击下方按钮将通过该实例绑定出口启动官方 grok login 并生成授权链接。"
                         : authTargetProvider === "agy"
@@ -4627,7 +4617,7 @@ export function App() {
                         {authTargetHive?.email ? `（${authTargetHive.email}）` : ""}。
                       </span>
                     </div>
-                  ) : authTargetProvider === "grok" ? (
+                  ) : authTargetProvider === "codex" || authTargetProvider === "grok" ? (
                     <div className="flex items-center gap-2 text-[12px] text-[var(--muted-foreground)]">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                       <span>
@@ -4637,28 +4627,15 @@ export function App() {
                   ) : (
                     <div className="space-y-1.5">
                       <label className="text-[13px] font-medium">
-                        {authTargetProvider === "codex"
-                          ? "粘贴完整回调链接（含 code、state 与 client_id）"
-                          : "粘贴授权码或回调链接"}
+                        粘贴授权码或回调链接
                       </label>
-                      {authTargetProvider === "codex" && (
-                        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
-                          在浏览器完成 Sign in with ChatGPT 授权后，地址栏会跳转到{" "}
-                          <code className="rounded bg-[var(--muted)] px-1 py-0.5 font-mono text-[11px]">
-                            http://127.0.0.1:1455/auth/callback?...
-                          </code>
-                          （页面无法访问属正常），请复制完整地址粘贴到下方。
-                        </p>
-                      )}
                       <Input
                         value={authCode}
                         onChange={(e) => setAuthCode(e.target.value)}
                         placeholder={
-                          authTargetProvider === "codex"
-                            ? "粘贴浏览器地址栏完整的 http://127.0.0.1:1455/auth/callback?... 链接"
-                            : authTargetProvider === "agy"
-                              ? "粘贴 Google 页面显示的授权码"
-                              : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
+                          authTargetProvider === "agy"
+                            ? "粘贴 Google 页面显示的授权码"
+                            : "粘贴 Anthropic 页面显示的授权码或 http://localhost:... 回调链接"
                         }
                       />
                     </div>
@@ -4669,11 +4646,11 @@ export function App() {
                 <Button variant={authDialogDone ? "accent" : "outline"} onClick={closeAuthDialog}>
                   {authDialogDone
                     ? "完成"
-                    : authTargetProvider === "grok"
+                    : authTargetProvider === "codex" || authTargetProvider === "grok"
                       ? "关闭"
                       : "取消"}
                 </Button>
-                {authUrl && !authDialogDone && authTargetProvider !== "grok" && (
+                {authUrl && !authDialogDone && authTargetProvider !== "codex" && authTargetProvider !== "grok" && (
                   <Button
                     variant="accent"
                     disabled={authBusy || !authCode.trim()}

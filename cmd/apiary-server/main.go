@@ -2442,10 +2442,46 @@ func main() {
 				_ = os.MkdirAll(volDir, 0o700)
 				switch acc.Provider {
 				case provider.ProviderCodex:
-					prevCreds, _ := codexbridge.LoadCredentials(volDir)
-					sess, err := codexbridge.StartSIWCAuth(codexbridge.Config{}, prevCreds)
-					if err != nil {
-						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+					var authReq struct {
+						Mode string `json:"mode"`
+					}
+					if r.Body != nil {
+						_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&authReq)
+					}
+					if strings.EqualFold(strings.TrimSpace(authReq.Mode), codexbridge.AuthModeSIWC) {
+						prevCreds, _ := codexbridge.LoadCredentials(volDir)
+						sess, err := codexbridge.StartSIWCAuth(codexbridge.Config{}, prevCreds)
+						if err != nil {
+							writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+							return
+						}
+						if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
+							if ps, ok := prev.(*siwcPendingSession); ok {
+								ps.cancel()
+							}
+						}
+						loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
+						pending := &siwcPendingSession{
+							session:   sess,
+							createdAt: acc.CreatedAt,
+							cancel:    loginCancel,
+						}
+						if prev, loaded := siwcLoginSessions.Swap(accountID, pending); loaded {
+							if ps, ok := prev.(*siwcPendingSession); ok {
+								ps.cancel()
+							}
+						}
+						go func() {
+							defer loginCancel()
+							<-loginCtx.Done()
+							siwcLoginSessions.CompareAndDelete(accountID, pending)
+						}()
+						writeJSON(w, http.StatusOK, map[string]any{
+							"provider":          provider.ProviderCodex,
+							"auth_mode":         codexbridge.AuthModeSIWC,
+							"callback_required": true,
+							"verification_url":  sess.AuthURL,
+						})
 						return
 					}
 					if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
@@ -2453,27 +2489,56 @@ func main() {
 							ps.cancel()
 						}
 					}
-					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
-					pending := &siwcPendingSession{
-						session:   sess,
-						createdAt: acc.CreatedAt,
-						cancel:    loginCancel,
-					}
-					if prev, loaded := siwcLoginSessions.Swap(accountID, pending); loaded {
-						if ps, ok := prev.(*siwcPendingSession); ok {
-							ps.cancel()
-						}
+					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: httpCli}
+					ch, err := codexbridge.StartDeviceAuth(r.Context(), cfg)
+					if err != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						return
 					}
 					go func() {
-						defer loginCancel()
-						<-loginCtx.Done()
-						siwcLoginSessions.CompareAndDelete(accountID, pending)
+						pctx, cancel := context.WithTimeout(bgCtx, 15*time.Minute)
+						defer cancel()
+						// Persist only after acquiring the instance lock below.
+						cfg.VolumeDir = ""
+						creds, perr := codexbridge.PollDeviceAuth(pctx, cfg, ch)
+						if perr != nil {
+							log.Printf("codex device-auth %s failed: %v", accountID, perr)
+							return
+						}
+						unlock := lockAccountOp(accountID)
+						defer unlock()
+						current, err := st.GetHiveAccount(pctx, accountID)
+						if err != nil || current.Provider != provider.ProviderCodex || current.CreatedAt != acc.CreatedAt {
+							return
+						}
+						unfence, _, _, ok := loadTracker.TryFenceAccount(accountID, false)
+						if !ok {
+							_ = st.SetAccountAlert(pctx, accountID, "account_busy", "请等待活跃请求完成后重新授权")
+							return
+						}
+						defer unfence()
+						if creds.Email != "" {
+							if dup, derr := st.FindDuplicateHiveByEmail(context.Background(), provider.ProviderCodex, creds.Email, accountID); derr == nil && dup != nil {
+								_ = st.SetAccountAlert(context.Background(), accountID, "duplicate_account", fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入", creds.Email, dup.ID))
+								log.Printf("codex device-auth %s rejected duplicate email %s (existing %s)", accountID, creds.Email, dup.ID)
+								eventBus.Broadcast("refresh")
+								return
+							}
+						}
+						if err := installCodex(pctx, accountID, volDir, creds, func() error { return codexbridge.SaveCredentials(volDir, creds) }); err != nil {
+							log.Printf("install Codex credentials for %s: %v", accountID, err)
+							return
+						}
+						_ = st.SetAccountAlert(context.Background(), accountID, "", "")
+						markHiveAuthReadyLocked(context.Background(), accountID, "device-auth", `{"provider":"codex"}`)
+						eventBus.Broadcast("refresh")
 					}()
 					writeJSON(w, http.StatusOK, map[string]any{
-						"provider":          provider.ProviderCodex,
-						"auth_mode":         codexbridge.AuthModeSIWC,
-						"callback_required": true,
-						"verification_url":  sess.AuthURL,
+						"provider":         provider.ProviderCodex,
+						"device_auth_id":   ch.DeviceAuthID,
+						"user_code":        ch.UserCode,
+						"verification_url": ch.VerificationURL,
+						"interval_seconds": ch.IntervalSeconds,
 					})
 					return
 				case provider.ProviderGrok:
