@@ -25,6 +25,7 @@ build: web-build
 	mkdir -p $(BIN_DIR)
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/apiary-server ./cmd/apiary-server
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/apiary-netd ./cmd/apiary-netd
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/apiary-egressd ./cmd/apiary-egressd
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/apiary-worker ./cmd/apiary-worker
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/apiary-mcp-helper ./cmd/apiary-mcp-helper
 
@@ -32,6 +33,7 @@ build-linux: web-build
 	mkdir -p $(BIN_DIR)/linux-amd64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-server ./cmd/apiary-server
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-netd ./cmd/apiary-netd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-egressd ./cmd/apiary-egressd
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-init ./cmd/apiary-init
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-worker ./cmd/apiary-worker
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/apiary-mcp-helper ./cmd/apiary-mcp-helper

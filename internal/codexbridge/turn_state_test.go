@@ -1,6 +1,7 @@
 package codexbridge
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -235,5 +236,68 @@ func TestCallKindForAuxiliaryCompactions(t *testing.T) {
 		if got := CallKind(h, []byte(tc.body)); got != tc.want {
 			t.Errorf("%s %s: got %q, want %q", tc.header, tc.body, got, tc.want)
 		}
+	}
+}
+
+func TestCodexLiteForcesParallelToolCallsFalse(t *testing.T) {
+	h := &WorkerHandler{basePrompts: map[string]string{"gpt-6-luna": "base"}, modelsFetched: time.Now()}
+	cases := []struct {
+		name           string
+		body           string
+		liteFromHeader bool
+		wantParallel   bool
+	}{
+		{
+			name:           "lite header with omitted parallel_tool_calls",
+			body:           `{"model":"gpt-6-luna","input":"hi"}`,
+			liteFromHeader: true,
+			wantParallel:   false,
+		},
+		{
+			name:           "lite header overrides explicit parallel_tool_calls true",
+			body:           `{"model":"gpt-6-luna","input":"hi","parallel_tool_calls":true}`,
+			liteFromHeader: true,
+			wantParallel:   false,
+		},
+		{
+			name:           "lite metadata string forces false",
+			body:           `{"model":"gpt-6-luna","input":"hi","parallel_tool_calls":true,"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}`,
+			liteFromHeader: false,
+			wantParallel:   false,
+		},
+		{
+			name:           "lite metadata bool forces false",
+			body:           `{"model":"gpt-6-luna","input":"hi","client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":true}}`,
+			liteFromHeader: false,
+			wantParallel:   false,
+		},
+		{
+			name:           "body-only additional_tools without lite header keeps default true",
+			body:           `{"model":"gpt-6-luna","input":"hi","reasoning":{"context":"all_turns"}}`,
+			liteFromHeader: false,
+			wantParallel:   true,
+		},
+		{
+			name:           "regular non-lite defaults to true when omitted",
+			body:           `{"model":"gpt-6-luna","input":"hi"}`,
+			liteFromHeader: false,
+			wantParallel:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := h.prepareResponsesRequestWithLite(t.Context(), "", []byte(tc.body), tc.liteFromHeader)
+			if err != nil {
+				t.Fatalf("prepareResponsesRequest: %v", err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(p.body, &got); err != nil {
+				t.Fatalf("unmarshal body: %v", err)
+			}
+			v, ok := got["parallel_tool_calls"].(bool)
+			if !ok || v != tc.wantParallel {
+				t.Fatalf("parallel_tool_calls = %#v (ok=%v), want %v; body=%s", got["parallel_tool_calls"], ok, tc.wantParallel, p.body)
+			}
+		})
 	}
 }

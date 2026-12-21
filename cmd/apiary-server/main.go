@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -25,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,11 +68,19 @@ func main() {
 		agybridge.RunToolGateArgs(os.Args[2:], os.Stdin, os.Stdout)
 		return
 	}
+	listenFlag := flag.String("listen", "", "override listen address (overrides APIARY_LISTEN_ADDR)")
+	instanceFlag := flag.String("instance", "", "override instance ID (overrides APIARY_INSTANCE_ID)")
+	egressdFlag := flag.String("egressd-sock", "", "override egressd unix socket path (overrides APIARY_EGRESSD_SOCK)")
+	flag.Parse()
+
 	strategy, strategyErr := scheduler.ParseStrategy(os.Getenv("APIARY_ROUTING_STRATEGY"))
 	if strategyErr != nil {
 		log.Fatal(strategyErr)
 	}
 	listenAddr := envOr("APIARY_LISTEN_ADDR", "127.0.0.1:8080")
+	if v := strings.TrimSpace(*listenFlag); v != "" {
+		listenAddr = v
+	}
 	dataDir := envOr("APIARY_DATA_DIR", "./data")
 	netdSock := envOr("APIARY_NETD_SOCK", filepath.Join(dataDir, "netd.sock"))
 	masterKey := strings.TrimSpace(os.Getenv("APIARY_MASTER_KEY"))
@@ -121,6 +131,13 @@ func main() {
 		}
 	})
 	defer egressMgr.StopAll()
+	egressdSock := strings.TrimSpace(os.Getenv("APIARY_EGRESSD_SOCK"))
+	if v := strings.TrimSpace(*egressdFlag); v != "" {
+		egressdSock = v
+	}
+	if egressdSock != "" {
+		egressMgr.SetRemoteDaemon(egressdSock)
+	}
 	if err := egressMgr.SyncShards(bgCtx); err != nil {
 		log.Printf("initial egress shard sync warning: %v", err)
 	}
@@ -246,6 +263,15 @@ func main() {
 		return id, netStatus, nil
 	}
 
+	instanceID := envOr("APIARY_INSTANCE_ID", fmt.Sprintf("pid-%d", os.Getpid()))
+	if v := strings.TrimSpace(*instanceFlag); v != "" {
+		instanceID = v
+	}
+	localWorkerSockDir := envOr("APIARY_LOCAL_WORKERS_DIR", filepath.Join(dataDir, "run", instanceID))
+	_ = os.RemoveAll(localWorkerSockDir)
+	_ = os.MkdirAll(localWorkerSockDir, 0o770)
+	defer func() { _ = os.RemoveAll(localWorkerSockDir) }()
+
 	localWorkers := newLocalWorkerManager()
 	localWorkers.observeModel = func(id string, o quality.Observation) {
 		ctx, cancel := context.WithTimeout(bgCtx, 2*time.Second)
@@ -255,6 +281,16 @@ func main() {
 		}
 	}
 	defer localWorkers.CloseAll()
+
+	localWorkerSockPath := func(accountID string) string {
+		return filepath.Join(localWorkerSockDir, accountID+".sock")
+	}
+	resolveWorkerSock := func(accountID string) string {
+		if p := localWorkers.SocketPath(accountID); p != "" {
+			return p
+		}
+		return claudebridge.WorkerSocketPath(dataDir, accountID)
+	}
 
 	resolveHostToolBin := func(tool, pinnedVer, envVar string) string {
 		if pinnedVer != "" {
@@ -353,6 +389,9 @@ func main() {
 			}
 		}
 		workerSock := claudebridge.WorkerSocketPath(dataDir, accountID)
+		if !provider.UsesContainer(acc.Provider) {
+			workerSock = localWorkerSockPath(accountID)
+		}
 		_ = os.MkdirAll(volDir, 0o770)
 		_ = os.MkdirAll(filepath.Dir(workerSock), 0o770)
 
@@ -453,7 +492,7 @@ func main() {
 			return "", false, err
 		}
 		if running {
-			return claudebridge.WorkerSocketPath(dataDir, accountID), false, nil
+			return resolveWorkerSock(accountID), false, nil
 		}
 		_, _, socket, err := ensureHivePodRunningLocked(ctx, accountID)
 		return socket, err == nil, err
@@ -555,7 +594,11 @@ func main() {
 		}
 	}
 
-	go reconcileHives(bgCtx)
+	var initialReconcileDone atomic.Bool
+	go func() {
+		reconcileHives(bgCtx)
+		initialReconcileDone.Store(true)
+	}()
 	go func() {
 		_, _ = codexbridge.RefreshLatestCodexVersion(bgCtx)
 	}()
@@ -610,7 +653,7 @@ func main() {
 								}
 								a = *current
 							}
-							return refreshWorkerUsage(rctx, dataDir, st, cooldownTracker, a)
+							return refreshWorkerUsageWithSocket(rctx, dataDir, resolveWorkerSock(a.ID), st, cooldownTracker, a)
 						})
 						if updated {
 							eventBus.Broadcast("refresh")
@@ -681,7 +724,7 @@ func main() {
 	}
 
 	catalog := &modelCatalog{
-		store: st, dir: dataDir, running: localWorkers.IsRunning,
+		store: st, dir: dataDir, running: localWorkers.IsRunning, socketPath: resolveWorkerSock,
 		rejected: func(ctx context.Context, a store.HiveAccount, headers http.Header) {
 			if workerRejection(a, resolveVolumeDir(a), headers).expire(ctx, st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
 				eventBus.Broadcast("refresh")
@@ -695,11 +738,47 @@ func main() {
 		log.Fatal(err)
 	}
 	defer func() { bgCancel(); probes.wg.Wait() }()
+	var draining atomic.Bool
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":   "draining",
+				"service":  "apiary-server",
+				"instance": instanceID,
+				"ready":    false,
+				"time":     time.Now().UTC().Format(time.RFC3339),
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":  "ok",
-			"service": "apiary-server",
-			"time":    time.Now().UTC().Format(time.RFC3339),
+			"status":   "ok",
+			"service":  "apiary-server",
+			"instance": instanceID,
+			"ready":    initialReconcileDone.Load(),
+			"time":     time.Now().UTC().Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() || !initialReconcileDone.Load() {
+			status := "starting"
+			if draining.Load() {
+				status = "draining"
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":   status,
+				"service":  "apiary-server",
+				"instance": instanceID,
+				"ready":    false,
+				"time":     time.Now().UTC().Format(time.RFC3339),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "ready",
+			"service":  "apiary-server",
+			"instance": instanceID,
+			"ready":    true,
+			"time":     time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 
@@ -863,7 +942,7 @@ func main() {
 		return filtered, nil
 	}
 
-	workerFwd, purgeForwardClient := gateway.NewManagedUnixWorkerForwarder(dataDir)
+	workerFwd, purgeForwardClient := gateway.NewManagedUnixWorkerForwarderWithResolver(resolveWorkerSock)
 
 	// Data Plane (/v1/messages, /v1/chat/completions, /v1/responses, /v1/models)
 	gw := &gateway.Gateway{
@@ -2060,7 +2139,7 @@ func main() {
 				})
 				return
 			}
-			sockPath := claudebridge.WorkerSocketPath(dataDir, accountID)
+			sockPath := resolveWorkerSock(accountID)
 			if !localWorkers.IsRunning(accountID) {
 				if _, _, s, serr := ensureHivePodRunning(r.Context(), accountID); serr != nil {
 					writeJSON(w, http.StatusOK, map[string]any{
@@ -3779,8 +3858,8 @@ func main() {
 	adminAuth := newAdminAuthController(masterKey, accessCode)
 	adminAuth.Register(mux)
 
-	// Unconditional CSRF middleware + single-access-code session guard.
-	handler := adminAuth.Wrap(csrfGuard(mux))
+	// Unconditional CSRF middleware + single-access-code session guard + canceled-conn guard.
+	handler := closeCanceledConn(adminAuth.Wrap(csrfGuard(mux)))
 
 	srv := &http.Server{
 		Addr:              listenAddr,
@@ -3789,21 +3868,39 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	drainTimeout := 180 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("APIARY_SHUTDOWN_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			drainTimeout = d
+		}
+	}
+
+	shutdownDone := make(chan struct{})
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
+		draining.Store(true)
+		log.Printf("apiary-server (%s) received shutdown signal, draining in-flight requests (timeout=%s)...", instanceID, drainTimeout)
 		bgCancel()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("apiary-server (%s) http shutdown warning: %v", instanceID, err)
+		}
 		localWorkers.CloseAll()
+		close(shutdownDone)
 	}()
 
-	log.Printf("apiary-server listening on %s (db=%s, netd=%s)", listenAddr, dbPath, netdSock)
+	egressMode := egressdSock
+	if egressMode == "" {
+		egressMode = "embedded"
+	}
+	log.Printf("apiary-server listening on %s (instance=%s, db=%s, netd=%s, egressd=%s)", listenAddr, instanceID, dbPath, netdSock, egressMode)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("apiary-server failed: %v", err)
 	}
+	<-shutdownDone
 }
 
 func envOr(key, fallback string) string {
@@ -3910,6 +4007,15 @@ func (h *sseHub) Broadcast(event string) {
 		default:
 		}
 	}
+}
+
+func closeCanceledConn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Err() != nil {
+			w.Header().Set("Connection", "close")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func csrfGuard(next http.Handler) http.Handler {

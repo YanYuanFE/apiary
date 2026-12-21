@@ -34,7 +34,8 @@ func (h *WorkerHandler) handleResponsesCompact(w http.ResponseWriter, r *http.Re
 	}
 
 	scopeKey := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
-	prepared, err := h.prepareResponsesRequest(r.Context(), scopeKey, rawBody)
+	liteFromHeader := strings.EqualFold(strings.TrimSpace(r.Header.Get(liteHeader)), "true")
+	prepared, err := h.prepareResponsesRequestWithLite(r.Context(), scopeKey, rawBody, liteFromHeader)
 	if err != nil {
 		code := "invalid_json"
 		if errors.Is(err, errPreviousResponseNotFound) {

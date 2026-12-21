@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	errBodyBusy = errors.New("gateway is processing other large requests, retry shortly")
-	errBodySize = errors.New("request body exceeds 512 MiB")
+	errBodyBusy            = errors.New("gateway is processing other large requests, retry shortly")
+	errBodySize            = errors.New("request body exceeds 512 MiB")
+	requestBodyReadTimeout = time.Minute
 )
 
 // A large inline-media turn counts against one shared decoded-byte budget
@@ -84,7 +85,7 @@ func (b *bodyReservation) readHTTP(w http.ResponseWriter, r *http.Request) ([]by
 		return local.raw, nil
 	}
 	ctl := http.NewResponseController(w)
-	if ctl.SetReadDeadline(time.Now().Add(time.Minute)) == nil {
+	if ctl.SetReadDeadline(time.Now().Add(requestBodyReadTimeout)) == nil {
 		defer ctl.SetReadDeadline(time.Time{})
 	}
 	wire := http.MaxBytesReader(w, r.Body, guard.MaxRequestBytes)
@@ -114,9 +115,19 @@ func (b *bodyReservation) readHTTP(w http.ResponseWriter, r *http.Request) ([]by
 		raw, err = b.read(rd)
 	}
 	if err == nil {
+		// If the underlying conn read hit a deadline or error that canceled the
+		// connection-level context, do not allow HTTP/1.1 keep-alive reuse.
+		if r.Context().Err() != nil {
+			w.Header().Set("Connection", "close")
+		}
 		r.Header.Del("Content-Encoding")
 		return raw, nil
 	}
+	// Any read error on r.Body (especially SetReadDeadline i/o timeout) causes Go's
+	// net/http connReader to cancel the connection-level context. Closing the
+	// connection prevents a poisoned keep-alive socket from returning "context canceled"
+	// to subsequent unrelated requests pooled by a reverse proxy (e.g. Caddy).
+	w.Header().Set("Connection", "close")
 	var maxErr *http.MaxBytesError
 	var timeout net.Error
 	switch {

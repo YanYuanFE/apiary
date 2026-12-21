@@ -33,6 +33,7 @@ type modelCatalog struct {
 	store      *store.Store
 	dir        string
 	running    func(string) bool
+	socketPath func(string) string
 	rejected   func(context.Context, store.HiveAccount, http.Header)
 	refreshing sync.Mutex
 }
@@ -105,6 +106,9 @@ func (c *modelCatalog) refresh(ctx context.Context) {
 			wg.Go(func() {
 				defer func() { <-slots }()
 				path := claudebridge.WorkerSocketPath(c.dir, a.ID)
+				if c.socketPath != nil {
+					path = c.socketPath(a.ID)
+				}
 				_, _, _ = c.read(ctx, a, path, false, 500*time.Millisecond)
 			})
 		case <-ctx.Done():

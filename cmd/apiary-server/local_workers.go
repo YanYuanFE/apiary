@@ -67,6 +67,15 @@ func (m *localWorkerManager) IsRunning(accountID string) bool {
 	return ok && !inst.draining
 }
 
+func (m *localWorkerManager) SocketPath(accountID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if inst, ok := m.workers[accountID]; ok {
+		return inst.spec.SockPath
+	}
+	return ""
+}
+
 func (m *localWorkerManager) RunningAccountIDs() map[string]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

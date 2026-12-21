@@ -102,6 +102,14 @@ func NewUnixWorkerForwarder(dataDir string) Forwarder {
 // NewManagedUnixWorkerForwarder returns both the streaming Forwarder and an account transport
 // cleanup function so deleted or rotated Hive Pods immediately close and release their idle HTTP clients.
 func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID string)) {
+	return NewManagedUnixWorkerForwarderWithResolver(func(accountID string) string {
+		return claudebridge.WorkerSocketPath(dataDir, accountID)
+	})
+}
+
+// NewManagedUnixWorkerForwarderWithResolver lets the server isolate per-instance local worker
+// Unix sockets (for blue/green zero-downtime upgrades) while still dialing shared Docker pod sockets.
+func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string) string) (Forwarder, func(accountID string)) {
 	var (
 		mu      sync.Mutex
 		clients = make(map[string]*http.Client)
@@ -124,11 +132,10 @@ func NewManagedUnixWorkerForwarder(dataDir string) (Forwarder, func(accountID st
 		if c, ok := clients[accountID]; ok {
 			return c
 		}
-		sockPath := claudebridge.WorkerSocketPath(dataDir, accountID)
 		c := &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "unix", sockPath)
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "unix", resolveSock(accountID))
 				},
 				MaxIdleConns:          8,
 				MaxIdleConnsPerHost:   8,

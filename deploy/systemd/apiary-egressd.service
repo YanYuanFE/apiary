@@ -1,0 +1,18 @@
+[Unit]
+Description=Apiary Standalone Egress Proxy Supervisor (Mihomo)
+Requires=apiary-netd.service
+After=apiary-netd.service network-online.target
+
+[Service]
+Type=simple
+User=apiary
+Group=apiary
+WorkingDirectory=/var/lib/apiary
+EnvironmentFile=/etc/apiary/apiary.env
+ExecStart=/opt/apiary/bin/apiary-egressd
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

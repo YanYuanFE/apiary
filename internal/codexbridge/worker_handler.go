@@ -247,7 +247,8 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	if r.Header.Get("X-Apiary-History") == "gateway" {
 		scopeKey = ""
 	}
-	prepared, err := h.prepareResponsesRequest(r.Context(), scopeKey, rawBody)
+	liteFromHeader := strings.EqualFold(strings.TrimSpace(r.Header.Get(liteHeader)), "true")
+	prepared, err := h.prepareResponsesRequestWithLite(r.Context(), scopeKey, rawBody, liteFromHeader)
 	if err != nil {
 		code := "invalid_json"
 		if errors.Is(err, errPreviousResponseNotFound) {
@@ -460,6 +461,10 @@ func (h *WorkerHandler) prepareResponsesBody(ctx context.Context, raw []byte) (o
 }
 
 func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey string, raw []byte) (*preparedResponses, error) {
+	return h.prepareResponsesRequestWithLite(ctx, scopeKey, raw, false)
+}
+
+func (h *WorkerHandler) prepareResponsesRequestWithLite(ctx context.Context, scopeKey string, raw []byte, liteFromHeader bool) (*preparedResponses, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var m map[string]any
@@ -652,8 +657,10 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 	m["store"] = false
 	m["stream"] = true
 	sanitizeCodexTextFormat(m)
+	liteMeta := cm[liteMetadata] == true || strings.EqualFold(strings.TrimSpace(liteFlag), "true")
+	hasLiteHeader := liteFromHeader || liteMeta
 	if !siwc {
-		applyCodexDefaults(m, lite)
+		applyCodexDefaults(m, lite, hasLiteHeader)
 	}
 	names := codexToolNames(m)
 	b, err := json.Marshal(m)
@@ -668,7 +675,7 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 		cacheKey:     cacheKey,
 		turn:         turn,
 		turnState:    strings.TrimSpace(turnState),
-		liteMetadata: cm[liteMetadata] == true || strings.EqualFold(liteFlag, "true"),
+		liteMetadata: liteMeta,
 		instructions: savedInstructions,
 		inputItems:   savedInputItems,
 	}, nil

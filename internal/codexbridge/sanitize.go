@@ -466,7 +466,7 @@ func codexAgentMessageAsUser(item map[string]any) (map[string]any, bool) {
 	return map[string]any{"type": "message", "role": "user", "content": content}, true
 }
 
-func applyCodexDefaults(m map[string]any, lite bool) {
+func applyCodexDefaults(m map[string]any, lite, hasLiteHeader bool) {
 	switch m["service_tier"] {
 	case "fast":
 		m["service_tier"] = "priority"
@@ -478,7 +478,11 @@ func applyCodexDefaults(m map[string]any, lite bool) {
 	if choice := m["tool_choice"]; choice == nil || choice == "" {
 		m["tool_choice"] = "auto"
 	}
-	if _, ok := m["parallel_tool_calls"]; !ok {
+	// OpenAI's Codex backend strictly rejects requests carrying the
+	// X-OpenAI-Internal-Codex-Responses-Lite header unless parallel_tool_calls is false.
+	if hasLiteHeader {
+		m["parallel_tool_calls"] = false
+	} else if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
 	}
 	if _, ok := m["text"]; !ok {

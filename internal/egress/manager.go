@@ -25,6 +25,7 @@ type Manager struct {
 	configDir  string
 	mihomoBin  string
 	supervisor *ShardSupervisor
+	remote     *DaemonClient
 	probeURL   string
 	dohURL     string
 
@@ -55,6 +56,22 @@ func (m *Manager) SetOnShardUp(fn func(shardID string)) {
 	}
 }
 
+// SetRemoteDaemon switches the manager into remote-egressd mode where a standalone
+// apiary-egressd process owns Mihomo shard supervision and fail-closed watchdogs.
+func (m *Manager) SetRemoteDaemon(sockPath string) {
+	if strings.TrimSpace(sockPath) == "" {
+		m.remote = nil
+		return
+	}
+	m.remote = NewDaemonClient(sockPath)
+}
+
+func (m *Manager) MihomoRunning() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mihomoRunning
+}
+
 func (m *Manager) hasMihomoBinary() bool {
 	if p, err := exec.LookPath(m.mihomoBin); err == nil && p != "" {
 		return true
@@ -64,7 +81,31 @@ func (m *Manager) hasMihomoBinary() bool {
 
 // SyncShards decrypts all persisted egress nodes, uses each node's permanently pinned LocalPort,
 // renders per-shard Mihomo YAML files (0600), stops any emptied shards, and reloads active shards.
+// When configured with a remote apiary-egressd daemon, shard supervision is delegated over Unix RPC
+// and only the local port cache is refreshed from SQLite.
 func (m *Manager) SyncShards(ctx context.Context) error {
+	if m.remote != nil {
+		running, err := m.remote.SyncShards(ctx)
+		if err != nil {
+			return err
+		}
+		nodes, err := m.store.ListEgressNodes(ctx)
+		if err != nil {
+			return err
+		}
+		newPorts := make(map[string]int, len(nodes))
+		for _, n := range nodes {
+			if n.LocalPort > 0 {
+				newPorts[n.ID] = n.LocalPort
+			}
+		}
+		m.mu.Lock()
+		m.localPorts = newPorts
+		m.mihomoRunning = running
+		m.mu.Unlock()
+		return nil
+	}
+
 	nodes, err := m.store.ListEgressNodes(ctx)
 	if err != nil {
 		return err
@@ -145,6 +186,12 @@ func (m *Manager) ResolveProxyURL(ctx context.Context, nodeID string) (string, e
 	if err != nil {
 		return "", err
 	}
+	if m.remote != nil && running && node.LocalPort > 0 {
+		m.mu.Lock()
+		m.localPorts[nodeID] = node.LocalPort
+		m.mu.Unlock()
+		return fmt.Sprintf("http://127.0.0.1:%d", node.LocalPort), nil
+	}
 	raw, err := m.box.Open(node.EncryptedConfig)
 	if err != nil {
 		return "", fmt.Errorf("decrypt egress node %s: %w", nodeID, err)
@@ -216,6 +263,9 @@ func (m *Manager) StartProbeLoop(ctx context.Context, interval time.Duration) {
 }
 
 func (m *Manager) StopAll() {
+	if m.remote != nil {
+		return
+	}
 	if m.supervisor != nil {
 		m.supervisor.StopAll()
 	}

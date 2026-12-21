@@ -1,9 +1,12 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,6 +156,77 @@ func TestHistoryExpansionReservesBeforeMerge(t *testing.T) {
 		hold.release()
 		if gw.largeBodyBytes.Load() != 0 {
 			t.Fatal("leaked reservation")
+		}
+	}
+}
+
+func TestReadHTTPTimeoutClosesKeepAliveConnection(t *testing.T) {
+	origTimeout := requestBodyReadTimeout
+	requestBodyReadTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { requestBodyReadTimeout = origTimeout })
+
+	gw := new(Gateway)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		hold := &bodyReservation{gw: gw}
+		defer hold.release()
+		if _, fail := hold.readHTTP(w, r); fail != nil {
+			writeErr(w, fail.status, "invalid_request_error", fail.code, fail.msg)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/overview", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.Context().Err(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"error":%q}`, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Send partial body, pause past requestBodyReadTimeout so SetReadDeadline fires,
+	// then flush the remaining bytes so the TCP stream stays clean if not closed.
+	body := `{"model":"gpt-6-luna","input":"hi"}`
+	if _, err := fmt.Fprintf(conn, "POST /slow HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n%s", len(body), body[:10]); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(90 * time.Millisecond)
+	_, _ = conn.Write([]byte(body[10:]))
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	br := bufio.NewReader(conn)
+	resp1, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read first response: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("resp1 status = %d, want 408", resp1.StatusCode)
+	}
+	if !resp1.Close {
+		t.Fatalf("expected Connection: close on timed-out body read to prevent keep-alive context poisoning")
+	}
+
+	// Verify the server actually closed the poisoned socket (not reused for a second request).
+	if _, err := fmt.Fprintf(conn, "GET /overview HTTP/1.1\r\nHost: test\r\n\r\n"); err == nil {
+		if resp2, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodGet}); rerr == nil {
+			_ = resp2.Body.Close()
+			t.Fatalf("expected poisoned keep-alive connection to be closed, but got HTTP %d", resp2.StatusCode)
 		}
 	}
 }

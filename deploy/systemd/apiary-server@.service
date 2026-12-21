@@ -1,0 +1,23 @@
+[Unit]
+Description=Apiary Control Plane & Gateway Instance (%i)
+Requires=apiary-netd.service apiary-egressd.service
+Wants=user@1000.service
+After=apiary-netd.service apiary-egressd.service user@1000.service network-online.target
+
+[Service]
+Type=simple
+User=apiary
+Group=apiary
+WorkingDirectory=/var/lib/apiary
+EnvironmentFile=/etc/apiary/apiary.env
+Environment=APIARY_SHUTDOWN_TIMEOUT=180s
+ExecStartPre=/usr/bin/test -S /run/user/1000/docker.sock
+ExecStart=/opt/apiary/bin/apiary-server -listen 127.0.0.1:%i -instance %i -egressd-sock /var/lib/apiary/egressd.sock
+KillMode=process
+TimeoutStopSec=200
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

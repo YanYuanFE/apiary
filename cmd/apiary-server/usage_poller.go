@@ -85,7 +85,10 @@ func usagePollTimeout(prov provider.ProviderName) time.Duration {
 }
 
 func refreshWorkerUsage(rctx context.Context, dataDir string, st *store.Store, cooldownTracker *accountCooldownTracker, a store.HiveAccount) bool {
-	sockPath := claudebridge.WorkerSocketPath(dataDir, a.ID)
+	return refreshWorkerUsageWithSocket(rctx, dataDir, claudebridge.WorkerSocketPath(dataDir, a.ID), st, cooldownTracker, a)
+}
+
+func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string, st *store.Store, cooldownTracker *accountCooldownTracker, a store.HiveAccount) bool {
 	timeout := usagePollTimeout(a.Provider)
 	wClient, cerr := waitForWorkerUnixClientWithWait(rctx, sockPath, timeout, 2*time.Second)
 	if cerr != nil {

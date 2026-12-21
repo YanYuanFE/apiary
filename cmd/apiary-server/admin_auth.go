@@ -227,8 +227,8 @@ func (a *adminAuthController) Wrap(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 1. Data plane (/v1/*) and health probe stay independent of admin console session.
-		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/v1/") {
+		// 1. Data plane (/v1/*) and health/readiness probes stay independent of admin console session.
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || strings.HasPrefix(r.URL.Path, "/v1/") {
 			next.ServeHTTP(w, r)
 			return
 		}
