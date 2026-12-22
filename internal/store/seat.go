@@ -9,8 +9,8 @@ import (
 	"github.com/apiary-dev/apiary/internal/scheduler"
 )
 
-// RoutingSeat projects persisted entitlements and quota limits. Live capacity,
-// network health and quality holds are applied by the gateway independently.
+// RoutingSeat projects persisted entitlements and quota limits. Live capacity
+// and network health are applied by the gateway independently.
 func (a HiveAccount) RoutingSeat() scheduler.Seat {
 	var r5h, r7d, cdUntil time.Time
 	if a.Reset5hAt != "" {
@@ -75,8 +75,7 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 	}
 }
 
-// CanProbe also applies to candidate controls. It intentionally bypasses
-// only the quality hold and transient load, so held accounts can recover.
+// CanProbe checks whether a Codex account is ready and entitled to probe model.
 func (a HiveAccount) CanProbe(model string) bool {
 	return a.Provider == provider.ProviderCodex && a.RoutingSeat().Eligible(scheduler.RequestContext{
 		Provider: a.Provider, Model: model, RequiredGroupID: a.GroupID})

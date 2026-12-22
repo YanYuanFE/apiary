@@ -1916,21 +1916,12 @@ func pickAndAcquire(
 			if s.MaxActive > 0 && s.ActiveConcurrency >= s.MaxActive {
 				continue
 			}
-			// Retain affinity within a quality tier. A verified tool wakeup
-			// must stay on the account that owns its live process.
-			sticky := reqCtx.StickyPodID == s.AccountID
-			if sticky && (reqCtx.IsToolWakeup || !s.QualitySuspect) {
+			if reqCtx.StickyPodID == s.AccountID {
 				best, found = s, true
 				break
 			}
-			priority := scheduler.CompareQuality(s, best)
-			switch {
-			case !found, priority < 0:
+			if !found || scheduler.CompareSmart(s, best, reqCtx.Now) < 0 {
 				best, found = s, true
-			case priority > 0 || best.AccountID == reqCtx.StickyPodID:
-				continue
-			case sticky || scheduler.CompareSmart(s, best, reqCtx.Now) < 0:
-				best = s
 			}
 		}
 		if found {
@@ -2276,9 +2267,6 @@ func (gw *Gateway) pickCooldownProbeAndAcquire(
 		return scheduler.Seat{}, nil, false
 	}
 	slices.SortFunc(cands, func(a, b probeCand) int {
-		if c := scheduler.CompareQuality(a.seat, b.seat); c != 0 {
-			return c
-		}
 		if !a.until.Equal(b.until) {
 			if a.until.Before(b.until) {
 				return -1

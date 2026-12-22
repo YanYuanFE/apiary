@@ -195,36 +195,12 @@ CREATE TABLE IF NOT EXISTS system_settings (
 `
 
 const schemaQuality = `
-CREATE TABLE IF NOT EXISTS codex_model_catalog (
- account_id TEXT PRIMARY KEY REFERENCES hive_accounts(id) ON DELETE CASCADE,
- models TEXT NOT NULL DEFAULT '[]',
- attempted INTEGER NOT NULL,
- refreshed INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS codex_quality_budget(day TEXT PRIMARY KEY, used INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS codex_quality (
  account_id TEXT PRIMARY KEY REFERENCES hive_accounts(id) ON DELETE CASCADE,
- state TEXT NOT NULL DEFAULT '{"status":"unknown"}',
+ state TEXT NOT NULL DEFAULT '{}',
  observed INTEGER NOT NULL DEFAULT 0,
  mismatches INTEGER NOT NULL DEFAULT 0,
  last TEXT NOT NULL DEFAULT 'null',
  mismatch TEXT NOT NULL DEFAULT 'null'
-);
-CREATE TABLE IF NOT EXISTS codex_quality_runs (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- account_id TEXT NOT NULL REFERENCES hive_accounts(id) ON DELETE CASCADE,
- group_id TEXT NOT NULL,
- profile TEXT NOT NULL,
- finished INTEGER NOT NULL,
- score REAL,
- result TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_quality_history ON codex_quality_runs(account_id,id);
-CREATE INDEX IF NOT EXISTS idx_quality_peers ON codex_quality_runs(group_id,profile,finished);
-CREATE TABLE IF NOT EXISTS codex_quality_baselines (
- group_id TEXT NOT NULL,
- profile TEXT NOT NULL,
- run_id INTEGER NOT NULL REFERENCES codex_quality_runs(id) ON DELETE CASCADE,
- PRIMARY KEY(group_id,profile)
 );
 `

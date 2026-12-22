@@ -723,20 +723,16 @@ func main() {
 		return canonical
 	}
 
-	catalog := &modelCatalog{
-		store: st, dir: dataDir, running: localWorkers.IsRunning, socketPath: resolveWorkerSock,
-		rejected: func(ctx context.Context, a store.HiveAccount, headers http.Header) {
-			if workerRejection(a, resolveVolumeDir(a), headers).expire(ctx, st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
-				eventBus.Broadcast("refresh")
-			}
-		},
-	}
-
 	mux := http.NewServeMux()
-	probes := &qualityService{ctx: bgCtx, store: st, dir: dataDir, load: loadTracker, lock: lockAccountOp, start: startProbeWorker, stop: stopTemporaryWorker, models: catalog.models, refreshModels: catalog.refresh}
-	if err := probes.register(mux); err != nil {
-		log.Fatal(err)
+	probes := &qualityService{
+		ctx:   bgCtx,
+		store: st,
+		load:  loadTracker,
+		lock:  lockAccountOp,
+		start: startProbeWorker,
+		stop:  stopTemporaryWorker,
 	}
+	probes.register(mux)
 	defer func() { bgCancel(); probes.wg.Wait() }()
 	var draining atomic.Bool
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -978,13 +974,6 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
-			var qualityStatus map[string]string
-			if probes.config().AutoPause {
-				qualityStatus, err = st.QualityRouting(ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
 			netMap, netReachable := netdClient.ListHivesCached(ctx)
 			volSnaps := make([]provider.ClaudeVolumeModels, len(accs))
 			// Gated-model knowledge is scoped per group so one contributor group's catalog never
@@ -1021,10 +1010,7 @@ func main() {
 					}
 				}
 				netGateDown := provider.UsesContainer(a.Provider) && (!netReachable || !netMap[a.ID].GateOpen)
-				status := qualityStatus[a.ID]
 				seat := a.RoutingSeat()
-				seat.QualityHold = status == quality.Degraded || status == quality.Recovering
-				seat.QualitySuspect = status == quality.Suspect
 				seat.NoEgress = seat.NoEgress || netGateDown
 				seat.ActiveConcurrency = act
 				seat.ParkedSlots = prk
@@ -2159,7 +2145,11 @@ func main() {
 				}
 			}
 			refresh := r.URL.Query().Get("refresh")
-			parsed, status, derr := catalog.read(r.Context(), *acc, sockPath, refresh == "1" || refresh == "true", 10*time.Second)
+			parsed, status, derr := readWorkerModels(r.Context(), sockPath, refresh == "1" || refresh == "true", 10*time.Second, func(h http.Header) {
+				if workerRejection(*acc, resolveVolumeDir(*acc), h).expire(r.Context(), st, cooldownTracker, "models_probe", `{"reason":"models_401"}`) {
+					eventBus.Broadcast("refresh")
+				}
+			})
 			if status == 0 {
 				if acc.Provider == provider.ProviderCodex {
 					writeJSON(w, http.StatusBadGateway, map[string]any{

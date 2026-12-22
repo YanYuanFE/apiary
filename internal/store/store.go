@@ -888,14 +888,6 @@ func (s *Store) PruneOldLogs(ctx context.Context, retention time.Duration) (int6
 	if err != nil {
 		return 0, err
 	}
-	res4, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_runs WHERE finished < unixepoch(?) AND id NOT IN (SELECT run_id FROM codex_quality_baselines)`, cutoff)
-	if err != nil {
-		return 0, err
-	}
-	res5, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_budget WHERE day < date(?)`, cutoff)
-	if err != nil {
-		return 0, err
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -903,9 +895,7 @@ func (s *Store) PruneOldLogs(ctx context.Context, retention time.Duration) (int6
 	n1, _ := res1.RowsAffected()
 	n2, _ := res2.RowsAffected()
 	n3, _ := res3.RowsAffected()
-	n4, _ := res4.RowsAffected()
-	n5, _ := res5.RowsAffected()
-	return n1 + n2 + n3 + n4 + n5, nil
+	return n1 + n2 + n3, nil
 }
 
 // RecordFamilyCooldown marks a single model family on accountID as rate-limited until now+dur
