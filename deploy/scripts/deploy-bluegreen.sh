@@ -109,6 +109,7 @@ fi
 echo "==> Switching Caddy upstream ${ACTIVE_PORT} -> ${NEXT_PORT}"
 TMP_CADDY="$(mktemp)"
 sed -E "s/127\.0\.0\.1:${ACTIVE_PORT}\b/127.0.0.1:${NEXT_PORT}/g" "${CADDY_SITE}" > "${TMP_CADDY}"
+chmod 0644 "${TMP_CADDY}"
 BACKUP_CADDY="${CADDY_SITE}.bak-${TS}"
 cp -a "${CADDY_SITE}" "${BACKUP_CADDY}"
 mv -f "${TMP_CADDY}" "${CADDY_SITE}"
