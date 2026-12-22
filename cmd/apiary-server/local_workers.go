@@ -112,14 +112,13 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 		m.mu.Unlock()
 	}
 
-	httpCli, err := buildProxyHTTPClient(spec.ProxyURL)
-	if err != nil {
-		return fmt.Errorf("invalid proxy url for local worker: %w", err)
-	}
-
 	var handler localWorkerRunner
 	switch spec.Provider {
 	case provider.ProviderCodex:
+		codexCli, err := codexbridge.NewHTTPClient(spec.ProxyURL)
+		if err != nil {
+			return fmt.Errorf("invalid proxy url for codex worker: %w", err)
+		}
 		handler = codexbridge.NewWorkerHandler(codexbridge.Config{
 			ObserveModel: func(o quality.Observation) {
 				if m.observeModel != nil {
@@ -130,9 +129,13 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			IssuerURL:    os.Getenv("APIARY_CODEX_ISSUER"),
 			CodexBaseURL: os.Getenv("APIARY_CODEX_BASE_URL"),
 			ClientKind:   os.Getenv("APIARY_CODEX_CLIENT"),
-			HTTPClient:   httpCli,
+			HTTPClient:   codexCli,
 		})
 	case provider.ProviderGrok:
+		httpCli, err := buildProxyHTTPClient(spec.ProxyURL)
+		if err != nil {
+			return fmt.Errorf("invalid proxy url for local worker: %w", err)
+		}
 		handler = grokbridge.NewWorkerHandler(grokbridge.Config{
 			VolumeDir:  spec.VolumeDir,
 			GrokBin:    spec.RuntimeBin,

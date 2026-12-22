@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,12 +91,37 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/responses") || h.sockets.limits.skip(host, 0, time.Now()) {
 		return nil, nil
 	}
-	tr, ok := h.cfg.HTTPClient.Transport.(*http.Transport)
-	if h.cfg.HTTPClient.Transport == nil {
-		tr, ok = http.DefaultTransport.(*http.Transport)
-	}
-	// Keep custom transports on HTTP when the dialer cannot honor their settings.
-	if !ok || tr.DialTLSContext != nil || tr.DialTLS != nil || tr.GetProxyConnectHeader != nil || len(tr.ProxyConnectHeader) > 0 || tr.OnProxyConnectResponse != nil || (tr.Dial != nil && tr.DialContext == nil) {
+	var dialer websocket.Dialer
+	switch tr := h.cfg.HTTPClient.Transport.(type) {
+	case *codexTransport:
+		// Use the account's proxy-aware raw dialer + rustls/aws-lc-rs uTLS profile for WSS.
+		dialer = websocket.Dialer{
+			NetDialContext:    tr.dialer.dialRaw,
+			NetDialTLSContext: tr.dialer.dialWSTLS,
+			HandshakeTimeout:  30 * time.Second,
+			EnableCompression: true,
+		}
+	case *http.Transport:
+		// Keep custom transports on HTTP when the dialer cannot honor their settings.
+		if tr.DialTLSContext != nil || tr.DialTLS != nil || tr.GetProxyConnectHeader != nil || len(tr.ProxyConnectHeader) > 0 || tr.OnProxyConnectResponse != nil || (tr.Dial != nil && tr.DialContext == nil) {
+			return nil, nil
+		}
+		dialer = websocket.Dialer{NetDialContext: tr.DialContext, Proxy: tr.Proxy, HandshakeTimeout: 30 * time.Second, EnableCompression: true}
+		if tr.TLSClientConfig != nil {
+			dialer.TLSClientConfig = tr.TLSClientConfig.Clone()
+			dialer.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+	case nil:
+		defTr, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, nil
+		}
+		dialer = websocket.Dialer{NetDialContext: defTr.DialContext, Proxy: defTr.Proxy, HandshakeTimeout: 30 * time.Second, EnableCompression: true}
+		if defTr.TLSClientConfig != nil {
+			dialer.TLSClientConfig = defTr.TLSClientConfig.Clone()
+			dialer.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+	default:
 		return nil, nil
 	}
 
@@ -151,7 +177,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 			obj["previous_response_id"] = after
 			obj["input"] = delta
 		}
-		msg, err := json.Marshal(obj)
+		msg, err := marshalOrderedResponseCreate(obj)
 		if err != nil || h.sockets.limits.skip(host, len(msg), time.Now()) {
 			s.conn.Close()
 			return nil, err
@@ -163,7 +189,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		delete(obj, "previous_response_id")
 		obj["input"] = input
 	}
-	msg, err := json.Marshal(obj)
+	msg, err := marshalOrderedResponseCreate(obj)
 	if err != nil || h.sockets.limits.skip(host, len(msg), time.Now()) {
 		return nil, err
 	}
@@ -178,11 +204,6 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		u.Scheme = "wss"
 	default:
 		return nil, nil
-	}
-	dialer := websocket.Dialer{NetDialContext: tr.DialContext, Proxy: tr.Proxy, HandshakeTimeout: 30 * time.Second, EnableCompression: true}
-	if tr.TLSClientConfig != nil {
-		dialer.TLSClientConfig = tr.TLSClientConfig.Clone()
-		dialer.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	}
 	conn, handshake, err := dialer.DialContext(req.Context(), u.String(), header)
 	if err != nil {
@@ -482,4 +503,81 @@ func readSocketEvent(conn *websocket.Conn) ([]byte, socketEvent, error) {
 		}
 		return compact.Bytes(), ev, nil
 	}
+}
+
+// officialResponseCreateKeyOrder matches official Codex CLI's response.create wire key order
+// (locked in codex-proxy-rs tests/transport/websocket/fingerprint.rs).
+var officialResponseCreateKeyOrder = []string{
+	"type",
+	"model",
+	"instructions",
+	"previous_response_id",
+	"input",
+	"tools",
+	"tool_choice",
+	"parallel_tool_calls",
+	"reasoning",
+	"store",
+	"stream",
+	"include",
+	"prompt_cache_key",
+	"generate",
+	"client_metadata",
+	"request_country",
+}
+
+// marshalOrderedResponseCreate serializes a response.create payload with official top-level key
+// ordering instead of Go's alphabetical map[string]any ordering.
+func marshalOrderedResponseCreate(obj map[string]any) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	written := make(map[string]bool, len(obj))
+	first := true
+	writeEntry := func(k string, v any) error {
+		keyBytes, err := json.Marshal(k)
+		if err != nil {
+			return err
+		}
+		valBytes, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		buf.Write(keyBytes)
+		buf.WriteByte(':')
+		buf.Write(valBytes)
+		return nil
+	}
+
+	for _, k := range officialResponseCreateKeyOrder {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		if err := writeEntry(k, v); err != nil {
+			return nil, err
+		}
+		written[k] = true
+	}
+
+	if len(written) < len(obj) {
+		extra := make([]string, 0, len(obj)-len(written))
+		for k := range obj {
+			if !written[k] {
+				extra = append(extra, k)
+			}
+		}
+		sort.Strings(extra)
+		for _, k := range extra {
+			if err := writeEntry(k, obj[k]); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }

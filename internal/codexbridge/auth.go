@@ -221,11 +221,15 @@ func (c *Config) normalize() {
 		c.ClientID = DefaultCodexClient
 	}
 	if c.HTTPClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.IdleConnTimeout = 30 * time.Second
 		// Streaming responses must not use a hard http.Client.Timeout (which cuts off
 		// long generations mid-stream at 60s); lifecycle is governed by request context.
-		c.HTTPClient = &http.Client{Transport: tr}
+		if cli, err := NewHTTPClient(""); err == nil {
+			c.HTTPClient = cli
+		} else {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.IdleConnTimeout = 30 * time.Second
+			c.HTTPClient = &http.Client{Transport: tr}
+		}
 	}
 }
 

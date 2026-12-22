@@ -1568,11 +1568,13 @@ func main() {
 			if targetAcc.Provider == provider.ProviderCodex {
 				if creds, cerr := codexbridge.LoadCredentials(resolveVolumeDir(*targetAcc)); cerr == nil && creds != nil && creds.IsSIWC() {
 					revokeSIWCCreds = creds
-					cli := &http.Client{Timeout: 15 * time.Second}
+					cli, _ := codexbridge.NewHTTPClientWithTimeout("", 15*time.Second)
 					if strings.TrimSpace(targetAcc.EgressNodeID) != "" {
 						if resolved, perr := egressMgr.ResolveProxyURL(cleanCtx, targetAcc.EgressNodeID); perr == nil && strings.TrimSpace(resolved) != "" {
-							if parsedProxy, uerr := url.Parse(resolved); uerr == nil {
-								cli = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)}}
+							if c, cerr := codexbridge.NewHTTPClientWithTimeout(resolved, 15*time.Second); cerr == nil {
+								cli = c
+							} else {
+								cli = nil
 							}
 						} else {
 							// Fail-closed: never revoke over host IP when an egress node is bound.
@@ -2581,7 +2583,12 @@ func main() {
 							ps.cancel()
 						}
 					}
-					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: httpCli}
+					codexAuthCli, cerr := codexbridge.NewHTTPClientWithTimeout(proxyURL, 30*time.Second)
+					if cerr != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + cerr.Error()})
+						return
+					}
+					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: codexAuthCli}
 					ch, err := codexbridge.StartDeviceAuth(r.Context(), cfg)
 					if err != nil {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -2791,7 +2798,7 @@ func main() {
 						writeJSON(w, http.StatusGone, map[string]any{"error": "当前登录会话已过期，请重新生成授权链接"})
 						return
 					}
-					httpCli := &http.Client{Timeout: 30 * time.Second}
+					var siwcProxyURL string
 					if strings.TrimSpace(accObj.EgressNodeID) != "" {
 						resolved, perr := egressMgr.ResolveProxyURL(r.Context(), accObj.EgressNodeID)
 						if perr != nil || strings.TrimSpace(resolved) == "" {
@@ -2802,15 +2809,12 @@ func main() {
 							writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
 							return
 						}
-						parsedProxy, uerr := url.Parse(resolved)
-						if uerr != nil {
-							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + uerr.Error()})
-							return
-						}
-						httpCli = &http.Client{
-							Timeout:   30 * time.Second,
-							Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)},
-						}
+						siwcProxyURL = resolved
+					}
+					httpCli, uerr := codexbridge.NewHTTPClientWithTimeout(siwcProxyURL, 30*time.Second)
+					if uerr != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + uerr.Error()})
+						return
 					}
 					creds, cerr := codexbridge.CompleteSIWCAuth(r.Context(), codexbridge.Config{HTTPClient: httpCli}, pending.session, rawCode)
 					if cerr != nil {
@@ -3014,11 +3018,13 @@ func main() {
 				if accBefore != nil && accBefore.Provider == provider.ProviderCodex && volDir != "" {
 					if creds, cerr := codexbridge.LoadCredentials(volDir); cerr == nil && creds != nil && creds.IsSIWC() {
 						resetSIWCCreds = creds
-						cli := &http.Client{Timeout: 15 * time.Second}
+						cli, _ := codexbridge.NewHTTPClientWithTimeout("", 15*time.Second)
 						if strings.TrimSpace(accBefore.EgressNodeID) != "" {
 							if resolved, perr := egressMgr.ResolveProxyURL(r.Context(), accBefore.EgressNodeID); perr == nil && strings.TrimSpace(resolved) != "" {
-								if parsedProxy, uerr := url.Parse(resolved); uerr == nil {
-									cli = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(parsedProxy)}}
+								if c, cerr := codexbridge.NewHTTPClientWithTimeout(resolved, 15*time.Second); cerr == nil {
+									cli = c
+								} else {
+									cli = nil
 								}
 							} else {
 								cli = nil

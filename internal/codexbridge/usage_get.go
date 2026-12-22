@@ -36,7 +36,10 @@ func getUsage(client *http.Client, req *http.Request) (*http.Response, error) {
 	if tr == nil {
 		tr = http.DefaultTransport
 	}
-	if base, ok := tr.(*http.Transport); ok {
+	switch base := tr.(type) {
+	case *codexTransport:
+		fresh.Transport = base.cloneDisableKeepAlives()
+	case *http.Transport:
 		own := base.Clone()
 		own.DisableKeepAlives = true
 		fresh.Transport = own
