@@ -15,6 +15,7 @@ import (
 
 	"github.com/apiary-dev/apiary/internal/codexbridge"
 	"github.com/apiary-dev/apiary/internal/gateway"
+	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/quality"
 	"github.com/apiary-dev/apiary/internal/store"
@@ -80,21 +81,24 @@ type qualityJob struct {
 type qualitySnapshot struct {
 	Jobs     map[string]qualityJob      `json:"jobs"`
 	Accounts map[string]quality.Summary `json:"accounts"`
+	Models   []provider.ModelOption     `json:"models,omitempty"`
 }
 
 type qualityService struct {
-	ctx     context.Context
-	store   *store.Store
-	lock    func(string) func()
-	start   func(context.Context, string) (string, bool, error)
-	stop    func(context.Context, string)
-	updates *sseHub
-	load    *gateway.PodLoadTracker
-	mu      sync.Mutex
-	jobs    map[string]*qualityJob
-	pending []string
-	running int
-	wg      sync.WaitGroup
+	ctx        context.Context
+	store      *store.Store
+	lock       func(string) func()
+	start      func(context.Context, string) (string, bool, error)
+	stop       func(context.Context, string)
+	running    func(string) bool
+	socketPath func(string) string
+	updates    *sseHub
+	load       *gateway.PodLoadTracker
+	mu         sync.Mutex
+	jobs       map[string]*qualityJob
+	pending    []string
+	runningCnt int
+	wg         sync.WaitGroup
 }
 
 func (q *qualityService) register(mux *http.ServeMux) {
@@ -110,7 +114,27 @@ func (q *qualityService) notify() {
 	}
 }
 
-func (q *qualityService) snapshot(ctx context.Context) (qualitySnapshot, error) {
+func (q *qualityService) liveModels(ctx context.Context, probeWorker bool) []provider.ModelOption {
+	if ms := codexbridge.SharedCodexModels(); len(ms) > 0 {
+		return ms
+	}
+	if probeWorker && q.running != nil && q.socketPath != nil {
+		if accs, err := q.store.ListHiveAccounts(ctx, provider.ProviderCodex); err == nil {
+			for _, a := range accs {
+				if a.Status != hive.StatusReady || !q.running(a.ID) {
+					continue
+				}
+				parsed, status, err := readWorkerModels(ctx, q.socketPath(a.ID), false, 3*time.Second, nil)
+				if err == nil && status == http.StatusOK && len(parsed.Models) > 0 {
+					return parsed.Models
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (q *qualityService) snapshot(ctx context.Context, probeModels bool) (qualitySnapshot, error) {
 	q.mu.Lock()
 	snap := qualitySnapshot{Jobs: make(map[string]qualityJob, len(q.jobs))}
 	for id, j := range q.jobs {
@@ -119,6 +143,9 @@ func (q *qualityService) snapshot(ctx context.Context) (qualitySnapshot, error) 
 	q.mu.Unlock()
 	var err error
 	snap.Accounts, err = q.store.QualitySummaries(ctx)
+	if err == nil {
+		snap.Models = q.liveModels(ctx, probeModels)
+	}
 	return snap, err
 }
 
@@ -136,18 +163,18 @@ func (q *qualityService) enqueue(id string, p quality.Profile) bool {
 }
 
 func (q *qualityService) dispatch() {
-	for q.running < 2 && len(q.pending) > 0 && q.ctx.Err() == nil {
+	for q.runningCnt < 2 && len(q.pending) > 0 && q.ctx.Err() == nil {
 		id := q.pending[0]
 		q.pending = q.pending[1:]
 		job := q.jobs[id]
 		ctx, cancel := context.WithTimeout(q.ctx, 5*time.Minute)
 		job.cancel = cancel
-		q.running++
+		q.runningCnt++
 		q.wg.Go(func() {
 			defer cancel()
 			q.run(ctx, job)
 			q.mu.Lock()
-			q.running--
+			q.runningCnt--
 			delete(q.jobs, id)
 			q.dispatch()
 			q.notify()
@@ -262,7 +289,7 @@ func (q *qualityService) events(w http.ResponseWriter, r *http.Request) {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
-		snap, err := q.snapshot(ctx)
+		snap, err := q.snapshot(ctx, false)
 		if err != nil {
 			return
 		}
@@ -293,7 +320,7 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 	invalid := func() { writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请检查 Codex 账号与检测参数"}) }
 
 	if r.Method == http.MethodGet {
-		snap, err := q.snapshot(ctx)
+		snap, err := q.snapshot(ctx, true)
 		if err != nil {
 			failed()
 			return

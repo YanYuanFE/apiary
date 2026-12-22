@@ -55,15 +55,6 @@ var claudeBuiltinCatalog = []ModelOption{
 	{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Family: "haiku"},
 }
 
-var codexBuiltinCatalog = []ModelOption{
-	{ID: "gpt-5.4", Name: "GPT-5.4", Family: "gpt-5"},
-	{ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini", Family: "gpt-5-mini"},
-	{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Family: "codex"},
-	{ID: "gpt-5.2-codex", Name: "GPT-5.2 Codex", Family: "codex"},
-	{ID: "gpt-5.1-codex-max", Name: "GPT-5.1 Codex Max", Family: "codex"},
-	{ID: "gpt-5.1-codex-mini", Name: "GPT-5.1 Codex Mini", Family: "codex-mini"},
-}
-
 var grokBuiltinCatalog = []ModelOption{
 	{ID: "grok-4.7", Name: "Grok 4.7", Family: "grok"},
 	{ID: "grok-4.20", Name: "Grok 4.20", Family: "grok"},
@@ -97,7 +88,9 @@ var geminiBuiltinCatalog = []ModelOption{
 func BuiltinModels(prov ProviderName) []ModelOption {
 	switch prov {
 	case ProviderCodex:
-		return slices.Clone(codexBuiltinCatalog)
+		// Codex models are discovered live from upstream /backend-api/codex/models;
+		// do not expose a stale hardcoded fallback catalog.
+		return nil
 	case ProviderGrok:
 		return slices.Clone(grokBuiltinCatalog)
 	case ProviderAgy:

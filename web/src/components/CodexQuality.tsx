@@ -86,6 +86,7 @@ type Job = {
 type Snapshot = {
   accounts: Record<string, Summary>;
   jobs: Record<string, Job>;
+  models?: ModelOption[];
 };
 
 const domainLabels: Record<string, string> = {
@@ -159,11 +160,10 @@ export function useCodexQuality(
     [hives],
   );
   const models = useMemo(() => {
-    const list = fallbackModels?.length
-      ? fallbackModels
-      : [{ id: "gpt-6.3-astra", name: "gpt-6.3-astra" }];
-    return list;
-  }, [fallbackModels]);
+    if (data?.models?.length) return data.models;
+    if (fallbackModels?.length) return fallbackModels;
+    return [];
+  }, [data?.models, fallbackModels]);
 
   const loadSnapshot = useCallback(async () => {
     try {
@@ -183,7 +183,11 @@ export function useCodexQuality(
     const es = new EventSource("/api/v1/codex/quality/events");
     es.onmessage = (ev) => {
       try {
-        setData(JSON.parse(ev.data) as Snapshot);
+        const next = JSON.parse(ev.data) as Snapshot;
+        setData((prev) => ({
+          ...next,
+          models: next.models?.length ? next.models : prev?.models,
+        }));
       } catch {
         // Ignore malformed event payload.
       }
@@ -294,6 +298,20 @@ function QualityDialog({
     }
   }, [models, model]);
 
+  const activeEfforts = useMemo(() => {
+    const cur = models.find((m) => m.id === model);
+    const list = cur?.efforts?.filter((e) =>
+      (effortOptions as readonly string[]).includes(e),
+    );
+    return list && list.length > 0 ? list : [...effortOptions];
+  }, [models, model]);
+
+  useEffect(() => {
+    if (!activeEfforts.includes(effort)) {
+      setEffort(activeEfforts.includes("medium") ? "medium" : activeEfforts[0]);
+    }
+  }, [activeEfforts, effort]);
+
   const toggle = (id: string, checked: boolean) => {
     setSelected((prev) =>
       checked
@@ -362,14 +380,22 @@ function QualityDialog({
         </DialogHeader>
 
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-3">
-          <Select value={model} onValueChange={setModel}>
-            <SelectTrigger className="h-8 w-52 bg-[var(--card)] text-xs">
-              <SelectValue placeholder="选择模型" />
+          <Select
+            value={model}
+            onValueChange={setModel}
+            disabled={models.length === 0}
+          >
+            <SelectTrigger className="h-8 w-60 bg-[var(--card)] text-xs">
+              <SelectValue
+                placeholder={
+                  models.length === 0 ? "暂无可用 Codex 模型" : "选择模型"
+                }
+              />
             </SelectTrigger>
             <SelectContent>
               {models.map((m) => (
                 <SelectItem key={m.id} value={m.id} className="text-xs">
-                  {m.name || m.id}
+                  {m.id}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -380,7 +406,7 @@ function QualityDialog({
               <SelectValue placeholder="推理强度" />
             </SelectTrigger>
             <SelectContent>
-              {effortOptions.map((e) => (
+              {activeEfforts.map((e) => (
                 <SelectItem key={e} value={e} className="text-xs">
                   effort: {e}
                 </SelectItem>

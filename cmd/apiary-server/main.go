@@ -725,12 +725,14 @@ func main() {
 
 	mux := http.NewServeMux()
 	probes := &qualityService{
-		ctx:   bgCtx,
-		store: st,
-		load:  loadTracker,
-		lock:  lockAccountOp,
-		start: startProbeWorker,
-		stop:  stopTemporaryWorker,
+		ctx:        bgCtx,
+		store:      st,
+		load:       loadTracker,
+		lock:       lockAccountOp,
+		start:      startProbeWorker,
+		stop:       stopTemporaryWorker,
+		running:    localWorkers.IsRunning,
+		socketPath: resolveWorkerSock,
 	}
 	probes.register(mux)
 	defer func() { bgCancel(); probes.wg.Wait() }()
@@ -1242,6 +1244,10 @@ func main() {
 			return
 		}
 		claudeModels, _ := buildModelCatalog(r.Context(), provider.ProviderClaudeCode, "", true, false)
+		codexModels := codexbridge.SharedCodexModels()
+		if codexModels == nil {
+			codexModels = []provider.ModelOption{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"providers": []map[string]any{
 				{"id": string(provider.ProviderClaudeCode), "name": "Claude Code（Anthropic Pro / Max 订阅）", "supported": true},
@@ -1251,7 +1257,7 @@ func main() {
 			},
 			"models": map[string]any{
 				string(provider.ProviderClaudeCode): claudeModels,
-				string(provider.ProviderCodex):      provider.BuiltinModels(provider.ProviderCodex),
+				string(provider.ProviderCodex):      codexModels,
 				string(provider.ProviderGrok):       provider.BuiltinModels(provider.ProviderGrok),
 				string(provider.ProviderAgy):        provider.BuiltinModels(provider.ProviderAgy),
 			},

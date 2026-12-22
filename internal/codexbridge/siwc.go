@@ -745,16 +745,20 @@ func recordSharedCodexModels(models []provider.ModelOption) {
 	sharedCodexModelsMu.Unlock()
 }
 
-// mergeSIWCWithCodexModels appends models from the live Codex catalog (or built-in Codex
-// catalog when no legacy Codex worker has fetched yet) that are not explicitly hidden by
-// the account's /v1/models response.
+// SharedCodexModels returns a snapshot of the live Codex model list discovered
+// by running Codex workers in this process (empty if no worker has fetched yet).
+func SharedCodexModels() []provider.ModelOption {
+	sharedCodexModelsMu.RLock()
+	defer sharedCodexModelsMu.RUnlock()
+	return slices.Clone(sharedCodexModels)
+}
+
+// mergeSIWCWithCodexModels appends models from the live Codex catalog discovered
+// in this process that are not explicitly hidden by the account's /v1/models response.
 func mergeSIWCWithCodexModels(ms []provider.ModelOption, hidden []string) []provider.ModelOption {
 	sharedCodexModelsMu.RLock()
 	codex := slices.Clone(sharedCodexModels)
 	sharedCodexModelsMu.RUnlock()
-	if len(codex) == 0 {
-		codex = provider.BuiltinModels(provider.ProviderCodex)
-	}
 	for _, m := range codex {
 		if m.ID == "" || strings.Contains(m.ID, "/") || slices.Contains(hidden, m.ID) ||
 			slices.ContainsFunc(ms, func(o provider.ModelOption) bool { return o.ID == m.ID }) {
