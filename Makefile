@@ -1,4 +1,4 @@
-.PHONY: all build build-linux hive-image test test-race web-install web-build web-typecheck web-dist-seed clean
+.PHONY: all build build-linux build-codex-transportd build-codex-transportd-linux test-codex-transportd test-codex-e2e hive-image test test-race web-install web-build web-typecheck web-dist-seed clean
 
 BIN_DIR := bin
 LDFLAGS := -s -w
@@ -40,6 +40,22 @@ build-linux: web-build
 
 hive-image: build-linux
 	docker build --platform linux/amd64 -f deploy/Dockerfile.hive -t "$(APIARY_HIVE_IMAGE)" $(BIN_DIR)/linux-amd64
+
+test-codex-transportd:
+	cd transport/codex-rs && cargo test --locked
+
+test-codex-e2e:
+	cd transport/codex-rs && cargo build --locked
+	APIARY_REQUIRE_SIDECAR_E2E=1 APIARY_SIDECAR_BIN=$(CURDIR)/transport/codex-rs/target/debug/apiary-codex-transportd go test -race -count=1 ./internal/codexbridge -run 'TestSidecar.*RealRustBinary'
+
+build-codex-transportd:
+	cd transport/codex-rs && cargo build --release --locked
+	mkdir -p $(BIN_DIR)
+	cp transport/codex-rs/target/release/apiary-codex-transportd $(BIN_DIR)/apiary-codex-transportd
+
+build-codex-transportd-linux:
+	mkdir -p $(BIN_DIR)/linux-amd64
+	docker build --platform linux/amd64 --target export --output type=local,dest=$(BIN_DIR)/linux-amd64 transport/codex-rs
 
 test: web-dist-seed
 	go test -count=1 ./...

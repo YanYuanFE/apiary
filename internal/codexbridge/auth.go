@@ -240,9 +240,7 @@ func (c *Config) effectiveCodexVersion() string {
 	return LatestCodexVersion()
 }
 
-// ApplyClientHeaders attaches the Codex CLI / Desktop originator and User-Agent headers
-// required by ChatGPT's backend (/codex/responses, /codex/models, /wham/usage, /oauth/token).
-func ApplyClientHeaders(h http.Header, version, clientKind string) {
+func codexUserAgent(version, clientKind string) string {
 	if strings.TrimSpace(version) == "" {
 		version = LatestCodexVersion()
 	}
@@ -261,12 +259,26 @@ func ApplyClientHeaders(h http.Header, version, clientKind string) {
 		term = "WindowsTerminal"
 	}
 	if strings.EqualFold(clientKind, "desktop") {
-		h.Set("originator", "Codex Desktop")
-		h.Set("User-Agent", fmt.Sprintf("Codex Desktop/%s (%s; %s) unknown (Codex Desktop; 26.1026.10807)", version, osLabel, arch))
-		return
+		return fmt.Sprintf("Codex Desktop/%s (%s; %s) unknown (Codex Desktop; 26.1026.10807)", version, osLabel, arch)
 	}
-	h.Set("originator", "codex_cli_rs")
-	h.Set("User-Agent", fmt.Sprintf("codex_cli_rs/%s (%s; %s) %s", version, osLabel, arch, term))
+	return fmt.Sprintf("codex_cli_rs/%s (%s; %s) %s", version, osLabel, arch, term)
+}
+
+// ApplyAccountHeaders attaches the Codex User-Agent without originator, matching
+// Codex Core's account endpoints (/wham/usage).
+func ApplyAccountHeaders(h http.Header, version, clientKind string) {
+	h.Set("User-Agent", codexUserAgent(version, clientKind))
+}
+
+// ApplyClientHeaders attaches the Codex CLI / Desktop originator and User-Agent headers
+// required by ChatGPT's backend (/codex/responses, /codex/models, /oauth/token).
+func ApplyClientHeaders(h http.Header, version, clientKind string) {
+	if strings.EqualFold(clientKind, "desktop") {
+		h.Set("originator", "Codex Desktop")
+	} else {
+		h.Set("originator", "codex_cli_rs")
+	}
+	h.Set("User-Agent", codexUserAgent(version, clientKind))
 }
 
 // StartDeviceAuth requests a ChatGPT device-code login challenge (same flow as `codex login --device-auth`).

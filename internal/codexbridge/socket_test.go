@@ -174,8 +174,8 @@ func TestSocketHandshakeCooldown(t *testing.T) {
 					return
 				}
 				b, _ := io.ReadAll(r.Body)
-				if r.Method != "POST" || !strings.Contains(string(b), `"content":"hello"`) || strings.Contains(string(b), "response.create") || r.Header.Get("OpenAI-Beta") != "responses=experimental" {
-					t.Errorf("bad HTTP fallback %s: %s", r.Method, b)
+				if r.Method != "POST" || !strings.Contains(string(b), `"content":"hello"`) || strings.Contains(string(b), "response.create") || r.Header.Get("OpenAI-Beta") != "" {
+					t.Errorf("bad HTTP fallback %s (OpenAI-Beta=%q): %s", r.Method, r.Header.Get("OpenAI-Beta"), b)
 				}
 				fmt.Fprint(w, "http reply")
 			}))
@@ -659,5 +659,80 @@ func TestSocketFirstErrorVetoesRetry(t *testing.T) {
 		if calls.Load() != 1 || status != 400 || !retryVetoed(header) || got != body {
 			t.Fatal(calls.Load(), status, header, got)
 		}
+	}
+}
+
+func TestCodexRequestHeaderParity(t *testing.T) {
+	var wsBeta, wsHint, httpBeta, httpHint, usageOriginator, usageUA, modelsOriginator string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/codex/responses":
+			if websocket.IsWebSocketUpgrade(r) {
+				wsBeta = r.Header.Get("OpenAI-Beta")
+				wsHint = r.Header.Get("x-codex-routing-hint")
+				// Reject WS upgrade so doUpstream falls back to HTTP POST in the same turn.
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
+			httpBeta = r.Header.Get("OpenAI-Beta")
+			httpHint = r.Header.Get("x-codex-routing-hint")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"}}\n\n")
+		case "/backend-api/wham/usage":
+			usageOriginator = r.Header.Get("originator")
+			usageUA = r.Header.Get("User-Agent")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"plan_type":"pro","rate_limit":{"allowed":true}}`)
+		case "/backend-api/codex/models":
+			modelsOriginator = r.Header.Get("originator")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6-astra"}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := socketWorker(t, srv)
+	h.cfg.CodexBaseURL = srv.URL + "/backend-api/codex"
+	h.tm.cfg.CodexBaseURL = h.cfg.CodexBaseURL
+
+	body := []byte(`{"model":"gpt-6-astra","service_tier":"priority","stream":true,"input":[{"role":"user","content":"hi"}]}`)
+	resp, err := h.doUpstream(context.Background(), "s1", body, "", "", "", make(http.Header), &Credentials{
+		AccessToken: "tok",
+		AccountID:   "acct-1",
+	})
+	if err != nil {
+		t.Fatalf("doUpstream: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if wsBeta != "responses_websockets=2026-02-06" {
+		t.Fatalf("WS OpenAI-Beta = %q, want responses_websockets=2026-02-06", wsBeta)
+	}
+	if httpBeta != "" {
+		t.Fatalf("HTTP OpenAI-Beta = %q, want empty", httpBeta)
+	}
+	wantHint := "model=gpt-6-astra;tier=priority"
+	if wsHint != wantHint || httpHint != wantHint {
+		t.Fatalf("x-codex-routing-hint mismatch: ws=%q http=%q want=%q", wsHint, httpHint, wantHint)
+	}
+
+	if _, status, err := FetchUsage(context.Background(), h.cfg, h.tm); err != nil || status != http.StatusOK {
+		t.Fatalf("FetchUsage: status=%d err=%v", status, err)
+	}
+	if usageOriginator != "" {
+		t.Fatalf("/wham/usage originator = %q, want empty", usageOriginator)
+	}
+	if !strings.HasPrefix(usageUA, "codex_cli_rs/") {
+		t.Fatalf("/wham/usage User-Agent = %q, want codex_cli_rs/...", usageUA)
+	}
+
+	if _, status, err := h.fetchModels(context.Background(), true, false); err != nil || status != http.StatusOK {
+		t.Fatalf("fetchModels: status=%d err=%v", status, err)
+	}
+	if modelsOriginator != "codex_cli_rs" {
+		t.Fatalf("/codex/models originator = %q, want codex_cli_rs", modelsOriginator)
 	}
 }

@@ -25,38 +25,80 @@ const (
 	codexTLSProfileWebSocket
 )
 
+const (
+	defaultCodexTLSHandshakeTimeout = 10 * time.Second
+	defaultCodexConnectTimeout      = 30 * time.Second
+)
+
 // codexDialer establishes outbound connections (direct, HTTP CONNECT, or SOCKS5)
 // and performs uTLS handshakes mimicking official Linux Codex CLI:
 //   - HTTP: vendored OpenSSL 3.x (HTTP/1.1, no ALPN)
 //   - WebSocket: rustls 0.23 + aws-lc-rs (no ALPN)
 type codexDialer struct {
-	proxyURL *url.URL
-	rootCAs  *x509.CertPool
-	baseDial *net.Dialer
+	proxyURL         *url.URL
+	rootCAs          *x509.CertPool
+	baseDial         *net.Dialer
+	handshakeTimeout time.Duration
 }
 
-// codexTransport is an HTTP/1.1-only RoundTripper backed by codexDialer + uTLS.
+// codexTransport dispatches Codex Backend / device-auth traffic over HTTP/1.1 + uTLS
+// (`base`), while keeping standard OpenAI API hosts such as SIWC's api.openai.com on a
+// standard Go HTTP/2 transport (`standard`) over the same account proxy.
 // It is recognized by socket.go (to reuse the same proxy + WebSocket uTLS dialer)
 // and by usage_get.go (to clone with DisableKeepAlives on transport retry).
 type codexTransport struct {
-	base   *http.Transport
-	dialer *codexDialer
+	base     *http.Transport
+	standard *http.Transport
+	dialer   *codexDialer
+}
+
+type standardTransportCtxKey struct{}
+
+// withStandardTransport marks requests (e.g. SIWC OAuth/refresh/JWKS on auth.openai.com)
+// to bypass the ChatGPT Backend HTTP/1.1 + uTLS transport and use standard HTTP/2 + crypto/tls.
+func withStandardTransport(ctx context.Context) context.Context {
+	return context.WithValue(ctx, standardTransportCtxKey{}, true)
+}
+
+func useStandardTransport(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(standardTransportCtxKey{}).(bool)
+	return v
+}
+
+func isStandardOpenAIAPIHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "api.openai.com" || strings.HasSuffix(h, ".api.openai.com")
 }
 
 func (t *codexTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.standard != nil && req != nil && (useStandardTransport(req.Context()) || (req.URL != nil && isStandardOpenAIAPIHost(req.URL.Hostname()))) {
+		return t.standard.RoundTrip(req)
+	}
 	return t.base.RoundTrip(req)
 }
 
 func (t *codexTransport) CloseIdleConnections() {
 	t.base.CloseIdleConnections()
+	if t.standard != nil {
+		t.standard.CloseIdleConnections()
+	}
 }
 
 func (t *codexTransport) cloneDisableKeepAlives() *codexTransport {
-	cloned := t.base.Clone()
-	cloned.DisableKeepAlives = true
+	clonedBase := t.base.Clone()
+	clonedBase.DisableKeepAlives = true
+	var clonedStd *http.Transport
+	if t.standard != nil {
+		clonedStd = t.standard.Clone()
+		clonedStd.DisableKeepAlives = true
+	}
 	return &codexTransport{
-		base:   cloned,
-		dialer: t.dialer,
+		base:     clonedBase,
+		standard: clonedStd,
+		dialer:   t.dialer,
 	}
 }
 
@@ -91,9 +133,10 @@ func newCodexTransport(proxyURL string, rootCAs *x509.CertPool) (*codexTransport
 		proxyURL: parsed,
 		rootCAs:  rootCAs,
 		baseDial: &net.Dialer{
-			Timeout:   30 * time.Second,
+			Timeout:   defaultCodexConnectTimeout,
 			KeepAlive: 30 * time.Second,
 		},
+		handshakeTimeout: defaultCodexTLSHandshakeTimeout,
 	}
 
 	base := http.DefaultTransport.(*http.Transport).Clone()
@@ -117,9 +160,24 @@ func newCodexTransport(proxyURL string, rootCAs *x509.CertPool) (*codexTransport
 	base.DialContext = d.baseDial.DialContext
 	base.DialTLSContext = d.dialHTTPTLS
 
+	standard := http.DefaultTransport.(*http.Transport).Clone()
+	standard.IdleConnTimeout = 30 * time.Second
+	standard.TLSHandshakeTimeout = defaultCodexTLSHandshakeTimeout
+	if parsed != nil {
+		standard.Proxy = http.ProxyURL(parsed)
+	} else {
+		// Match base's explicit-egress semantics: never silently inherit HTTPS_PROXY
+		// when no account proxy is bound.
+		standard.Proxy = nil
+	}
+	if rootCAs != nil {
+		standard.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
+	}
+
 	return &codexTransport{
-		base:   base,
-		dialer: d,
+		base:     base,
+		standard: standard,
+		dialer:   d,
 	}, nil
 }
 
@@ -159,11 +217,32 @@ func (d *codexDialer) dialTLS(ctx context.Context, network, addr string, profile
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("apply codex uTLS preset: %w", err)
 	}
-	if err := uconn.HandshakeContext(ctx); err != nil {
+	// net/http ignores Transport.TLSHandshakeTimeout when DialTLSContext is set and strips
+	// request cancellation from dialCtx; enforce an independent handshake timeout here so a
+	// silent peer/proxy can never leak the connection or goroutine, while leaving the
+	// post-handshake connection deadline cleared for long SSE/WebSocket streams.
+	hsCtx, cancel := context.WithTimeout(ctx, d.effectiveHandshakeTimeout())
+	defer cancel()
+	if err := uconn.HandshakeContext(hsCtx); err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
+	_ = uconn.SetDeadline(time.Time{})
 	return uconn, nil
+}
+
+func (d *codexDialer) effectiveHandshakeTimeout() time.Duration {
+	if d.handshakeTimeout > 0 {
+		return d.handshakeTimeout
+	}
+	return defaultCodexTLSHandshakeTimeout
+}
+
+func (d *codexDialer) effectiveConnectTimeout() time.Duration {
+	if d.baseDial != nil && d.baseDial.Timeout > 0 {
+		return d.baseDial.Timeout
+	}
+	return defaultCodexConnectTimeout
 }
 
 // dialRaw establishes a raw TCP connection to target addr, tunneling through HTTP CONNECT
@@ -181,8 +260,11 @@ func (d *codexDialer) dialRaw(ctx context.Context, network, addr string) (net.Co
 		if err != nil {
 			return nil, fmt.Errorf("build socks5 dialer: %w", err)
 		}
+		// Bound both TCP connect and SOCKS5 greeting/CONNECT handshake when dialCtx has no deadline.
+		socksCtx, cancel := context.WithTimeout(ctx, d.effectiveConnectTimeout())
+		defer cancel()
 		if cd, ok := dialer.(xproxy.ContextDialer); ok {
-			return cd.DialContext(ctx, network, addr)
+			return cd.DialContext(socksCtx, network, addr)
 		}
 		return dialer.Dial(network, addr)
 	default:
@@ -207,24 +289,34 @@ func (d *codexDialer) dialHTTPConnect(ctx context.Context, network, targetAddr s
 	if proxyTLS {
 		host, _, _ := net.SplitHostPort(proxyAddr)
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: host, RootCAs: d.rootCAs})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		hsCtx, cancel := context.WithTimeout(ctx, d.effectiveHandshakeTimeout())
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
+		_ = tlsConn.SetDeadline(time.Time{})
 		conn = tlsConn
 	}
 
-	// Ensure CONNECT respects caller cancellation/deadline.
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	// Ensure CONNECT respects caller cancellation and never hangs past effectiveConnectTimeout.
+	// Synchronize AfterFunc completion via afterDone so the cancel callback can never race
+	// with clearing the deadline on the returned connection.
+	connectDeadline := time.Now().Add(d.effectiveConnectTimeout())
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(connectDeadline) {
+		connectDeadline = deadline
 	}
+	_ = conn.SetDeadline(connectDeadline)
+	afterDone := make(chan struct{})
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.SetDeadline(time.Now())
+		close(afterDone)
 	})
 	defer func() {
-		stopCancel()
+		if !stopCancel() {
+			<-afterDone
+		}
 		_ = conn.SetDeadline(time.Time{})
 	}()
 
@@ -235,7 +327,11 @@ func (d *codexDialer) dialHTTPConnect(ctx context.Context, network, targetAddr s
 		Header: http.Header{"User-Agent": {""}},
 	}
 	if d.proxyURL.User != nil {
-		creds := base64.StdEncoding.EncodeToString([]byte(d.proxyURL.User.String()))
+		// RFC 7617 Basic auth encodes the unescaped "user:password" pair (including the colon
+		// even when password is empty), not url.Userinfo.String().
+		pass, _ := d.proxyURL.User.Password()
+		rawCreds := d.proxyURL.User.Username() + ":" + pass
+		creds := base64.StdEncoding.EncodeToString([]byte(rawCreds))
 		req.Header.Set("Proxy-Authorization", "Basic "+creds)
 	}
 	if err := req.Write(conn); err != nil {

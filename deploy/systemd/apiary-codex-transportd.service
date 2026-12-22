@@ -1,0 +1,20 @@
+[Unit]
+Description=Apiary Rust Codex Transport Sidecar (OpenSSL HTTP/1.1 + rustls WebSocket)
+After=apiary-egressd.service network-online.target
+Wants=apiary-egressd.service
+
+[Service]
+Type=simple
+User=apiary
+Group=apiary
+WorkingDirectory=/var/lib/apiary
+EnvironmentFile=/etc/apiary/apiary.env
+Environment=RUST_LOG=info
+ExecStart=/opt/apiary/bin/apiary-codex-transportd
+TimeoutStopSec=40
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

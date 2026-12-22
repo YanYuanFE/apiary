@@ -34,7 +34,7 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 			Windows:    []provider.UsageWindow{},
 		}, http.StatusOK, nil
 	}
-	body, status, err := tm.fetchAccountJSON(ctx, cfg, whamUsageURL(cfg.CodexBaseURL), 2<<20, getUsage, true)
+	body, status, err := tm.fetchAccountJSON(ctx, cfg, whamUsageURL(cfg.CodexBaseURL), 2<<20, getUsage, true, false)
 	if err != nil {
 		return nil, status, fmt.Errorf("fetch wham usage: %w", err)
 	}

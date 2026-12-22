@@ -115,7 +115,7 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 	var handler localWorkerRunner
 	switch spec.Provider {
 	case provider.ProviderCodex:
-		codexCli, err := codexbridge.NewHTTPClient(spec.ProxyURL)
+		codexCli, err := codexbridge.NewHTTPClientForAccount(spec.ProxyURL, spec.AccountID)
 		if err != nil {
 			return fmt.Errorf("invalid proxy url for codex worker: %w", err)
 		}
@@ -263,6 +263,13 @@ func stopLocalWorkerInstance(inst *localWorkerInstance) error {
 	}
 	_ = os.Remove(inst.spec.SockPath)
 	return nil
+}
+
+func newDirectHTTPClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.IdleConnTimeout = 30 * time.Second
+	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
 func buildProxyHTTPClient(proxyURL string) (*http.Client, error) {

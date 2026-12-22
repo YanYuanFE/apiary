@@ -133,7 +133,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 	if siwc {
 		targetURL = h.cfg.SIWCAPIBaseURL + "/models"
 	}
-	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, targetURL, 4<<20, (*http.Client).Do, renew)
+	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, targetURL, 4<<20, (*http.Client).Do, renew, true)
 	if err != nil {
 		return nil, statusCode, err
 	}
@@ -754,6 +754,24 @@ func codexConversationKey(instructions string, input []any) string {
 
 var codexClientVersionRE = regexp.MustCompile(`\d+\.\d+\.\d+`)
 
+func codexRoutingHint(body []byte) string {
+	var meta struct {
+		Model       string `json:"model"`
+		ServiceTier string `json:"service_tier"`
+	}
+	if json.Unmarshal(body, &meta) != nil {
+		return ""
+	}
+	model := strings.TrimSpace(meta.Model)
+	if model == "" {
+		return ""
+	}
+	if tier := strings.TrimSpace(meta.ServiceTier); tier != "" {
+		return "model=" + model + ";tier=" + tier
+	}
+	return "model=" + model
+}
+
 func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byte, cacheKey, turnKey, incomingTurnState string, client http.Header, c *Credentials) (*http.Response, error) {
 	if c == nil {
 		var err error
@@ -788,7 +806,6 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	ver := h.cfg.effectiveCodexVersion()
 	if requested := codexClientVersionRE.FindString(client.Get("version")); requested != "" && compareSemver(requested, ver) > 0 {
 		ver = requested
@@ -797,6 +814,9 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	CopyTurnHeaders(req.Header, client)
 	req.Header.Set("x-client-request-id", uuid.NewString())
 	ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
+	if hint := codexRoutingHint(body); hint != "" {
+		req.Header.Set("x-codex-routing-hint", hint)
+	}
 	if cacheKey != "" {
 		// ChatGPT backend locates prompt cache by session-id / thread-id headers (not underscored).
 		req.Header.Set("session-id", cacheKey)
@@ -807,7 +827,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	}
 	resp, err := h.socketResponse(req, body, scope)
 	if resp == nil && err == nil {
-		applyCodexZstdBody(req, body)
+		prepareCodexHTTPBody(req, body, h.cfg.HTTPClient)
 		resp, err = h.cfg.HTTPClient.Do(req)
 	}
 	if err == nil && resp != nil {

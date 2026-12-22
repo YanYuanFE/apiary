@@ -92,7 +92,10 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		return nil, nil
 	}
 	var dialer websocket.Dialer
+	var sidecarTr *sidecarTransport
 	switch tr := h.cfg.HTTPClient.Transport.(type) {
+	case *sidecarTransport:
+		sidecarTr = tr
 	case *codexTransport:
 		// Use the account's proxy-aware raw dialer + rustls/aws-lc-rs uTLS profile for WSS.
 		dialer = websocket.Dialer{
@@ -205,15 +208,27 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	default:
 		return nil, nil
 	}
-	conn, handshake, err := dialer.DialContext(req.Context(), u.String(), header)
+	var (
+		conn      *websocket.Conn
+		handshake *http.Response
+	)
+	if sidecarTr != nil {
+		conn, handshake, err = sidecarTr.dialWebSocket(req.Context(), u.String(), header)
+	} else {
+		conn, handshake, err = dialer.DialContext(req.Context(), u.String(), header)
+	}
 	if err != nil {
 		status := 0
 		if handshake != nil {
-			if retryVetoed(handshake.Header) && handshake.StatusCode >= 400 {
+			if handshake.Header.Get(hdrTransportError) != "" {
+				// Sidecar transport/dial error before upstream HTTP response: do not treat as HTTP 502.
+				handshake.Body.Close()
+			} else if retryVetoed(handshake.Header) && handshake.StatusCode >= 400 {
 				return handshake, nil
+			} else {
+				status = handshake.StatusCode
+				handshake.Body.Close()
 			}
-			status = handshake.StatusCode
-			handshake.Body.Close()
 		}
 		if err := req.Context().Err(); err != nil {
 			return nil, err

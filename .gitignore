@@ -27,6 +27,9 @@ web/node_modules/
 web/dist/*
 !web/dist/.gitkeep
 
+# Rust sidecar build artifacts
+transport/codex-rs/target/
+
 # OS & IDE
 .DS_Store
 .idea/

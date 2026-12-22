@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,4 +527,418 @@ func topLevelJSONKeys(t *testing.T, raw []byte) []string {
 		}
 	}
 	return keys
+}
+
+func TestCodexTLSHandshakeTimeoutClosesStalledConnection(t *testing.T) {
+	// 1. Stalled peer accepts TCP and reads ClientHello without sending ServerHello.
+	// Even when http.Client times out earlier (and net/http detaches req cancel from dialCtx),
+	// the independent handshakeTimeout must close the underlying TCP connection promptly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	peerClosed := make(chan time.Duration, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		start := time.Now()
+		buf := make([]byte, 2048)
+		for {
+			_, rerr := c.Read(buf)
+			if rerr != nil {
+				peerClosed <- time.Since(start)
+				return
+			}
+		}
+	}()
+
+	tr, err := newCodexTransport("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.dialer.handshakeTimeout = 180 * time.Millisecond
+	cli := &http.Client{Transport: tr, Timeout: 60 * time.Millisecond}
+
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	_, reqErr := cli.Get("https://localhost:" + port + "/backend-api/codex/models")
+	if reqErr == nil {
+		t.Fatal("expected request timeout against stalled TLS peer")
+	}
+
+	select {
+	case elapsed := <-peerClosed:
+		if elapsed > 2*time.Second {
+			t.Fatalf("stalled TLS connection stayed open for %v (expected ~180ms)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled TLS connection leaked past handshakeTimeout after request cancellation")
+	}
+
+	// 2. Handshake timeout must NOT truncate normal streaming responses lasting longer than handshakeTimeout.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: part1\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(260 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: part2\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	streamTr, err := newCodexTransport("", pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamTr.dialer.handshakeTimeout = 120 * time.Millisecond
+	streamCli := &http.Client{Transport: streamTr}
+
+	resp, err := streamCli.Get(srv.URL + "/backend-api/codex/responses")
+	if err != nil {
+		t.Fatalf("streaming GET failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading stream longer than handshakeTimeout failed: %v", err)
+	}
+	if !strings.Contains(string(body), "part1") || !strings.Contains(string(body), "part2") {
+		t.Fatalf("unexpected stream body: %q", string(body))
+	}
+}
+
+func TestCodexHTTPConnectProxyAuthSpecialChars(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	const wantUser = "user@corp"
+	const wantPass = "p@ss/w%rd:123"
+	wantHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(wantUser+":"+wantPass))
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+
+	var gotAuth string
+	var authMu sync.Mutex
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer clientConn.Close()
+				br := bufio.NewReader(clientConn)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				auth := req.Header.Get("Proxy-Authorization")
+				authMu.Lock()
+				gotAuth = auth
+				authMu.Unlock()
+				if auth != wantHeader {
+					_, _ = io.WriteString(clientConn, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				up, err := net.Dial("tcp", req.Host)
+				if err != nil {
+					_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				defer up.Close()
+				_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(clientConn, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	proxyURL := &url.URL{
+		Scheme: "http",
+		User:   url.UserPassword(wantUser, wantPass),
+		Host:   proxyLn.Addr().String(),
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr, err := newCodexTransport(proxyURL.String(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	resp, err := cli.Get(srv.URL + "/backend-api/codex/models")
+	if err != nil {
+		authMu.Lock()
+		seen := gotAuth
+		authMu.Unlock()
+		t.Fatalf("proxy CONNECT with special-char password failed: %v (got Proxy-Authorization=%q want=%q)", err, seen, wantHeader)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// RFC 7617 also requires the trailing colon when password is omitted (e.g. http://tokenonly@proxy).
+	wantHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte("tokenonly:"))
+	userOnlyProxy := &url.URL{
+		Scheme: "http",
+		User:   url.User("tokenonly"),
+		Host:   proxyLn.Addr().String(),
+	}
+	trUserOnly, err := newCodexTransport(userOnlyProxy.String(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := (&http.Client{Transport: trUserOnly, Timeout: 5 * time.Second}).Get(srv.URL + "/backend-api/codex/models")
+	if err != nil {
+		authMu.Lock()
+		seen := gotAuth
+		authMu.Unlock()
+		t.Fatalf("proxy CONNECT with username-only auth failed: %v (got Proxy-Authorization=%q want=%q)", err, seen, wantHeader)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("username-only status = %d, want 200", resp2.StatusCode)
+	}
+}
+
+func TestCodexSOCKS5HandshakeTimeoutClosesStalledConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	peerClosed := make(chan time.Duration, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		start := time.Now()
+		buf := make([]byte, 256)
+		for {
+			if _, rerr := c.Read(buf); rerr != nil {
+				peerClosed <- time.Since(start)
+				return
+			}
+		}
+	}()
+
+	tr, err := newCodexTransport("socks5://"+ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.dialer.baseDial.Timeout = 160 * time.Millisecond
+	cli := &http.Client{Transport: tr, Timeout: 60 * time.Millisecond}
+	_, reqErr := cli.Get("https://chatgpt.com/backend-api/codex/models")
+	if reqErr == nil {
+		t.Fatal("expected request error against stalled SOCKS5 proxy")
+	}
+	select {
+	case elapsed := <-peerClosed:
+		if elapsed > 2*time.Second {
+			t.Fatalf("stalled SOCKS5 connection stayed open for %v (expected ~160ms)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled SOCKS5 proxy connection leaked past connect timeout")
+	}
+}
+
+func TestCodexTransportDispatchesSIWCAPIHostToStandardHTTP2(t *testing.T) {
+	var mu sync.Mutex
+	var gotProtos []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotProtos = append(gotProtos, r.Host+"="+r.Proto)
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Proxy routes both chatgpt.com:443 and api.openai.com:443 to our local h2 TLS server.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	srvAddr := srv.Listener.Addr().String()
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer clientConn.Close()
+				br := bufio.NewReader(clientConn)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				up, err := net.Dial("tcp", srvAddr)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(clientConn, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr, err := newCodexTransport("http://"+proxyLn.Addr().String(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allow test cert (signed for 127.0.0.1/example.com) when dialing virtual hostnames.
+	tr.standard.TLSClientConfig.InsecureSkipVerify = true
+
+	// Verify api.openai.com uses standard HTTP/2 transport.
+	cli := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	resp, err := cli.Get("https://api.openai.com/v1/models")
+	if err != nil {
+		t.Fatalf("SIWC api.openai.com GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Verify SIWC OAuth/refresh/JWKS requests tagged with withStandardTransport also use standard HTTP/2.
+	siwcAuthReq, _ := http.NewRequestWithContext(withStandardTransport(context.Background()), http.MethodGet, "https://auth.openai.com/.well-known/jwks.json", nil)
+	respSIWCAuth, err := cli.Do(siwcAuthReq)
+	if err != nil {
+		t.Fatalf("SIWC auth.openai.com GET failed: %v", err)
+	}
+	_ = respSIWCAuth.Body.Close()
+
+	// Verify codexBackend host (localhost) uses HTTP/1.1 uTLS transport.
+	resp2, err := cli.Get(srv.URL + "/backend-api/codex/models")
+	if err != nil {
+		t.Fatalf("Codex backend GET failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	mu.Lock()
+	got := slices.Clone(gotProtos)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("got protos = %v, want 3 entries", got)
+	}
+	if got[0] != "api.openai.com=HTTP/2.0" {
+		t.Fatalf("api.openai.com proto = %q, want api.openai.com=HTTP/2.0", got[0])
+	}
+	if got[1] != "auth.openai.com=HTTP/2.0" {
+		t.Fatalf("auth.openai.com (SIWC) proto = %q, want auth.openai.com=HTTP/2.0", got[1])
+	}
+	if !strings.HasSuffix(got[2], "=HTTP/1.1") {
+		t.Fatalf("codex backend proto = %q, want HTTP/1.1", got[2])
+	}
+}
+
+func TestCodexTransportConcurrentRequestsAndProxyErrors(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr, err := newCodexTransport("", pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 12)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := cli.Get(srv.URL + "/backend-api/codex/models")
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/backend-api/codex/models", nil)
+			if resp, err := cli.Do(req); err == nil {
+				_ = resp.Body.Close()
+				errs <- context.Canceled
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent codexTransport error: %v", err)
+	}
+}
+
+func TestCodexTransportIgnoresEnvProxyWhenUnbound(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	// Point HTTPS_PROXY at an unreachable address; an unbound codexTransport must dial
+	// directly on both Codex (base) and SIWC (standard) paths instead of diverging via env.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr, err := newCodexTransport("", pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	resp1, err := cli.Get(srv.URL + "/backend-api/codex/models")
+	if err != nil {
+		t.Fatalf("unbound Codex request unexpectedly used env proxy: %v", err)
+	}
+	_ = resp1.Body.Close()
+
+	siwcReq, _ := http.NewRequestWithContext(withStandardTransport(context.Background()), http.MethodGet, srv.URL+"/.well-known/jwks.json", nil)
+	resp2, err := cli.Do(siwcReq)
+	if err != nil {
+		t.Fatalf("unbound SIWC request unexpectedly used env proxy: %v", err)
+	}
+	_ = resp2.Body.Close()
 }

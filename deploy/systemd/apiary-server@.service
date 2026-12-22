@@ -1,8 +1,8 @@
 [Unit]
 Description=Apiary Control Plane & Gateway Instance (%i)
 Requires=apiary-netd.service apiary-egressd.service
-Wants=user@1000.service
-After=apiary-netd.service apiary-egressd.service user@1000.service network-online.target
+Wants=user@1000.service apiary-codex-transportd.service
+After=apiary-netd.service apiary-egressd.service apiary-codex-transportd.service user@1000.service network-online.target
 
 [Service]
 Type=simple

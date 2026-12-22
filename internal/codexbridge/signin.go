@@ -115,7 +115,7 @@ func isPermanentCodexRefreshFailure(status int, body string) bool {
 
 // fetchAccountJSON shares one forced refresh between concurrent readers of
 // the same stale token. Only expiry or revocation warrants spending it.
-func (tm *TokenManager) fetchAccountJSON(ctx context.Context, cfg Config, url string, limit int64, get func(*http.Client, *http.Request) (*http.Response, error), renew bool) ([]byte, int, error) {
+func (tm *TokenManager) fetchAccountJSON(ctx context.Context, cfg Config, url string, limit int64, get func(*http.Client, *http.Request) (*http.Response, error), renew, includeOriginator bool) ([]byte, int, error) {
 	var stale *Credentials
 	for {
 		var c *Credentials
@@ -146,7 +146,11 @@ func (tm *TokenManager) fetchAccountJSON(ctx context.Context, cfg Config, url st
 			if c.AccountID != "" {
 				req.Header.Set("chatgpt-account-id", c.AccountID)
 			}
-			ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+			if includeOriginator {
+				ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+			} else {
+				ApplyAccountHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+			}
 		}
 		res, err := get(cfg.HTTPClient, req)
 		if err != nil {

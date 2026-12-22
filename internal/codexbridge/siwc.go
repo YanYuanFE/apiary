@@ -301,7 +301,7 @@ func formatSIWCOAuthError(code, desc string) string {
 }
 
 func postSIWCToken(ctx context.Context, cfg Config, form url.Values) (*siwcTokenResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.IssuerURL+"/api/accounts/oauth/token", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(withStandardTransport(ctx), http.MethodPost, cfg.IssuerURL+"/api/accounts/oauth/token", strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
@@ -484,7 +484,7 @@ func RevokeSIWC(ctx context.Context, cfg Config, creds *Credentials) error {
 		"token_type_hint": {"refresh_token"},
 		"client_id":       {creds.ClientID},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, revokeURL, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(withStandardTransport(ctx), http.MethodPost, revokeURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
@@ -503,7 +503,7 @@ func RevokeSIWC(ctx context.Context, cfg Config, creds *Credentials) error {
 
 func discoverSIWCRevokeEndpoint(ctx context.Context, cfg Config) string {
 	fallback := cfg.IssuerURL + "/api/accounts/oauth/revoke"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.IssuerURL+"/.well-known/openid-configuration", nil)
+	req, err := http.NewRequestWithContext(withStandardTransport(ctx), http.MethodGet, cfg.IssuerURL+"/.well-known/openid-configuration", nil)
 	if err != nil {
 		return fallback
 	}
@@ -563,7 +563,7 @@ func fetchSIWCJWKS(ctx context.Context, cfg Config, force bool) ([]siwcJWK, erro
 			return entry.keys, nil
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
+	req, err := http.NewRequestWithContext(withStandardTransport(ctx), http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return nil, err
 	}
