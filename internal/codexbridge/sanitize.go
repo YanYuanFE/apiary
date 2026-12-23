@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -274,8 +273,66 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 	return changed
 }
 
-// Remove foreign reasoning as whole items first. A compaction may be the
-// only copy of earlier turns, and may still be readable by this account.
+// withoutSealedAgentMessage replaces encrypted_content parts inside an
+// agent_message item when it carries "Message Type: MESSAGE\n" (leaving
+// NEW_TASK and unlabeled task items untouched), matching Magpie #7830.
+func withoutSealedAgentMessage(raw []byte) ([]byte, bool) {
+	var item map[string]json.RawMessage
+	if json.Unmarshal(raw, &item) != nil {
+		return nil, false
+	}
+	var typ string
+	if json.Unmarshal(item["type"], &typ) != nil || typ != "agent_message" {
+		return nil, false
+	}
+	var parts []map[string]any
+	dec := json.NewDecoder(bytes.NewReader(item["content"]))
+	dec.UseNumber()
+	if dec.Decode(&parts) != nil {
+		return nil, false
+	}
+	isMessage, hasSealed := false, false
+	for _, p := range parts {
+		switch p["type"] {
+		case "input_text":
+			if t, _ := p["text"].(string); strings.HasPrefix(t, "Message Type: MESSAGE\n") {
+				isMessage = true
+			}
+		case "encrypted_content":
+			if c, _ := p["encrypted_content"].(string); c != "" {
+				hasSealed = true
+			}
+		}
+	}
+	if !isMessage || !hasSealed {
+		return nil, false
+	}
+	var author string
+	_ = json.Unmarshal(item["author"], &author)
+	if author == "" {
+		author = "another agent"
+	}
+	note := "[This message from " + author + " was sealed by the server that answered that agent, and only that server can open it, so it was left out here. An agent's final result still reaches the agent that spawned it as text.]"
+	for i, p := range parts {
+		if c, _ := p["encrypted_content"].(string); p["type"] == "encrypted_content" && c != "" {
+			parts[i] = map[string]any{"type": "input_text", "text": note}
+		}
+	}
+	contentBytes, err := json.Marshal(parts)
+	if err != nil {
+		return nil, false
+	}
+	item["content"] = contentBytes
+	out, err := json.Marshal(item)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// Remove foreign reasoning and sealed agent_message MESSAGE items first.
+// A compaction may be the only copy of earlier turns, and may still be
+// readable by this account; NEW_TASK agent_message items stay untouched.
 func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte, bool) {
 	// Only unrecognized foreign compactions can be removed. A known
 	// writer's refusal must reach the caller even when all else is text.
@@ -285,7 +342,7 @@ func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte,
 		}
 		return stripAllEncryptedContentFromBody(body)
 	}
-	if !bytes.Contains(body, []byte(`"reasoning"`)) {
+	if !bytes.Contains(body, []byte(`"reasoning"`)) && !bytes.Contains(body, []byte(`"agent_message"`)) {
 		return dropForeign()
 	}
 	var m map[string]json.RawMessage
@@ -293,11 +350,25 @@ func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte,
 	if json.Unmarshal(body, &m) != nil || json.Unmarshal(m["input"], &items) != nil {
 		return nil, false
 	}
-	kept := slices.DeleteFunc(items, func(raw json.RawMessage) bool {
+	kept := make([]json.RawMessage, 0, len(items))
+	changed := false
+	for _, raw := range items {
 		var item struct{ Type string }
-		return json.Unmarshal(raw, &item) == nil && item.Type == "reasoning"
-	})
-	if len(kept) == len(items) {
+		if json.Unmarshal(raw, &item) == nil {
+			switch item.Type {
+			case "reasoning":
+				changed = true
+				continue
+			case "agent_message":
+				if rewritten, ok := withoutSealedAgentMessage(raw); ok {
+					raw = rewritten
+					changed = true
+				}
+			}
+		}
+		kept = append(kept, raw)
+	}
+	if !changed {
 		return dropForeign()
 	}
 	m["input"], _ = json.Marshal(kept)

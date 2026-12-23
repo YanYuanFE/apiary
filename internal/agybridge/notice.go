@@ -54,6 +54,8 @@ var (
 	agySafetyRe        = regexp.MustCompile(`(?i)blocked by content safety filters`)
 	agyBusyRe          = regexp.MustCompile(`(?i)(?:our servers are experiencing high traffic right now|no capacity|overloaded|unavailable \(code 503\)|http 503)`)
 	agyAuthRe          = regexp.MustCompile(`(?i)(?:authentication expired\.?\s*please log back in|unauthenticated|authentication failed|code 401|http 401)`)
+	agyAuthExpiredRe   = regexp.MustCompile(`(?i)authentication expired\.?\s*please log back in`)
+	agyStartupAuthRe   = regexp.MustCompile(`(?i)(?:\bunauthenticated\s*\(code 401\)|^\s*(?:[EWF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]\s*|Error:\s*).*(?:\bunauthenticated\b|authentication failed|\bcode 401\b|\bhttp 401\b))`)
 	agyStatusLineRe    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*\(code (\d{3})\):\s*(.*)$`)
 
 	agyApprovalRe = regexp.MustCompile(`(?m)^[ \t>]*1\.\s+Yes\b[^\n]*\n(?:[^\n]*\n){0,8}?[ \t>]*\d+\.\s+No,\s*(?:deny|cancel)\b`)
@@ -412,7 +414,7 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 	}
 }
 
-func extractMatchingLine(clean string, re *regexp.Regexp, fallback string) string {
+func matchAgyLine(clean string, re *regexp.Regexp) string {
 	for _, line := range strings.Split(clean, "\n") {
 		t := strings.Join(strings.Fields(line), " ")
 		if t != "" && re.MatchString(t) {
@@ -421,6 +423,13 @@ func extractMatchingLine(clean string, re *regexp.Regexp, fallback string) strin
 			}
 			return t
 		}
+	}
+	return ""
+}
+
+func extractMatchingLine(clean string, re *regexp.Regexp, fallback string) string {
+	if line := matchAgyLine(clean, re); line != "" {
+		return line
 	}
 	return summarizePTYOutput(fallback)
 }
@@ -456,9 +465,12 @@ func detectAgyStartupRefusal(rawScreen string) *agyScreenError {
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_account_disabled", Message: extractMatchingLine(clean, agyDisabledRe, rawScreen)}
 	case agyVerifyRe.MatchString(collapsed):
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_verification_required", Message: extractMatchingLine(clean, agyVerifyRe, rawScreen)}
-	case agyAuthRe.MatchString(collapsed):
-		return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: extractMatchingLine(clean, agyAuthRe, rawScreen)}
+	case agyAuthExpiredRe.MatchString(collapsed):
+		return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: extractMatchingLine(clean, agyAuthExpiredRe, rawScreen)}
 	default:
+		if line := matchAgyLine(clean, agyStartupAuthRe); line != "" {
+			return &agyScreenError{Status: http.StatusUnauthorized, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: line}
+		}
 		// Mirror Magpie agy-tui's agyRefusal: strip glog diagnostic lines before
 		// classifying generic eligibility/region refusals, and ignore network errors.
 		withoutDiag := stripAgyGlogDiagnostics(clean)

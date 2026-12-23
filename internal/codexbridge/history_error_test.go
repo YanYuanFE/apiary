@@ -272,3 +272,78 @@ func TestCodexInvalidJSONSchemaFormatRetriesOnceAsJSONObject(t *testing.T) {
 		t.Fatalf("expected developer schema instruction in retried input, got %#v", lastMsg)
 	}
 }
+
+func TestCodexSealedAgentMessageRetryAlignsMagpie7830(t *testing.T) {
+	// 1. Sealed agent_message with "Message Type: MESSAGE\n" is replaced with a plain
+	// note on invalid_encrypted_content retry (even with protected checkpoint), while
+	// keeping compaction and NEW_TASK agent_message items intact.
+	var attempts atomic.Int32
+	var secondBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(426)
+			return
+		}
+		reqBody, _ := io.ReadAll(r.Body)
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content for item amsg_00109c3e could not be verified."}}`)
+			return
+		}
+		secondBody = reqBody
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	h := socketWorker(t, server)
+	h.basePrompts["gpt-6-luna"] = "base"
+	input := `{
+		"model":"gpt-6-luna",
+		"stream":true,
+		"input":[
+			{"type":"compaction","encrypted_content":"owned-checkpoint"},
+			{"type":"reasoning","encrypted_content":"stale-rs","summary":[]},
+			{"type":"agent_message","author":"/root/sub1","content":[
+				{"type":"input_text","text":"Message Type: MESSAGE\nSender: /root/sub1\n"},
+				{"type":"encrypted_content","encrypted_content":"gAAA_sealed_msg"}
+			]},
+			{"type":"agent_message","author":"/root","content":[
+				{"type":"input_text","text":"Message Type: NEW_TASK\nSender: /root\n"},
+				{"type":"encrypted_content","encrypted_content":"gAAA_sealed_task"}
+			]},
+			{"role":"user","content":"continue"}
+		]
+	}`
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input))
+	req.Header.Set("X-Apiary-Checkpoint", "1")
+	w := httptest.NewRecorder()
+	h.handleResponses(w, req)
+
+	if attempts.Load() != 2 || w.Code != http.StatusOK {
+		t.Fatalf("attempts=%d status=%d body=%s", attempts.Load(), w.Code, w.Body.String())
+	}
+	got := string(secondBody)
+	if strings.Contains(got, "stale-rs") {
+		t.Fatalf("expected reasoning item to be stripped on retry, got %s", got)
+	}
+	if strings.Contains(got, "gAAA_sealed_msg") {
+		t.Fatalf("expected sealed agent_message MESSAGE encrypted_content to be replaced, got %s", got)
+	}
+	if !strings.Contains(got, "This message from /root/sub1 was sealed") {
+		t.Fatalf("expected explanatory plain-text note for /root/sub1, got %s", got)
+	}
+	if !strings.Contains(got, "gAAA_sealed_task") {
+		t.Fatalf("expected NEW_TASK agent_message encrypted_content to remain untouched, got %s", got)
+	}
+	if !strings.Contains(got, "owned-checkpoint") {
+		t.Fatalf("expected protected compaction checkpoint to remain intact, got %s", got)
+	}
+
+	// 2. A request containing ONLY a sealed NEW_TASK (no reasoning, no MESSAGE) with
+	// protected checkpoint must not be modified or retried.
+	taskOnly := []byte(`{"model":"gpt-6-luna","input":[{"type":"agent_message","author":"/root","content":[{"type":"input_text","text":"Message Type: NEW_TASK\n"},{"type":"encrypted_content","encrypted_content":"gAAA_only_task"}]}]}`)
+	if out, changed := withoutRejectedCodexContent(taskOnly, true); changed || out != nil {
+		t.Fatalf("expected NEW_TASK-only body to remain untouched, got changed=%v out=%s", changed, string(out))
+	}
+}

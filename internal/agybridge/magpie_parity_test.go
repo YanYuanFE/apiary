@@ -663,3 +663,77 @@ func TestAgyStalledRenewalDowngrades401To503(t *testing.T) {
 		t.Fatalf("expected 401 when refresh_token is empty, got %+v", se3)
 	}
 }
+
+func TestDetectAgyStartupRefusalIgnoresProseHTTP401(t *testing.T) {
+	// Conversation/prose lines mentioning "HTTP 401" (e.g. echoed in cli.log)
+	// must NOT be misclassified as 401 agy_auth_failed.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "chinese markdown prose mentioning HTTP 401",
+			raw:  "- 消费:各 handler 调 `consumeDownloadTicket`(`download_ticket.go:203`)。底层是 `shared/reauth` 的 `ConsumeTicket`,一次性消费。失败时返回真实 HTTP 401。\n",
+		},
+		{
+			name: "english prose mentioning code 401 and HTTP 401",
+			raw:  "When the download ticket expires, the endpoint returns HTTP 401 (code 401) to the caller.\n",
+		},
+		{
+			name: "glog info line logging user prompt containing HTTP 401",
+			raw:  "I1223 01:50:57.123456 100 chat.go:42] prompt line: 失败时返回真实 HTTP 401\n",
+		},
+		{
+			name: "unrelated error line followed by prose line mentioning HTTP 401",
+			raw:  "E1223 01:50:57.000000 100 ui.go:10] transient redraw warning\n- 失败时返回真实 HTTP 401。\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if se := detectAgyStartupRefusal(tc.raw); se != nil {
+				t.Fatalf("expected nil refusal for prose input, got %+v", se)
+			}
+		})
+	}
+
+	// Genuine 401 auth refusals in logs, stderr, and warning banners must still be detected.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "glog error line with HTTP 401",
+			raw:  "E1223 01:50:57.123456 100 auth.go:18] request rejected with HTTP 401 Unauthorized\n",
+		},
+		{
+			name: "stderr Error line with authentication failed",
+			raw:  "Error: authentication failed: invalid OAuth token\n",
+		},
+		{
+			name: "UNAUTHENTICATED status line",
+			raw:  "UNAUTHENTICATED (code 401): token expired\n",
+		},
+		{
+			name: "plain startup authentication expired prompt",
+			raw:  "Authentication expired. Please log back in.\n",
+		},
+		{
+			name: "wrapped startup authentication expired prompt",
+			raw:  "Authentication expired.\nPlease log back in.\n",
+		},
+		{
+			name: "glog error line with bare code 401",
+			raw:  "E1223 01:50:57.123456 100 auth.go:18] code 401: invalid credentials\n",
+		},
+		{
+			name: "warning banner with HTTP 401",
+			raw:  "⚠ HTTP 401 Unauthorized\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := detectAgyStartupRefusal(tc.raw)
+			if se == nil || se.Status != http.StatusUnauthorized || se.ErrCode != "agy_auth_failed" {
+				t.Fatalf("expected 401 agy_auth_failed, got %+v", se)
+			}
+		})
+	}
+}
