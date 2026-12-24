@@ -1022,13 +1022,25 @@ func (s *Store) ClearFamilyCooldown(ctx context.Context, accountID, family strin
 	quotaKey := "quota:" + family
 	_, hadFamily := limits[family]
 	_, hadQuota := limits[quotaKey]
+	hadHold := false
+	for k := range limits {
+		if strings.HasPrefix(k, "hold:") {
+			hadHold = true
+			break
+		}
+	}
 	hadGlobal := cooldownUntil != "" || status == string(hive.StatusCooldown) || status == string(hive.StatusResting)
 	hadAlert := limits["meta:alert_code"] != "" || limits["meta:alert_message"] != ""
-	if !hadFamily && !hadQuota && !hadGlobal && !hadAlert {
+	if !hadFamily && !hadQuota && !hadHold && !hadGlobal && !hadAlert {
 		return false, nil
 	}
 	delete(limits, family)
 	delete(limits, quotaKey)
+	for k := range limits {
+		if strings.HasPrefix(k, "hold:") {
+			delete(limits, k)
+		}
+	}
 	delete(limits, "meta:alert_code")
 	delete(limits, "meta:alert_message")
 	encoded, _ := json.Marshal(limits)

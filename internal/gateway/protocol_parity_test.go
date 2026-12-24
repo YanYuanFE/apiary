@@ -941,6 +941,15 @@ func TestChatJSONSchemaStrictDefaultsFalseOnResponsesTranslation(t *testing.T) {
 		t.Fatalf("expected omitted Chat strict to translate to strict=false, got %+v (raw=%s)", got.Text.Format, string(out))
 	}
 
+	nullSchema := []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"return json"}],"response_format":{"type":"json_schema","json_schema":{"name":"geo_batch","schema":null}}}`)
+	outNull, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, nullSchema, "gpt-6-luna")
+	if err != nil {
+		t.Fatalf("translate null schema: %v", err)
+	}
+	if strings.Contains(string(outNull), `"schema":null`) || !strings.Contains(string(outNull), `"type":"json_object"`) {
+		t.Fatalf("expected null schema to downgrade to json_object, got %s", string(outNull))
+	}
+
 	explicitTrue := []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"geo_batch","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["score"],"properties":{"score":{"type":"number"}}}}}}`)
 	outTrue, _, err := TranslateRequestBody(provider.ProtocolChat, provider.ProtocolResponses, explicitTrue, "gpt-6-luna")
 	if err != nil {

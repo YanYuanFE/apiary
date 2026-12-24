@@ -1119,13 +1119,14 @@ func main() {
 			}
 			switch class {
 			case gateway.ForbiddenVerify:
-				// Magpie verifyRest (30m): rest under quota:<pool> so it is not hammered every 30s,
-				// and auto-recovers once the hold expires or the user clicks Clear Cooldown.
-				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, verifyRequiredCooldown)
+				// Magpie verifyRest (30m): account-wide non-probeable hold under hold:verify so
+				// usage_poller/mergeAgyWindows never wipes it and it never gets hammered every 30s.
+				_ = st.RecordFamilyCooldown(ctx, accountID, "hold:verify", verifyRequiredCooldown)
 				eventBus.Broadcast("refresh")
 			case gateway.ForbiddenRestricted:
-				// Magpie restrictedRest (2h): auto-recovers if lifted or misclassified; never kills worker.
-				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, restrictedAccountCooldown)
+				// Magpie restrictedRest (2h): account-wide non-probeable hold under hold:restricted
+				// (blocks all pools on a ToS-suspended account; auto-recovers on expiry or manual Clear Cooldown).
+				_ = st.RecordFamilyCooldown(ctx, accountID, "hold:restricted", restrictedAccountCooldown)
 				eventBus.Broadcast("refresh")
 			default:
 				// Plain 403: short exponential backoff; undone via OnUnforbid if a sibling account
@@ -1897,6 +1898,11 @@ func main() {
 							}
 						}
 						_ = st.SetAccountAlert(r.Context(), accountID, alertCode, errEnv.Error.Message)
+						if cls == gateway.ForbiddenVerify {
+							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:verify", verifyRequiredCooldown)
+						} else {
+							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:restricted", restrictedAccountCooldown)
+						}
 						eventBus.Broadcast("refresh")
 					}
 				}

@@ -156,3 +156,31 @@ func TestSanitizeCodexTextFormatStrict(t *testing.T) {
 		t.Fatalf("expected strict=true with oneOf->anyOf rewrite, got %s", string(bodyOneOf))
 	}
 }
+
+func TestSanitizeCodexTextFormatNullSchemaAndJSONObjectPrompt(t *testing.T) {
+	h := &WorkerHandler{modelsFetched: time.Now()}
+	h.basePrompts = map[string]string{"gpt-6-luna": "base"}
+
+	// 1. json_schema with schema:null must downgrade to json_object AND ensure input mentions "json".
+	reqNull := `{"model":"gpt-6-luna","input":"analyze this","text":{"format":{"type":"json_schema","name":"resp","schema":null}}}`
+	bodyNull, _, _, err := h.prepareResponsesBody(t.Context(), []byte(reqNull))
+	if err != nil {
+		t.Fatalf("prepare null schema: %v", err)
+	}
+	if strings.Contains(string(bodyNull), `"schema":null`) || !strings.Contains(string(bodyNull), `"type":"json_object"`) {
+		t.Fatalf("expected json_object downgrade without schema:null, got %s", string(bodyNull))
+	}
+	if !strings.Contains(strings.ToLower(string(bodyNull)), "respond with a single json object") {
+		t.Fatalf("expected developer json instruction injected into input, got %s", string(bodyNull))
+	}
+
+	// 2. json_object whose input already mentions JSON must NOT duplicate a developer instruction.
+	reqWithJSON := `{"model":"gpt-6-luna","input":"Return valid JSON for this item","text":{"format":{"type":"json_object"}}}`
+	bodyWithJSON, _, _, err := h.prepareResponsesBody(t.Context(), []byte(reqWithJSON))
+	if err != nil {
+		t.Fatalf("prepare json_object with json word: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(bodyWithJSON)), "respond with a single json object") {
+		t.Fatalf("expected no duplicate json instruction when input already mentions json, got %s", string(bodyWithJSON))
+	}
+}

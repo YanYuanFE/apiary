@@ -9,6 +9,7 @@ import (
 	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/identity"
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/apiary-dev/apiary/internal/scheduler"
 )
 
 func TestAgySeparateQuotaWindows(t *testing.T) {
@@ -64,5 +65,68 @@ func TestArgonExhaustionFollowsAccountBuckets(t *testing.T) {
 		if limits["quota:"+pool] == "" || dedicated && limits["quota:Gemini"] != "" {
 			t.Fatal(limits)
 		}
+	}
+}
+
+func TestAgyRestrictionHoldSurvivesQuotaMergeAndBlocksProbes(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := identity.Generate(1, "America/Los_Angeles", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateHiveAccount(ctx, HiveAccount{ID: "agy-tos", Provider: provider.ProviderAgy, Label: "tos", Status: hive.StatusReady}, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordFamilyCooldown(ctx, "agy-tos", "hold:restricted", 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountAlert(ctx, "agy-tos", "agy_account_disabled", "This service has been disabled for violation of Terms of Service"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passive usage poll returning 200 OK with low quota must NOT erase hold:restricted.
+	now := time.Now().UTC()
+	rep := &provider.UsageReport{
+		UsageScope:    "full",
+		Quota5hUsedPct: 0,
+		Quota7dUsedPct: 7,
+		Windows: []provider.UsageWindow{
+			{Pool: "Gemini", Key: "7d", Utilization: 7, ResetsAt: now.Add(24 * time.Hour).Format(time.RFC3339)},
+		},
+	}
+	if err := s.MergeHiveQuotaReport(ctx, "agy-tos", provider.ProviderAgy, rep); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := s.GetHiveAccount(ctx, "agy-tos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seat := acc.RoutingSeat()
+	if !seat.RestrictedUntil.After(now.Add(time.Hour)) {
+		t.Fatalf("expected hold:restricted to survive MergeHiveQuotaReport, got RestrictedUntil=%v (raw=%s)", seat.RestrictedUntil, acc.FamilyLimitsJSON)
+	}
+	req := scheduler.RequestContext{Provider: provider.ProviderAgy, Model: "gemini-4-neon", Now: now}
+	if seat.Eligible(req) {
+		t.Fatal("restricted seat must not be eligible")
+	}
+	if _, probeable := seat.CooldownProbeEligible(req); probeable {
+		t.Fatal("restricted seat must not be speculatively probed")
+	}
+
+	// Manual ClearAccountCooldown lifts the restriction hold.
+	if err := s.ClearAccountCooldown(ctx, "agy-tos"); err != nil {
+		t.Fatal(err)
+	}
+	acc, err = s.GetHiveAccount(ctx, "agy-tos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !acc.RoutingSeat().Eligible(req) {
+		t.Fatalf("expected seat to be eligible after ClearAccountCooldown, raw=%s", acc.FamilyLimitsJSON)
 	}
 }

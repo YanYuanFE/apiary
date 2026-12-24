@@ -125,22 +125,54 @@ func codexStrict(fn map[string]any, params map[string]any) {
 func sanitizeCodexTextFormat(m map[string]any) {
 	text, _ := m["text"].(map[string]any)
 	format, _ := text["format"].(map[string]any)
-	if format == nil || format["type"] != "json_schema" {
+	if format == nil {
 		return
 	}
-	if s, ok := format["strict"].(bool); ok && !s {
-		return
+	if format["type"] == "json_schema" {
+		schema, ok := format["schema"].(map[string]any)
+		if !ok || schema == nil {
+			// Match Magpie openAIFormat + sentRaw: a json_schema with missing or null schema
+			// means any JSON object; sending schema: null fails OpenAI Responses with HTTP 400.
+			format = map[string]any{"type": "json_object"}
+			text["format"] = format
+		} else if s, hasStrict := format["strict"].(bool); !hasStrict || s {
+			strictOK, unions := codexCheckStrictSchema(schema)
+			if !strictOK {
+				format["strict"] = false
+			} else {
+				for _, u := range unions {
+					u["anyOf"] = u["oneOf"]
+					delete(u, "oneOf")
+				}
+			}
+		}
 	}
-	schema, _ := format["schema"].(map[string]any)
-	ok, unions := codexCheckStrictSchema(schema)
-	if !ok {
-		format["strict"] = false
-		return
+	if format["type"] == "json_object" && !codexInputMentionsJSON(m["input"]) {
+		// OpenAI Responses rejects text.format={type:"json_object"} unless input messages
+		// contain the word "json". Append a minimal developer instruction in input.
+		items, _ := m["input"].([]any)
+		m["input"] = append(items, codexDeveloperMessage("Respond with a single JSON object and nothing else."))
 	}
-	for _, s := range unions {
-		s["anyOf"] = s["oneOf"]
-		delete(s, "oneOf")
+}
+
+func codexInputMentionsJSON(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.Contains(strings.ToLower(x), "json")
+	case []any:
+		for _, el := range x {
+			if codexInputMentionsJSON(el) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, k := range []string{"text", "content", "output"} {
+			if val, ok := x[k]; ok && codexInputMentionsJSON(val) {
+				return true
+			}
+		}
 	}
+	return false
 }
 
 var validToolName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)

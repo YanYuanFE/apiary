@@ -45,6 +45,7 @@ type Seat struct {
 	DeniedModels      []string             // models explicitly marked entitled=false in .claude.json
 	KnownGatedModels  []string             // pool-wide gated models discovered across accounts
 	OverloadUntil     time.Time            // vendor wait, not eligible for speculative probes
+	RestrictedUntil   time.Time            // account-wide restriction/verification hold (never speculatively probed)
 	RestingUntil      time.Time
 	CooldownUntil     time.Time
 	TTFTMs            float64
@@ -146,7 +147,7 @@ func (s Seat) Eligible(req RequestContext) bool {
 			return false
 		}
 	}
-	if s.RestingUntil.After(now) || s.OverloadUntil.After(now) {
+	if s.RestrictedUntil.After(now) || s.RestingUntil.After(now) || s.OverloadUntil.After(now) {
 		return false
 	}
 	pool := provider.ModelPool(req.Provider, effectiveModel)

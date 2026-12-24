@@ -1614,6 +1614,13 @@ func imagePartFromURL(u string) IRPart {
 	return IRPart{Kind: IRPartImage, URL: u}
 }
 
+func sentRawJSON(v json.RawMessage) json.RawMessage {
+	if t := strings.TrimSpace(string(v)); t == "" || t == "null" {
+		return nil
+	}
+	return v
+}
+
 func parseOpenAIFormat(raw json.RawMessage) *IRFormat {
 	var f struct {
 		Type        string          `json:"type"`
@@ -1638,7 +1645,7 @@ func parseOpenAIFormat(raw json.RawMessage) *IRFormat {
 		if f.JSONSchema != nil {
 			f.Name, f.Description, f.Schema, f.Strict = f.JSONSchema.Name, f.JSONSchema.Description, f.JSONSchema.Schema, f.JSONSchema.Strict
 		}
-		if len(bytes.TrimSpace(f.Schema)) == 0 {
+		if len(sentRawJSON(f.Schema)) == 0 {
 			return &IRFormat{Type: "json_object"}
 		}
 		if f.Name == "" {

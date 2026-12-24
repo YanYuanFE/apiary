@@ -127,6 +127,11 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 				}
 			}
 			_ = st.SetAccountAlert(rctx, a.ID, alertCode, errEnv.Error.Message)
+			if cls == gateway.ForbiddenVerify {
+				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:verify", verifyRequiredCooldown)
+			} else {
+				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:restricted", restrictedAccountCooldown)
+			}
 			return true
 		}
 		return false
@@ -134,12 +139,40 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 	if uResp.StatusCode < 200 || uResp.StatusCode >= 300 {
 		return false
 	}
-	_ = st.SetAccountAlert(rctx, a.ID, "", "")
+	// Do not wipe inference-observed restriction alerts (e.g. Google ToS suspension on Antigravity)
+	// when a passive /_internal/usage quota read still returns 200 OK; those clear on real 2xx
+	// inference, manual Clear Cooldown, or re-auth. Re-read current DB state in case an
+	// inference turn recorded a hold while this usage poll was in flight.
+	curFam := a.FamilyLimitsJSON
+	if fresh, gerr := st.GetHiveAccount(rctx, a.ID); gerr == nil && fresh != nil {
+		curFam = fresh.FamilyLimitsJSON
+	}
+	if !hasActiveRestrictionHold(curFam, time.Now()) {
+		_ = st.SetAccountAlert(rctx, a.ID, "", "")
+	}
 	var rep provider.UsageReport
 	if json.Unmarshal(uBody, &rep) == nil && (rep.UsageScope == "full" || (rep.UsageScope != "inference_only" && len(rep.Windows) > 0)) {
 		if merr := st.MergeHiveQuotaReport(rctx, a.ID, a.Provider, &rep); merr == nil {
 			restoreAgyUsage(rctx, st, a, &rep)
 			return true
+		}
+	}
+	return false
+}
+
+func hasActiveRestrictionHold(familyLimitsJSON string, now time.Time) bool {
+	if familyLimitsJSON == "" || familyLimitsJSON == "{}" {
+		return false
+	}
+	var limits map[string]string
+	if json.Unmarshal([]byte(familyLimitsJSON), &limits) != nil {
+		return false
+	}
+	for k, v := range limits {
+		if strings.HasPrefix(k, "hold:") {
+			if until, err := time.Parse(time.RFC3339, v); err == nil && until.After(now) {
+				return true
+			}
 		}
 	}
 	return false

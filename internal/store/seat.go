@@ -12,7 +12,7 @@ import (
 // RoutingSeat projects persisted entitlements and quota limits. Live capacity
 // and network health are applied by the gateway independently.
 func (a HiveAccount) RoutingSeat() scheduler.Seat {
-	var r5h, r7d, cdUntil time.Time
+	var r5h, r7d, cdUntil, restrictedUntil time.Time
 	if a.Reset5hAt != "" {
 		r5h, _ = time.Parse(time.RFC3339, a.Reset5hAt)
 	}
@@ -44,7 +44,11 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 				if err != nil {
 					continue
 				}
-				if poolName, isQuota := strings.CutPrefix(fam, "quota:"); isQuota {
+				if strings.HasPrefix(fam, "hold:") {
+					if t.After(restrictedUntil) {
+						restrictedUntil = t
+					}
+				} else if poolName, isQuota := strings.CutPrefix(fam, "quota:"); isQuota {
 					if exhaustedPools == nil {
 						exhaustedPools = make(map[string]time.Time)
 					}
@@ -67,6 +71,7 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 		Reset5hAt:         r5h,
 		Reset7dAt:         r7d,
 		CooldownUntil:     cdUntil,
+		RestrictedUntil:   restrictedUntil,
 		FamilyCooldowns:   famMap,
 		ExhaustedPools:    exhaustedPools,
 		PoolQuotas:        poolQuotas,
