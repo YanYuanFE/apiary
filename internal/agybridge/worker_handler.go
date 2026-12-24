@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -72,14 +73,16 @@ type WorkerHandler struct {
 	closed chan struct{}
 	once   sync.Once
 
-	modelsMu       sync.Mutex
-	modelsFetched  time.Time
-	cachedModels   []provider.ModelOption
-	cachedTier     string
-	cachedTierName string
-	tierProbed     bool
-	rawModelIDs    map[string]bool
-	modelRoutes    map[string]agyEffortRoute
+	modelsMu         sync.Mutex
+	modelsFetched    time.Time
+	modelsDiskCached bool
+	cachedModels     []provider.ModelOption
+	rawModels        []provider.ModelOption
+	cachedTier       string
+	cachedTierName   string
+	tierProbed       bool
+	rawModelIDs      map[string]bool
+	modelRoutes      map[string]agyEffortRoute
 
 	helpOnce      sync.Once
 	noDefaultCust bool
@@ -105,9 +108,20 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		sem:    make(chan struct{}, cfg.MaxActive),
 		closed: make(chan struct{}),
 	}
-	if disk := readAgyModelsCache(cfg.HomeDir); disk.Tier != "" || disk.TierName != "" {
+	if disk, ok, _ := readAgyModelsCacheFile(cfg.HomeDir); ok {
+		h.modelsDiskCached = true
 		h.cachedTier = disk.Tier
 		h.cachedTierName = disk.TierName
+		if len(disk.RawModels) > 0 {
+			h.rawModels = disk.RawModels
+			h.cachedModels = disk.Models
+			rawIDs := make(map[string]bool, len(disk.RawModels))
+			for _, rm := range disk.RawModels {
+				rawIDs[rm.ID] = true
+			}
+			h.rawModelIDs = rawIDs
+			_, h.modelRoutes = foldAgyModels(disk.RawModels)
+		}
 	}
 	h.sessions.open(cfg.HomeDir, &h.spares)
 	return h
@@ -522,6 +536,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	now := time.Now()
 	h.modelsMu.Lock()
 	h.cachedModels = models
+	h.rawModels = append([]provider.ModelOption(nil), rawModels...)
 	h.rawModelIDs = rawIDs
 	h.modelRoutes = routes
 	h.modelsFetched = now
@@ -530,15 +545,84 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		h.cachedTierName = probedTierName
 		h.tierProbed = true
 	}
-	tierToSave, tierNameToSave := h.cachedTier, h.cachedTierName
-	h.modelsMu.Unlock()
-	writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
+	if writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
 		FetchedAt: now.UTC(),
-		Tier:      tierToSave,
-		TierName:  tierNameToSave,
+		Tier:      h.cachedTier,
+		TierName:  h.cachedTierName,
 		Models:    models,
-	})
+		RawModels: rawModels,
+	}) {
+		h.modelsDiskCached = true
+	}
+	h.modelsMu.Unlock()
 	return models, nil
+}
+
+// diskRawModels returns the account's cached raw `agy models` list from disk.
+// If a previously cached disk file was removed (ENOENT), it clears the in-memory model list
+// so removed caches never cause stale unlisted-model refusals (agy-tui 0.1.100).
+func (h *WorkerHandler) diskRawModels() []provider.ModelOption {
+	h.modelsMu.Lock()
+	defer h.modelsMu.Unlock()
+	disk, ok, missing := readAgyModelsCacheFile(h.cfg.HomeDir)
+	if ok {
+		h.modelsDiskCached = true
+		if len(disk.RawModels) > 0 {
+			h.rawModels = append([]provider.ModelOption(nil), disk.RawModels...)
+			rawIDs := make(map[string]bool, len(disk.RawModels))
+			for _, rm := range disk.RawModels {
+				rawIDs[rm.ID] = true
+			}
+			h.rawModelIDs = rawIDs
+			h.cachedModels, h.modelRoutes = foldAgyModels(disk.RawModels)
+			return append([]provider.ModelOption(nil), h.rawModels...)
+		}
+		h.rawModels = nil
+		return nil
+	}
+	if missing {
+		if h.modelsDiskCached {
+			h.modelsDiskCached = false
+			h.rawModels = nil
+			h.cachedModels = nil
+			h.rawModelIDs = nil
+			h.modelRoutes = nil
+			h.modelsFetched = time.Time{}
+		}
+		return nil
+	}
+	return append([]provider.ModelOption(nil), h.rawModels...)
+}
+
+func (h *WorkerHandler) modelListEntry(agyModel string) (name string, listed bool) {
+	if agyModel == "" {
+		return "", false
+	}
+	h.modelsMu.Lock()
+	list := h.rawModels
+	h.modelsMu.Unlock()
+	if len(list) == 0 {
+		list = h.diskRawModels()
+	}
+	for _, m := range list {
+		if m.ID == agyModel {
+			return m.Name, true
+		}
+	}
+	return "", false
+}
+
+func (h *WorkerHandler) checkModelSwap(term *agyLiveTerminal, agyModel string, onScreen bool) (*agyScreenError, bool) {
+	if term == nil || agyModel == "" {
+		return nil, false
+	}
+	name, listed := h.modelListEntry(agyModel)
+	screen := ""
+	if onScreen {
+		screen = term.screen()
+	}
+	swap := detectAgyModelSwap(screen, readAgyTurnLogs(h.cfg.HomeDir, term.workDir, term.logsBefore), name, listed)
+	return agyModelFailure(agyModel, swap)
 }
 
 func (h *WorkerHandler) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -620,15 +704,16 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 			h.modelsMu.Lock()
 			h.cachedTier = probedTier
 			h.cachedTierName = probedTierName
-			cachedModels := append([]provider.ModelOption(nil), h.cachedModels...)
-			fetchedAt := h.modelsFetched
-			h.modelsMu.Unlock()
-			writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
-				FetchedAt: fetchedAt.UTC(),
+			if writeAgyModelsCache(h.cfg.HomeDir, agyModelsDiskCache{
+				FetchedAt: h.modelsFetched.UTC(),
 				Tier:      probedTier,
 				TierName:  probedTierName,
-				Models:    cachedModels,
-			})
+				Models:    h.cachedModels,
+				RawModels: h.rawModels,
+			}) {
+				h.modelsDiskCached = true
+			}
+			h.modelsMu.Unlock()
 		}
 	}
 	if plan := agyTierPlan(tier, tierName); plan != "" {
@@ -742,6 +827,10 @@ func (h *WorkerHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	}
 	effort := extractAgyEffort(req, r.Header.Get("X-Magpie-Effort"))
 	agyModel := h.resolveModelForTurn(r.Context(), req.Model, effort)
+	if why := unlistedAgyModel(agyModel, h.diskRawModels()); why != "" {
+		agyModelUnservedErr(req.Model, why).write(w)
+		return
+	}
 	isGeminiModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini-") ||
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(agyModel)), "gemini-")
 	if hasCurrentPdf(req.Messages) && !isGeminiModel {
@@ -1084,11 +1173,6 @@ func (h *WorkerHandler) runInteractiveTurn(
 		}
 	}
 
-	// Pre-warm a fresh spare for the next new request with the same (model, tools).
-	if convID == "" && !readPdf {
-		go h.prewarmFreshSpare(agyModel, parsedTools, toolsHash)
-	}
-
 	if se := term.beforePaste(ctx); se != nil {
 		term.cleanup()
 		if seededConv {
@@ -1098,6 +1182,43 @@ func (h *WorkerHandler) runInteractiveTurn(
 			se.write(w)
 		}
 		return true
+	}
+	if se, settling := h.checkModelSwap(term, agyModel, convID == ""); se != nil {
+		if settling {
+			// agy retries resolving --model once loadCodeAssist returns (0.7-3.8s, agy-tui 0.1.111).
+			settleDeadline := time.Now().Add(agyDuration("AGY_TUI_MODEL_SETTLE_MS", 5*time.Second))
+			for settling && time.Now().Before(settleDeadline) {
+				timer := time.NewTimer(100 * time.Millisecond)
+				stop := false
+				select {
+				case <-ctx.Done():
+					stop = true
+				case <-term.exitedCh:
+					stop = true
+				case <-timer.C:
+				}
+				timer.Stop()
+				if stop {
+					break
+				}
+				se, settling = h.checkModelSwap(term, agyModel, convID == "")
+			}
+		}
+		if se != nil {
+			term.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
+			if ctx.Err() != context.Canceled {
+				se.write(w)
+			}
+			return true
+		}
+	}
+
+	// Pre-warm a fresh spare for the next new request only after the model/session check passed.
+	if convID == "" && !readPdf {
+		go h.prewarmFreshSpare(agyModel, parsedTools, toolsHash)
 	}
 
 	// Refresh SQLite step & gen_metadata baselines right before pasting this turn's prompt.
@@ -1301,6 +1422,20 @@ func (h *WorkerHandler) driveTurnLoop(
 	}
 
 	exitedAbnormal := false
+	checkedFirstOutputSwap := false
+	checkLateSwap := func() bool {
+		if turn.term == nil || turn.spareMeta == nil {
+			return false
+		}
+		if se, _ := h.checkModelSwap(turn.term, turn.spareMeta.agyModel, false); se != nil {
+			if turn.seededConvID != "" {
+				forgetAgyConversation(h.cfg.HomeDir, turn.seededConvID)
+			}
+			writeScreenErr(se)
+			return true
+		}
+		return false
+	}
 	if len(turn.queued) > 0 {
 		next := make(chan *agyPendingCall, 1)
 		next <- turn.queued[0]
@@ -1321,6 +1456,9 @@ func (h *WorkerHandler) driveTurnLoop(
 		case <-h.closed:
 			return
 		case firstCall := <-parkCh:
+			if checkLateSwap() {
+				return
+			}
 			calls := turn.collectCalls(ctx, h.cfg.HomeDir, resolveOwnDB, firstCall, h.cfg.MaxParked)
 			if len(calls) == 0 {
 				if ctx.Err() == context.DeadlineExceeded {
@@ -1506,10 +1644,21 @@ func (h *WorkerHandler) driveTurnLoop(
 				writeScreenErr(se)
 				return
 			}
+			// Fast-abort turns stuck in an upstream retry countdown before first output,
+			// so the gateway can fail over cleanly instead of hanging until idle/turn timeout (agy-tui 0.1.109).
+			if turn.sentText == "" && turn.sentThink == "" && progress.text+progress.thought == 0 {
+				if retryDur := agyRetryTimeout(); retryDur > 0 && turn.term.checkRetryTimeout(time.Now(), retryDur) {
+					stepLog := readAgyLogDelta(h.cfg.HomeDir, turn.workDir, turn.term.logsBefore, turn.logOffsets)
+					secs := max(1, int(math.Round(retryDur.Seconds())))
+					writeScreenErr(detectAgyRetryAbortFailure(rawScreen, stepLog, secs))
+					return
+				}
+			}
 			{
 				if detectAgyPromptKind(rawScreen) == "approval" && time.Since(lastApprovalDecline) > time.Second {
 					// Auto-decline agy's own built-in tool approval prompt (never accept).
 					lastApprovalDecline = time.Now()
+					turn.term.clearRetrying()
 					_, _ = turn.ptmx.Write([]byte("\x1b"))
 				}
 				if detectAgyPromptKind(rawScreen) == "question" {
@@ -1555,6 +1704,12 @@ func (h *WorkerHandler) driveTurnLoop(
 				turn.inTok, turn.outTok, turn.ccTok, turn.crTok = step.InputTokens, step.OutputTokens, step.CacheCreationTokens, step.CacheReadTokens
 			}
 			if len(step.Thinking) > len(turn.sentThink) {
+				if !checkedFirstOutputSwap && turn.sentText == "" && turn.sentThink == "" {
+					checkedFirstOutputSwap = true
+					if checkLateSwap() {
+						return
+					}
+				}
 				emitChunk(map[string]any{"role": "assistant", "reasoning_content": step.Thinking[len(turn.sentThink):]}, nil)
 				turn.sentThink = step.Thinking
 			}
@@ -1565,6 +1720,12 @@ func (h *WorkerHandler) driveTurnLoop(
 					safeEnd = heldAgyTextCallIndex(step.Text)
 				}
 				if safeEnd > len(turn.sentText) {
+					if !checkedFirstOutputSwap && turn.sentText == "" && turn.sentThink == "" {
+						checkedFirstOutputSwap = true
+						if checkLateSwap() {
+							return
+						}
+					}
 					emitChunk(map[string]any{"role": "assistant", "content": step.Text[len(turn.sentText):safeEnd]}, nil)
 					turn.sentText = step.Text[:safeEnd]
 				}
@@ -1596,6 +1757,9 @@ done:
 			return
 		}
 		writeScreenErr(&agyScreenError{Status: 502, ErrType: "api_error", ErrCode: "agy_exited_empty", Message: "agy process ended before completing its reply"})
+		return
+	}
+	if checkLateSwap() {
 		return
 	}
 

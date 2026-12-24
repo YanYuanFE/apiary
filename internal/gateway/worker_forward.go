@@ -313,12 +313,13 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 			}
 			reader = reader && !workerNoRetry(resp.Header)
 			rejectHistory := reader && provider.RejectedHistory(*e)
-			if wholeReply || rejectHistory {
+			agyUnserved := seat.Provider == provider.ProviderAgy && resp.StatusCode == http.StatusBadRequest && e.Code == "agy_model_unserved" && !workerNoRetry(resp.Header)
+			if wholeReply || rejectHistory || agyUnserved {
 				if cb := getErrorCallback(ctx); cb != nil {
 					cb(e.Code, e.Message, "")
 				}
 			}
-			if rejectHistory {
+			if rejectHistory || agyUnserved {
 				return resp.StatusCode, true
 			}
 		}
@@ -444,13 +445,14 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 				// An account refusal forbids retrying that identity. Gateway failover
 				// selects an untried account, just as for an HTTP refusal.
 				accountRefused := seat.Provider == provider.ProviderAgy && peek.status == 403 && ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
+				agyUnserved := seat.Provider == provider.ProviderAgy && peek.status == http.StatusBadRequest && peek.errCode == "agy_model_unserved"
 				if reader && !peek.started && peek.failure != nil && !peek.failure.NoRetry && provider.RejectedHistory(*peek.failure) {
 					if cb := getErrorCallback(ctx); cb != nil {
 						cb(peek.errCode, peek.errMsg, "")
 					}
 					return peek.status, true
 				}
-				if !sharedTurn && !peek.started && resp.Header.Get("X-Apiary-No-Retry") != "1" && retryableWorkerStatus(peek.status) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
+				if !sharedTurn && !peek.started && resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(peek.status) || agyUnserved) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
 					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
 						h := resp.Header
 						if e := peek.failure; e != nil {

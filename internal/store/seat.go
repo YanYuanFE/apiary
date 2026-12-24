@@ -22,7 +22,7 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 	if a.CooldownUntil != "" {
 		cdUntil, _ = time.Parse(time.RFC3339, a.CooldownUntil)
 	}
-	var famMap, exhaustedPools map[string]time.Time
+	var famMap, exhaustedPools, unservedModels map[string]time.Time
 	var poolQuotas map[string]provider.PoolQuota
 	extraUsageEnabled := false
 	if a.FamilyLimitsJSON != "" && a.FamilyLimitsJSON != "{}" {
@@ -53,6 +53,11 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 						exhaustedPools = make(map[string]time.Time)
 					}
 					exhaustedPools[poolName] = t
+				} else if modelName, isUnserved := strings.CutPrefix(fam, "unserved:"); isUnserved {
+					if unservedModels == nil {
+						unservedModels = make(map[string]time.Time)
+					}
+					unservedModels[modelName] = t
 				} else {
 					if famMap == nil {
 						famMap = make(map[string]time.Time)
@@ -74,6 +79,7 @@ func (a HiveAccount) RoutingSeat() scheduler.Seat {
 		RestrictedUntil:   restrictedUntil,
 		FamilyCooldowns:   famMap,
 		ExhaustedPools:    exhaustedPools,
+		UnservedModels:    unservedModels,
 		PoolQuotas:        poolQuotas,
 		AllowedModels:     a.AllowedModels,
 		ExtraUsageEnabled: extraUsageEnabled,

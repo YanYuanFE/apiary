@@ -2,12 +2,15 @@ package agybridge
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 type agyScreenError struct {
@@ -32,9 +35,14 @@ var (
 	agyResetAbsRe      = regexp.MustCompile(`(?i)\bResets (?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* (\d{1,2})(?:,\s*(\d{4}))? |(today|tomorrow) )?(?:at )?(\d{1,2}):(\d{2})(?:\s*(AM|PM))?`)
 	agyMalformedStatus = regexp.MustCompile(`\(code \d{4,}\)`)
 	agyUsageLimitRe    = regexp.MustCompile(`(?i)^(?:\d+-(?:hour|day|week|month)\s+(?:[a-z-]+\s+){0,3}usage limit|(?:(?:weekly|daily)\s+)?(?:third-party\s+)?(?:usage|quota) limit) reached\b`)
-	agyPlanBannerRe    = regexp.MustCompile(`(?i)\bYou(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b`)
+	agyPlanBannerRe    = regexp.MustCompile(`(?i)\bYou(?:(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit|r (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit has been reached)\b`)
 	agyExecutorRe      = regexp.MustCompile(`(?i)^agent executor error:\s*(?:generating and executing:\s*)?`)
-	agyLogQuotaRe      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)[^\n]*(?:code 429|exhausted your capacity|quota will reset|usage limit)|\b(?:5-hour (?:third-party )?usage limit|Individual quota|Third-party quota|Usage limit|Quota limit) reached\b|\bYou(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b`)
+	agyLogQuotaRe      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)[^\n]*(?:code 429|exhausted your capacity|quota will reset|usage limit)|\b(?:5-hour (?:third-party )?usage limit|Individual quota|Third-party quota|Usage limit|Quota limit) reached\b|\bYou(?:(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit|r (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit has been reached)\b`)
+	agyBareResourceRe  = regexp.MustCompile(`(?i)\bRESOURCE_EXHAUSTED\b`)
+	agyBareCode429Re   = regexp.MustCompile(`(?i)\bcode 429\b`)
+	agyHardQuotaTypeRe = regexp.MustCompile(`(?i)\b(?:QUOTA_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED)\b`)
+	agyExhaustedCapRe  = regexp.MustCompile(`(?i)\bexhausted\s+your\s+capacity\b`)
+	agyExplicitQuotaRe = regexp.MustCompile(`(?i)\b(?:Individual|Third-party)\s+quota\b|\b(?:usage|quota)\s+limit\s+reached\b|\bswitch to gemini models\b`)
 	agyQuotaRe         = regexp.MustCompile(`(?i)quota[ _-](?:reached|exceeded|exhausted|(?:will )?reset)|exhausted your capacity`)
 	agyShortRateRe     = regexp.MustCompile(`(?i)\bper[ _-]?(?:sec(?:ond)?|min(?:ute)?)\b|\b[rt]p[ms]\b|每分钟|每秒`)
 	agyRateRe          = regexp.MustCompile(`(?i)(?:resource_exhausted|model_capacity_exhausted|rate[ _-]?limit|too many requests|code 429|http 429)`)
@@ -64,6 +72,16 @@ var (
 	agyTrustOptRe = regexp.MustCompile(`^[ \t>]*(?:Yes, I trust this folder|No, exit)\b`)
 	agySkipBackRe = regexp.MustCompile(`esc (?:Skip|Back)`)
 	agyNavigateRe = regexp.MustCompile(`^\s*↑/↓ Navigate · `)
+
+	// Silent model fallback / unresolved model flag detection (agy-tui 0.1.100 & 0.1.111).
+	agyModelUnrecognizedRe   = regexp.MustCompile(`⎿ model (\S+) is not recognized as a known model or custom model in settings\. Using "([^"]+)" instead`)
+	agyModelUnavailableRe    = regexp.MustCompile(`(?m)^[IWEF]\d{4} [\d:.]+ +\d+ [^\]]*\] ((?:Static|Inherited) model (.+?) is unavailable; falling back to default model ([^\n]+))`)
+	agyModelFlagUnresolvedRe = regexp.MustCompile(`(?m)^[IWEF]\d{4} [\d:.]+ +\d+ [^\]]*\] (Failed to resolve model flag (\S+?):[^\n]*)`)
+	agyModelSettledRe        = regexp.MustCompile(`(?m)^[IWEF]\d{4} [\d:.]+ +\d+ [^\]]*\] Propagating selected model override to backend: label="([^"\n]+)"`)
+	agyModelFetchFailedRe    = regexp.MustCompile(`(?m)^[IWEF]\d{4} [\d:.]+ +\d+ [^\]]*\] [^\n]*loadCodeAssist[^\n]*`)
+	agyModelNetFailRe        = regexp.MustCompile(`(?i)(EOF|connection reset|connection refused|i/o timeout|deadline exceeded|no such host|TLS handshake|UNAVAILABLE|50[234]\b)`)
+	agyModelWordRe           = regexp.MustCompile(`[a-z0-9.]+`)
+	agyModelDashVerRe        = regexp.MustCompile(`(\d)-(\d)`)
 )
 
 // stripAgyANSI strips ANSI CSI/OSC escape sequences and normalizes CR to LF.
@@ -368,13 +386,19 @@ func detectAgyScreenNotice(rawScreen string) *agyScreenError {
 			RetryAfterSeconds: parseAgyResetSeconds(said),
 		}
 	case agyRateRe.MatchString(said) || agyQuotaRe.MatchString(said):
+		// A bare RESOURCE_EXHAUSTED / code 429 with no reset duration avoids "quota" wording
+		// so downstream treats it as a short rate-limit backoff rather than quota exhaustion (agy-tui 0.1.109).
+		reset := parseAgyResetSeconds(said)
+		if reset == 0 && isBareResourceExhausted(said) {
+			return bareRateLimited("")
+		}
 		// A generic 429 or model capacity error says nothing about remaining quota.
 		return &agyScreenError{
 			Status:            http.StatusTooManyRequests,
 			ErrType:           "rate_limit_error",
 			ErrCode:           "agy_rate_limited",
 			Message:           said,
-			RetryAfterSeconds: parseAgyResetSeconds(said),
+			RetryAfterSeconds: reset,
 		}
 	case agyVerifyRe.MatchString(said):
 		return &agyScreenError{Status: http.StatusForbidden, ErrType: "permission_error", ErrCode: "agy_verification_required", Message: said}
@@ -526,6 +550,10 @@ func detectAgyRetryRateLimit(logDelta string, retrying bool) *agyScreenError {
 	if len(lastDetail) > 1000 {
 		lastDetail = lastDetail[:1000]
 	}
+	reset := parseAgyResetSeconds(lastDetail)
+	if reset == 0 && isBareResourceExhausted(lastDetail) {
+		return bareRateLimited("")
+	}
 	errCode := "agy_rate_limited"
 	if (agyQuotaRe.MatchString(lastDetail) || agyUsageLimitRe.MatchString(lastDetail) || agyPlanBannerRe.MatchString(lastDetail)) && !agyShortRateRe.MatchString(lastDetail) {
 		errCode = "agy_quota_reached"
@@ -535,8 +563,231 @@ func detectAgyRetryRateLimit(logDelta string, retrying bool) *agyScreenError {
 		ErrType:           "rate_limit_error",
 		ErrCode:           errCode,
 		Message:           agyQuotaWhy(lastDetail, lastDetail),
-		RetryAfterSeconds: parseAgyResetSeconds(lastDetail),
+		RetryAfterSeconds: reset,
 	}
+}
+
+// bareRateLimited builds a 429 for a bare RESOURCE_EXHAUSTED refusal with no reset duration.
+// Its wording intentionally avoids "quota" / "limit reached" so downstream classifies it as a
+// short rate-limit backoff rather than quota exhaustion (agy-tui 0.1.109).
+func bareRateLimited(safeNote string) *agyScreenError {
+	msg := "Antigravity rate limited (RESOURCE_EXHAUSTED, no reset given)"
+	if safeNote != "" {
+		msg += " (" + safeNote + ")"
+	}
+	return &agyScreenError{
+		Status:  http.StatusTooManyRequests,
+		ErrType: "rate_limit_error",
+		ErrCode: "agy_rate_limited",
+		Message: msg,
+	}
+}
+
+func isBareResourceExhausted(text string) bool {
+	return (agyBareResourceRe.MatchString(text) || agyBareCode429Re.MatchString(text)) &&
+		!agyHardQuotaTypeRe.MatchString(text) &&
+		!agyExhaustedCapRe.MatchString(text) &&
+		!agyExplicitQuotaRe.MatchString(text) &&
+		!agyPlanBannerRe.MatchString(text)
+}
+
+// detectAgyRetryAbortFailure classifies a turn aborted after agy stayed stuck in an upstream
+// retry countdown before first output (agy-tui 0.1.109 retryAbortFailure).
+func detectAgyRetryAbortFailure(rawScreen, stepLog string, secs int) *agyScreenError {
+	recent := stepLog[max(0, len(stepLog)-16384):]
+	notice := extractAgyWarningNotice(rawScreen)
+	signalText := recent
+	if strings.HasPrefix(notice, "⚠") {
+		signalText = notice + "\n" + recent
+	}
+	if agyLogQuotaRe.MatchString(recent) || agyQuotaDetailRe.MatchString(signalText) {
+		reset := parseAgyResetSeconds(signalText)
+		if reset > 0 {
+			return &agyScreenError{
+				Status:            http.StatusTooManyRequests,
+				ErrType:           "rate_limit_error",
+				ErrCode:           "agy_quota_reached",
+				Message:           agyQuotaWhy(fmt.Sprintf("Antigravity quota or rate limit reached (aborted upstream retry after %ds)", secs), signalText),
+				RetryAfterSeconds: reset,
+			}
+		}
+		if isBareResourceExhausted(signalText) {
+			return bareRateLimited(fmt.Sprintf("aborted upstream retry after %ds", secs))
+		}
+		errCode := "agy_rate_limited"
+		if (agyQuotaRe.MatchString(signalText) || agyUsageLimitRe.MatchString(signalText) || agyPlanBannerRe.MatchString(signalText)) && !agyShortRateRe.MatchString(signalText) {
+			errCode = "agy_quota_reached"
+		}
+		return &agyScreenError{
+			Status:  http.StatusTooManyRequests,
+			ErrType: "rate_limit_error",
+			ErrCode: errCode,
+			Message: agyQuotaWhy(fmt.Sprintf("Antigravity quota or rate limit reached (aborted upstream retry after %ds)", secs), signalText),
+		}
+	}
+	msg := fmt.Sprintf("Antigravity upstream unavailable (aborted retry after %ds)", secs)
+	if tail := summarizePTYOutput(rawScreen); tail != "" {
+		msg += ": " + tail
+	}
+	return &agyScreenError{
+		Status:  http.StatusServiceUnavailable,
+		ErrType: "overloaded_error",
+		ErrCode: "agy_retry_aborted",
+		Message: msg,
+	}
+}
+
+type agyModelSwap struct {
+	Asked     string
+	Used      string
+	Said      string
+	Transient bool
+}
+
+func sameAgyModelName(a, b string) bool {
+	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
+}
+
+// namesAgyModel reports whether agy's backend label (e.g. "Gemini Neon (High)") can refer
+// to the requested model ID when the account's model list isn't cached (agy-tui 0.1.111).
+func namesAgyModel(label, id string) bool {
+	lowID := strings.ToLower(id)
+	// Replace digit-digit dashes (e.g. "5-5" -> "5.5") repeatedly for multi-segment versions.
+	dottedID := lowID
+	for {
+		next := agyModelDashVerRe.ReplaceAllString(dottedID, "$1.$2")
+		if next == dottedID {
+			break
+		}
+		dottedID = next
+	}
+	own := make(map[string]bool)
+	for _, w := range agyModelWordRe.FindAllString(lowID, -1) {
+		own[w] = true
+	}
+	for _, w := range agyModelWordRe.FindAllString(dottedID, -1) {
+		own[w] = true
+	}
+	said := agyModelWordRe.FindAllString(strings.ToLower(label), -1)
+	if len(said) == 0 {
+		return false
+	}
+	for _, w := range said {
+		if !own[w] {
+			return false
+		}
+	}
+	return true
+}
+
+func agyModelFetchFailed(logText string) bool {
+	for _, line := range agyModelFetchFailedRe.FindAllString(logText, -1) {
+		if agyModelNetFailRe.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectAgyModelSwap checks agy's startup screen and turn log for silent model fallback
+// or unresolved --model flags (agy-tui 0.1.100 & 0.1.111 modelSwapOf).
+func detectAgyModelSwap(rawScreen, logText, name string, listed bool) *agyModelSwap {
+	if rawScreen != "" {
+		collapsed := strings.Join(strings.Fields(stripAgyANSI(rawScreen)), " ")
+		if m := agyModelUnrecognizedRe.FindStringSubmatch(collapsed); len(m) == 3 {
+			return &agyModelSwap{
+				Asked: strings.TrimSpace(m[1]),
+				Used:  strings.TrimSpace(m[2]),
+				Said:  strings.TrimSpace(strings.TrimPrefix(m[0], "⎿")),
+			}
+		}
+	}
+	if logText == "" {
+		return nil
+	}
+	var matchIdx []int
+	var isFlag bool
+	if loc := agyModelUnavailableRe.FindStringSubmatchIndex(logText); loc != nil {
+		matchIdx = loc
+	} else if loc := agyModelFlagUnresolvedRe.FindStringSubmatchIndex(logText); loc != nil {
+		matchIdx = loc
+		isFlag = true
+	}
+	if matchIdx == nil {
+		return nil
+	}
+	said := strings.TrimSpace(logText[matchIdx[2]:matchIdx[3]])
+	asked := strings.TrimSpace(logText[matchIdx[4]:matchIdx[5]])
+	used := ""
+	if !isFlag && len(matchIdx) >= 8 && matchIdx[6] >= 0 {
+		used = strings.TrimSpace(logText[matchIdx[6]:matchIdx[7]])
+	}
+	settled := ""
+	if matches := agyModelSettledRe.FindAllStringSubmatch(logText[matchIdx[0]:], -1); len(matches) > 0 {
+		settled = strings.TrimSpace(matches[len(matches)-1][1])
+	}
+	if settled != "" {
+		if (name != "" && sameAgyModelName(settled, name)) || (name == "" && namesAgyModel(settled, asked)) {
+			return nil
+		}
+	}
+	if isFlag && settled == "" && (listed || agyModelFetchFailed(logText)) {
+		return &agyModelSwap{
+			Asked:     asked,
+			Used:      "",
+			Said:      said,
+			Transient: true,
+		}
+	}
+	if used == "" {
+		used = settled
+	}
+	return &agyModelSwap{
+		Asked: asked,
+		Used:  used,
+		Said:  said,
+	}
+}
+
+func agyModelUnservedErr(model, why string) *agyScreenError {
+	return &agyScreenError{
+		Status:  http.StatusBadRequest,
+		ErrType: "invalid_request_error",
+		ErrCode: "agy_model_unserved",
+		Message: fmt.Sprintf("agy-tui: model %s is not available to this agy account: %s", model, why),
+	}
+}
+
+func agyModelFailure(model string, swap *agyModelSwap) (*agyScreenError, bool) {
+	if swap == nil {
+		return nil, false
+	}
+	settling := swap.Used == ""
+	if swap.Transient {
+		return &agyScreenError{
+			Status:  http.StatusServiceUnavailable,
+			ErrType: "api_error",
+			ErrCode: "agy_model_unresolved",
+			Message: fmt.Sprintf("agy-tui: model %s could not be resolved by agy: %s; retry shortly.", model, swap.Said),
+		}, settling
+	}
+	instead := "its default model"
+	if swap.Used != "" {
+		instead = fmt.Sprintf("%q", swap.Used)
+	}
+	return agyModelUnservedErr(model, fmt.Sprintf("agy runs %s instead (agy: %s)", instead, swap.Said)), settling
+}
+
+func unlistedAgyModel(agyModel string, rawModels []provider.ModelOption) string {
+	if agyModel == "" || len(rawModels) == 0 {
+		return ""
+	}
+	for _, m := range rawModels {
+		if m.ID == agyModel {
+			return ""
+		}
+	}
+	return "this account's models (agy models) don't include it; fetch the account's models again if that has changed"
 }
 
 func (se *agyScreenError) accountRefused() bool {

@@ -57,15 +57,19 @@ var (
 // AgyEnv builds the isolated environment for running agy under an account's dedicated home.
 // Force file storage even on agy versions that prefer the OS keyring over SSH.
 func AgyEnv(homeDir string, baseEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+6)
+	out := make([]string, 0, len(baseEnv)+7)
+	hasCompactOverride := false
 	for _, kv := range baseEnv {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(strings.ToUpper(k), "MAGPIE_") {
 			continue
 		}
-		switch strings.ToUpper(k) {
+		upper := strings.ToUpper(k)
+		switch upper {
 		case "HOME", "SSH_CONNECTION", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE":
 			continue
+		case "AGY_CLI_AUTO_COMPACT_OVERRIDE":
+			hasCompactOverride = true
 		}
 		out = append(out, kv)
 	}
@@ -76,6 +80,12 @@ func AgyEnv(homeDir string, baseEnv []string) []string {
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 	)
+	// Default AGY_CLI_AUTO_COMPACT_OVERRIDE=100% so agy doesn't auto-compact early
+	// behind 1M clients (256K on Claude 5.5, 512K on Gemini 4), while preserving
+	// any caller-provided value including "" (agy-tui 0.1.98).
+	if !hasCompactOverride {
+		out = append(out, "AGY_CLI_AUTO_COMPACT_OVERRIDE=100%")
+	}
 	return out
 }
 

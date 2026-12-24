@@ -18,10 +18,10 @@ type agyLogs struct {
 }
 
 type logScan struct {
-	owner   string
-	size    int64
-	checked int64
-	ready   bool
+	owner    string
+	size     int64
+	checked  int64
+	expState string // "", "failed", "ready"
 }
 
 func logDir(home string) string {
@@ -125,17 +125,57 @@ func (s *agyLogs) each(home, work string, visit func(string, string, *logScan)) 
 	}
 }
 
-func agyExperimentsReady(home, work string, logs *agyLogs) bool {
-	ready := false
+var (
+	agyExperimentsReadyLineRe  = regexp.MustCompile(`(?m)^[IWEF](?:\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]\n]+\]\s*|\s+)Experiments refreshed after login\b`)
+	agyExperimentsFailedLineRe = regexp.MustCompile(`(?m)^[IWEF](?:\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]\n]+\]\s*|\s+)Failed to refresh experiments\b`)
+)
+
+func scanAgyExperimentsText(text string) string {
+	if agyExperimentsReadyLineRe.MatchString(text) {
+		return "ready"
+	}
+	if agyExperimentsFailedLineRe.MatchString(text) {
+		return "failed"
+	}
+	return ""
+}
+
+// agyExperimentsState returns agy's experiment-fetch outcome in work's log:
+// "ready" once agy logged "Experiments refreshed after login" (even after an earlier failure),
+// "failed" when it logged "Failed to refresh experiments" without recovering, or "" while pending
+// (matching agy-tui 0.1.106 experimentsState).
+// Advances e.checked only past complete newline-terminated lines so split writes of arbitrarily
+// long log lines can never lose a match across polling ticks.
+func agyExperimentsState(home, work string, logs *agyLogs) string {
+	state := ""
 	logs.each(home, work, func(_, path string, e *logScan) {
-		if !e.ready && e.checked < e.size {
-			text := logRange(path, max(0, e.checked-64), e.size)
-			e.ready = strings.Contains(text, "Experiments refreshed after login") || strings.Contains(text, "Failed to refresh experiments")
-			e.checked = e.size
+		if e.expState == "ready" {
+			state = "ready"
+			return
 		}
-		ready = ready || e.ready
+		if e.checked < e.size {
+			text := logRange(path, e.checked, e.size)
+			if nl := strings.LastIndexByte(text, '\n'); nl >= 0 {
+				e.checked += int64(nl + 1)
+			}
+			switch scanAgyExperimentsText(text) {
+			case "ready":
+				e.expState = "ready"
+			case "failed":
+				e.expState = "failed"
+			}
+		}
+		if e.expState == "ready" {
+			state = "ready"
+		} else if e.expState == "failed" && state != "ready" {
+			state = "failed"
+		}
 	})
-	return ready
+	return state
+}
+
+func agyExperimentsReady(home, work string, logs *agyLogs) bool {
+	return agyExperimentsState(home, work, logs) != ""
 }
 
 func snapshotAgyLogOffsets(home, work string, logs *agyLogs) map[string]int64 {

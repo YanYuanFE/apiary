@@ -65,6 +65,7 @@ type agyModelsDiskCache struct {
 	Tier      string                 `json:"tier,omitempty"`
 	TierName  string                 `json:"tier_name,omitempty"`
 	Models    []provider.ModelOption `json:"models,omitempty"`
+	RawModels []provider.ModelOption `json:"raw_models,omitempty"`
 }
 
 func agyModelsCachePath(home string) string {
@@ -74,32 +75,39 @@ func agyModelsCachePath(home string) string {
 	return filepath.Join(home, ".apiary-agy-models.json")
 }
 
-func readAgyModelsCache(home string) agyModelsDiskCache {
+// readAgyModelsCacheFile reads the per-account disk cache. missing is true only when
+// the cache file does not exist (ENOENT), matching agy-tui 0.1.100 readModelList.
+func readAgyModelsCacheFile(home string) (cache agyModelsDiskCache, ok bool, missing bool) {
 	path := agyModelsCachePath(home)
 	if path == "" {
-		return agyModelsDiskCache{}
+		return agyModelsDiskCache{}, false, true
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return agyModelsDiskCache{}
+		return agyModelsDiskCache{}, false, os.IsNotExist(err)
 	}
 	var c agyModelsDiskCache
 	if json.Unmarshal(b, &c) != nil {
-		return agyModelsDiskCache{}
+		return agyModelsDiskCache{}, false, false
 	}
+	return c, true, false
+}
+
+func readAgyModelsCache(home string) agyModelsDiskCache {
+	c, _, _ := readAgyModelsCacheFile(home)
 	return c
 }
 
-func writeAgyModelsCache(home string, c agyModelsDiskCache) {
+func writeAgyModelsCache(home string, c agyModelsDiskCache) bool {
 	path := agyModelsCachePath(home)
 	if path == "" {
-		return
+		return false
 	}
 	b, err := json.Marshal(c)
 	if err != nil {
-		return
+		return false
 	}
-	_ = writePrivateFile(path, b)
+	return writePrivateFile(path, b) == nil
 }
 
 type acpOption struct {

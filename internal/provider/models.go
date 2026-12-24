@@ -779,6 +779,15 @@ func normalizeClaudePlanType(subType, rateTier, displayName string) string {
 	}
 }
 
+func agyCompactOverrideActive() bool {
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "AGY_CLI_AUTO_COMPACT_OVERRIDE") {
+			return strings.TrimSpace(v) != ""
+		}
+	}
+	return true
+}
+
 // AgyContextLength mirrors agy-tui contextOf, including unfolded model IDs.
 func AgyContextLength(id string) int {
 	id = NormalizeModelID(id)
@@ -790,7 +799,13 @@ func AgyContextLength(id string) int {
 	}
 	switch id {
 	case "gemini-4-neon":
-		return 524288
+		// Gemini 4 Neon's server-default auto-compaction is 512K, while its raw
+		// window is 1M when AGY_CLI_AUTO_COMPACT_OVERRIDE is active (default 100%,
+		// agy-tui 0.1.98). Keep 512K only when explicitly cleared to "".
+		if !agyCompactOverrideActive() {
+			return 524288
+		}
+		return 1048576
 	case "gpt-oss-120b":
 		return 131072
 	case "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-6-thinking", "claude-sonnet-4-6-thinking":

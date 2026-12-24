@@ -3,6 +3,8 @@ package agybridge
 import (
 	"context"
 	"fmt"
+	"math"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -135,13 +137,35 @@ func (term *agyLiveTerminal) readScreen() {
 				term.screenBuf.Reset()
 				term.screenBuf.WriteString(next)
 				if strings.Contains(next, busyMarker) {
+					now := time.Now()
 					if retryingDraw(next) {
 						term.retryingScreen = true
-					} else if !term.retryingScreen {
-						term.drawnAt = time.Now()
+						if term.retryingSince.IsZero() {
+							term.retryingSince = now
+						}
+						term.nonRetryBusySince = time.Time{}
+					} else if term.retryingScreen {
+						if term.nonRetryBusySince.IsZero() {
+							term.nonRetryBusySince = now
+						}
+						rDur := agyRetryTimeout()
+						recoverDur := 3 * time.Second
+						if rDur > 0 {
+							recoverDur = agyRetryRecover(rDur)
+						}
+						if now.Sub(term.nonRetryBusySince) >= recoverDur {
+							term.retryingScreen = false
+							term.retryingSince = time.Time{}
+							term.nonRetryBusySince = time.Time{}
+							term.drawnAt = now
+						}
+					} else {
+						term.drawnAt = now
 					}
 				} else {
 					term.retryingScreen = false
+					term.retryingSince = time.Time{}
+					term.nonRetryBusySince = time.Time{}
 				}
 			}
 			term.screenMu.Unlock()
@@ -179,17 +203,40 @@ func (term *agyLiveTerminal) clearRetrying() {
 	}
 	term.screenMu.Lock()
 	term.retryingScreen = false
+	term.retryingSince = time.Time{}
+	term.nonRetryBusySince = time.Time{}
 	term.screenMu.Unlock()
 }
 
-func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string) {
+// checkRetryTimeout reports whether agy has stayed in an upstream retry countdown longer than
+// retryDur without recovering to normal BUSY frames for agyRetryRecover(retryDur) (agy-tui 0.1.109).
+func (term *agyLiveTerminal) checkRetryTimeout(now time.Time, retryDur time.Duration) bool {
+	if term == nil || term.screenMu == nil || retryDur <= 0 {
+		return false
+	}
+	term.screenMu.Lock()
+	defer term.screenMu.Unlock()
+	if term.retryingSince.IsZero() {
+		return false
+	}
+	if !term.nonRetryBusySince.IsZero() && now.Sub(term.nonRetryBusySince) >= agyRetryRecover(retryDur) {
+		term.retryingScreen = false
+		term.retryingSince = time.Time{}
+		term.nonRetryBusySince = time.Time{}
+		return false
+	}
+	return now.Sub(term.retryingSince) >= retryDur
+}
+
+func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string, withTools, readPdf bool) {
 	defer close(term.bootDone)
 	defer term.cancelBoot()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	var eligibility eligibilityCheck
 	var lastEsc, lastPoll, readySince time.Time
-	experimentWait := agyDuration("AGY_TUI_EXPERIMENTS_MS", 10*time.Second)
+	needsWorkspace := withTools || readPdf
+	experimentWait := agyExperimentsTimeout(needsWorkspace)
 	dismissed := 0
 	trusted := false
 	fail := func(se *agyScreenError) {
@@ -261,7 +308,32 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string) {
 		if readySince.IsZero() {
 			readySince = now
 		}
-		if now.Sub(readySince) >= experimentWait || agyExperimentsReady(home, term.workDir, term.logsBefore) {
+		state := agyExperimentsState(home, term.workDir, term.logsBefore)
+		if (needsWorkspace && state == "ready") || (!needsWorkspace && state != "") {
+			return
+		}
+		if now.Sub(readySince) >= experimentWait {
+			if needsWorkspace {
+				waited := fmt.Sprintf("%ds", max(1, int(math.Round(experimentWait.Seconds()))))
+				if experimentWait < time.Second {
+					waited = fmt.Sprintf("%dms", experimentWait.Milliseconds())
+				}
+				what := "reading PDF attachments"
+				if withTools {
+					what = "starting a tool turn"
+				}
+				why := fmt.Sprintf("didn't refresh its experiments within %s", waited)
+				if state == "failed" {
+					why = "couldn't refresh its experiments"
+				}
+				fail(&agyScreenError{
+					Status:  http.StatusServiceUnavailable,
+					ErrType: "api_error",
+					ErrCode: "agy_experiments_unavailable",
+					Message: fmt.Sprintf("agy-tui: agy %s before %s; retry shortly.", why, what),
+				})
+				return
+			}
 			return
 		}
 	}

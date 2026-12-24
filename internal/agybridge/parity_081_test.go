@@ -149,12 +149,16 @@ echo '{"id":3,"result":{}}'
 		if strings.Contains(string(b), "session/close") != tt.probe || (err == nil) != tt.accept {
 			t.Fatalf("%+v probe=%s models=%v err=%v", tt, b, models, err)
 		}
-		if tt.accept && (len(models) != 1 || models[0].ID != "gemini-4-neon" || models[0].ContextLength != 524288) {
+		if tt.accept && (len(models) != 1 || models[0].ID != "gemini-4-neon" || models[0].ContextLength != 1048576) {
 			t.Fatal(models)
 		}
 	}
-	if provider.AgyContextLength("agy/Gemini-4-Neon-XHigh") != 524288 || provider.AgyContextLength("gemini-4-carbon") != 1048576 {
+	if provider.AgyContextLength("agy/Gemini-4-Neon-XHigh") != 1048576 || provider.AgyContextLength("gemini-4-carbon") != 1048576 {
 		t.Fatal("context length")
+	}
+	t.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "")
+	if provider.AgyContextLength("agy/Gemini-4-Neon-XHigh") != 524288 {
+		t.Fatal("context length with empty compact override")
 	}
 }
 
@@ -641,7 +645,7 @@ func TestLogOwnershipAndPartialHeaders(t *testing.T) {
 	if agyExperimentsReady(home, ws, logs) || readAgyTurnLogs(home, ws, logs) != "" {
 		t.Fatal("foreign workspace log")
 	}
-	header := "workspaceDirs=[/tmp/turn-1]\nExperiments refreshed after login\n"
+	header := "workspaceDirs=[/tmp/turn-1]\nI Experiments refreshed after login\n"
 	write("ours", header)
 	offsets := snapshotAgyLogOffsets(home, ws, logs)
 	if !agyExperimentsReady(home, ws, logs) || !agyExperimentsReady(home, ws, logs) {

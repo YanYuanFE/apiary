@@ -32,11 +32,13 @@ type agyLiveTerminal struct {
 	cmd        *exec.Cmd
 	mcpSrv     *agyMCPServer
 	exitedCh       chan error
-	screenMu       *sync.Mutex
-	screenBuf      *strings.Builder
-	drawnAt        time.Time
-	retryingScreen bool
-	redraw         chan struct{}
+	screenMu          *sync.Mutex
+	screenBuf         *strings.Builder
+	drawnAt           time.Time
+	retryingScreen    bool
+	retryingSince     time.Time
+	nonRetryBusySince time.Time
+	redraw            chan struct{}
 	logsBefore     *agyLogs
 	convID         string
 	dbPath         string
@@ -367,7 +369,7 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 	term.alive.Store(true)
 
 	go term.readScreen()
-	go term.waitForPrompt(bootCtx, h.cfg.HomeDir)
+	go term.waitForPrompt(bootCtx, h.cfg.HomeDir, len(parsedTools) > 0, readPdf)
 
 	return term, nil
 }

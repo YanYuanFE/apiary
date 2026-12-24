@@ -40,6 +40,7 @@ type Seat struct {
 	FamilyCooldowns   map[string]time.Time // model family -> speculative cooldown until
 	PoolQuotas        map[string]provider.PoolQuota
 	ExhaustedPools    map[string]time.Time // model pool -> hard quota exhaustion reset until (never speculatively probed)
+	UnservedModels    map[string]time.Time // normalized model ID -> per-model unserved rest until (never speculatively probed)
 	AllowedModels     []string             // empty = serves all entitled models; non-empty = explicit allowlist
 	ExtraModels       []string             // gated/extra models offered by this account's .claude.json / catalog
 	DeniedModels      []string             // models explicitly marked entitled=false in .claude.json
@@ -119,6 +120,11 @@ func (s Seat) Eligible(req RequestContext) bool {
 	// Never route to an account whose subscription explicitly lacks entitlement for the target model.
 	for _, denied := range s.DeniedModels {
 		if provider.MatchModelRule(denied, effectiveModel) {
+			return false
+		}
+	}
+	if effectiveModel != "" && len(s.UnservedModels) > 0 {
+		if until, ok := s.UnservedModels[provider.NormalizeModelID(effectiveModel)]; ok && until.After(now) {
 			return false
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -21,6 +22,15 @@ var (
 	agyToolNameValidRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
 	agyCalledLineRe    = regexp.MustCompile(`^\[called ([A-Za-z0-9_.:-]+) (\{.*\}) as [A-Za-z0-9_.:-]{1,128}\]$`)
 	agyExamplesBlockRe = regexp.MustCompile(`(?is)\s*\bExamples?:[\s\S]*$`)
+	agyDecimalBoundRe  = regexp.MustCompile(`^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$`)
+	agyNonNegIntStrRe  = regexp.MustCompile(`^\s*\d+\s*$`)
+	agyNonNegIntKeys   = []string{
+		"minLength", "maxLength", "minItems", "maxItems",
+		"minProperties", "maxProperties", "minContains", "maxContains",
+	}
+	agyNumberBoundKeys = []string{
+		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+	}
 	agyDecorKeywords   = map[string]bool{
 		"$schema":  true,
 		"title":    true,
@@ -231,6 +241,77 @@ func isAgyEmptyOpenObject(node map[string]any) bool {
 	return true
 }
 
+const agyMaxSafeInt = 9007199254740991 // 2^53 - 1, matching JS Number.MAX_SAFE_INTEGER
+
+func coerceAgyNonNegativeInt(value any) (int64, bool) {
+	switch v := value.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > agyMaxSafeInt || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int64(v), true
+	case int:
+		if v < 0 || int64(v) > agyMaxSafeInt {
+			return 0, false
+		}
+		return int64(v), true
+	case int64:
+		if v < 0 || v > agyMaxSafeInt {
+			return 0, false
+		}
+		return v, true
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		return coerceAgyNonNegativeInt(f)
+	case string:
+		if !agyNonNegIntStrRe.MatchString(v) {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || n < 0 || n > agyMaxSafeInt {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func coerceAgyFiniteNumber(value any, positiveOnly bool) (float64, bool) {
+	var n float64
+	switch v := value.(type) {
+	case float64:
+		n = v
+	case int:
+		n = float64(v)
+	case int64:
+		n = float64(v)
+	case json.Number:
+		return coerceAgyFiniteNumber(v.String(), positiveOnly)
+	case string:
+		if !agyDecimalBoundRe.MatchString(v) {
+			return 0, false
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	default:
+		return 0, false
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	if positiveOnly && n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // sanitizeAgyInputSchema cleans JSON Schema constructs rejected by agy's Go/RE2
 // validator or Google Code Assist's Schema proto translator (matching Magpie tools.mjs).
 func sanitizeAgyInputSchema(schema map[string]any) map[string]any {
@@ -290,13 +371,47 @@ func sanitizeAgyInputSchema(schema map[string]any) map[string]any {
 
 	resolved := resolveAgyPrimaryType(out["type"])
 	if resolved != "" && resolved != "array" {
-		for _, k := range []string{"items", "prefixItems", "minItems", "maxItems", "uniqueItems", "contains"} {
+		for _, k := range []string{"items", "prefixItems", "minItems", "maxItems", "minContains", "maxContains", "uniqueItems", "contains"} {
 			delete(out, k)
 		}
 	}
 	if resolved != "" && resolved != "object" {
 		for _, k := range []string{"properties", "patternProperties", "required", "minProperties", "maxProperties", "dependentRequired"} {
 			delete(out, k)
+		}
+	}
+
+	// Coerce stringified numeric schema bounds (e.g. Gemini proto3 int64 strings) to numbers
+	// and remove invalid bounds rejected by agy's Draft 2020-12 validator (agy-tui 0.1.105).
+	for _, key := range agyNonNegIntKeys {
+		rawVal, exists := out[key]
+		if !exists {
+			continue
+		}
+		if n, ok := coerceAgyNonNegativeInt(rawVal); ok {
+			out[key] = n
+		} else {
+			delete(out, key)
+		}
+	}
+	for _, key := range agyNumberBoundKeys {
+		rawVal, exists := out[key]
+		if !exists {
+			continue
+		}
+		if n, ok := coerceAgyFiniteNumber(rawVal, key == "multipleOf"); ok {
+			out[key] = n
+		} else {
+			if key == "exclusiveMinimum" && rawVal == true {
+				if minNum, ok := coerceAgyFiniteNumber(out["minimum"], false); ok {
+					appendAgySchemaHint(out, "Must be > "+strconv.FormatFloat(minNum, 'f', -1, 64))
+				}
+			} else if key == "exclusiveMaximum" && rawVal == true {
+				if maxNum, ok := coerceAgyFiniteNumber(out["maximum"], false); ok {
+					appendAgySchemaHint(out, "Must be < "+strconv.FormatFloat(maxNum, 'f', -1, 64))
+				}
+			}
+			delete(out, key)
 		}
 	}
 

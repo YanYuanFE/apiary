@@ -1756,7 +1756,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			nextRel  func()
 			nextOK   bool
 		)
-		canFailover := !policyRefused && (code != http.StatusBadRequest || unreadable) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
+		agyUnserved := retryable && seat.Provider == provider.ProviderAgy && errCode == "agy_model_unserved"
+		canFailover := !policyRefused && (code != http.StatusBadRequest || unreadable || agyUnserved) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
 		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
 		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
 			if freshSeats, serr := gw.seatsForModel(r.Context(), meta.Model); serr == nil {
@@ -1827,7 +1828,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		acctCancel()
 
-		if !unreadable || lastCode == 0 {
+		if (!unreadable && !agyUnserved) || lastCode == 0 {
 			lastCode, lastHeaders = code, retryHeaders
 		}
 		if unreadable && !nextOK && lastCode == 400 {
@@ -1835,6 +1836,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeErr(w, 400, "invalid_request_error", "compaction_account_unavailable", "No eligible ChatGPT account could read the native compaction. Resend the complete history.")
+			return
+		}
+		if agyUnserved && !nextOK && lastCode == http.StatusBadRequest {
+			msg := errMsg
+			if msg == "" {
+				msg = "model " + meta.Model + " is not available to any eligible agy account"
+			}
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "agy_model_unserved", msg)
 			return
 		}
 		if plainForbiddenAlike {

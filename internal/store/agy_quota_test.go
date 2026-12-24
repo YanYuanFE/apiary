@@ -130,3 +130,56 @@ func TestAgyRestrictionHoldSurvivesQuotaMergeAndBlocksProbes(t *testing.T) {
 		t.Fatalf("expected seat to be eligible after ClearAccountCooldown, raw=%s", acc.FamilyLimitsJSON)
 	}
 }
+
+func TestAgyUnservedModelCooldownScopedAndPersistent(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := identity.Generate(1, "America/Los_Angeles", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateHiveAccount(ctx, HiveAccount{ID: "agy-unserved", Provider: provider.ProviderAgy, Label: "unserved", Status: hive.StatusReady, MaxActiveConcurrency: 2}, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordFamilyCooldown(ctx, "agy-unserved", "unserved:gemini-4-neon", 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	rep := &provider.UsageReport{
+		UsageScope: "full",
+		Windows: []provider.UsageWindow{
+			{Pool: "Gemini", Key: "7d", Utilization: 5, ResetsAt: now.Add(24 * time.Hour).Format(time.RFC3339)},
+		},
+	}
+	if err := s.MergeHiveQuotaReport(ctx, "agy-unserved", provider.ProviderAgy, rep); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := s.GetHiveAccount(ctx, "agy-unserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seat := acc.RoutingSeat()
+	neonReq := scheduler.RequestContext{Provider: provider.ProviderAgy, Model: "agy/gemini-4-neon", Now: now}
+	carbonReq := scheduler.RequestContext{Provider: provider.ProviderAgy, Model: "gemini-4-carbon", Now: now}
+	if seat.Eligible(neonReq) {
+		t.Fatalf("unserved model must be ineligible on this seat, raw=%s", acc.FamilyLimitsJSON)
+	}
+	if !seat.Eligible(carbonReq) {
+		t.Fatalf("sibling model in same pool must stay eligible, raw=%s", acc.FamilyLimitsJSON)
+	}
+	if err := s.ClearAccountCooldown(ctx, "agy-unserved"); err != nil {
+		t.Fatal(err)
+	}
+	acc, err = s.GetHiveAccount(ctx, "agy-unserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !acc.RoutingSeat().Eligible(neonReq) {
+		t.Fatalf("expected unserved model eligible after ClearAccountCooldown, raw=%s", acc.FamilyLimitsJSON)
+	}
+}

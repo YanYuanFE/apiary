@@ -16,6 +16,50 @@ func agyDuration(name string, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+// agyExperimentsTimeout returns how long a turn waits for agy to refresh experiments
+// after showing its prompt: 20s for tool/PDF turns (which fail 503 without them),
+// 10s otherwise, overridable via AGY_TUI_EXPERIMENTS_MS (agy-tui 0.1.107).
+func agyExperimentsTimeout(needsWorkspace bool) time.Duration {
+	fallback := 10 * time.Second
+	if needsWorkspace {
+		fallback = 20 * time.Second
+	}
+	return agyDuration("AGY_TUI_EXPERIMENTS_MS", fallback)
+}
+
+const defaultAgyRetryTimeout = 20 * time.Second
+
+// agyRetryTimeout returns how long agy may stay in an upstream retry countdown before
+// first model output. AGY_TUI_RETRY_TIMEOUT_MS=0 disables early retry abort (agy-tui 0.1.109).
+func agyRetryTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("AGY_TUI_RETRY_TIMEOUT_MS"))
+	if raw == "" {
+		return defaultAgyRetryTimeout
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return defaultAgyRetryTimeout
+	}
+	if ms == 0 {
+		return 0
+	}
+	if ms > 0 && ms <= int64((1<<63-1)/time.Millisecond) {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return defaultAgyRetryTimeout
+}
+
+func agyRetryRecover(retryDur time.Duration) time.Duration {
+	half := retryDur / 2
+	if half < 250*time.Millisecond {
+		half = 250 * time.Millisecond
+	}
+	if half > 3*time.Second {
+		half = 3 * time.Second
+	}
+	return half
+}
+
 type turnProgress struct {
 	at, quiet                    time.Time
 	bytes, pulsed, text, thought int
@@ -124,17 +168,21 @@ func (p *parkedAgyTurn) failure(home, screen string, ending bool) *agyScreenErro
 	logs := readAgyLogDelta(home, p.workDir, p.term.logsBefore, p.logOffsets)
 	logTail := logs[max(0, len(logs)-16384):]
 	if warn := firstNonEmpty(warning, fallbackWarn); warn != "" && agyLogQuotaRe.MatchString(logTail) {
-		said := strings.TrimSpace(strings.TrimPrefix(warn, "⚠"))
 		resetText := warn + "\n" + logs
 		if fallbackTail != "" {
 			resetText = fallbackTail + "\n" + logs
 		}
+		reset := parseAgyResetSeconds(resetText)
+		if reset == 0 && isBareResourceExhausted(logTail) {
+			return bareRateLimited("")
+		}
+		said := strings.TrimSpace(strings.TrimPrefix(warn, "⚠"))
 		return &agyScreenError{
 			Status:            429,
 			ErrType:           "rate_limit_error",
 			ErrCode:           "agy_quota_reached",
 			Message:           agyQuotaWhy("Antigravity quota or rate limit reached: "+said, resetText),
-			RetryAfterSeconds: parseAgyResetSeconds(resetText),
+			RetryAfterSeconds: reset,
 		}
 	}
 	_, retrying := p.term.drawState()

@@ -14,6 +14,7 @@ import (
 
 	"github.com/apiary-dev/apiary/internal/agybridge"
 	"github.com/apiary-dev/apiary/internal/claudebridge"
+	"github.com/apiary-dev/apiary/internal/hive"
 	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 )
@@ -88,7 +89,7 @@ func TestAgyGatewayReissuedCalls(t *testing.T) {
 
 func TestAgyParallelToolImages(t *testing.T) {
 	const model = "agy/gemini-4-neon"
-	if m := geminiModelObject(provider.ModelOption{ID: model, Provider: provider.ProviderAgy}); m["inputTokenLimit"] != 524288 {
+	if m := geminiModelObject(provider.ModelOption{ID: model, Provider: provider.ProviderAgy}); m["inputTokenLimit"] != 1048576 {
 		t.Fatal(m)
 	}
 	translated := protocolTranslation{agyTools: true, liveTools: true}
@@ -188,5 +189,104 @@ data: [DONE]
 	if out.Code != 200 || !strings.Contains(out.Body.String(), ": keepalive") || !strings.Contains(out.Body.String(), `"resets_in_seconds":123`) || !strings.Contains(out.Body.String(), `"status":429`) {
 		t.Fatal(out.Code, out.Body.String())
 	}
+}
 
+func TestAgyModelUnservedFailover(t *testing.T) {
+	dir, err := os.MkdirTemp("", "apiary-agy-unserved-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	var tried []string
+	startWorker := func(id string, handler http.HandlerFunc) func() {
+		path := claudebridge.WorkerSocketPath(dir, id)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: handler}
+		go srv.Serve(ln)
+		return func() { _ = srv.Close() }
+	}
+
+	stopA := startWorker("a", func(w http.ResponseWriter, r *http.Request) {
+		tried = append(tried, "a")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"agy_model_unserved","message":"agy-tui: model gemini-4-neon is not available to this agy account"}}`)
+	})
+	defer stopA()
+	stopB := startWorker("b", func(w http.ResponseWriter, r *http.Request) {
+		tried = append(tried, "b")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"id":"ok","object":"chat.completion","model":"gemini-4-neon","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	})
+	defer stopB()
+
+	fwd, purge := NewManagedUnixWorkerForwarder(dir)
+	defer purge("a")
+	defer purge("b")
+	gw, key, _ := parityGateway(t, provider.ProviderAgy, fwd)
+	gw.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) {
+		return []scheduler.Seat{
+			{AccountID: "a", Provider: provider.ProviderAgy, Status: hive.StatusReady, MaxActive: 2},
+			{AccountID: "b", Provider: provider.ProviderAgy, Status: hive.StatusReady, MaxActive: 2},
+		}, nil
+	}
+	out := parityPost(gw, key, "/v1/chat/completions", `{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"hi"}]}`)
+	if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"content":"ok"`) {
+		t.Fatalf("expected failover from a to b with 200 OK, got %d body=%s tried=%v", out.Code, out.Body.String(), tried)
+	}
+	if len(tried) != 2 {
+		t.Fatalf("expected both a and b tried, got %v", tried)
+	}
+
+	// When the only eligible account does not serve the model, return 400 agy_model_unserved.
+	gwSingle, keySingle, _ := parityGateway(t, provider.ProviderAgy, fwd)
+	outSingle := parityPost(gwSingle, keySingle, "/v1/chat/completions", `{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"hi"}]}`)
+	if outSingle.Code != http.StatusBadRequest || !strings.Contains(outSingle.Body.String(), `"agy_model_unserved"`) {
+		t.Fatalf("expected 400 agy_model_unserved when no seat serves model, got %d body=%s", outSingle.Code, outSingle.Body.String())
+	}
+
+	// Mixed failures: earlier seat 503 must not be masked by a later seat's 400 agy_model_unserved.
+	stopC := startWorker("c", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":{"type":"overloaded_error","code":"agy_retry_aborted","message":"upstream unavailable"}}`)
+	})
+	defer stopC()
+	defer purge("c")
+	gwMix, keyMix, _ := parityGateway(t, provider.ProviderAgy, fwd)
+	gwMix.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) {
+		return []scheduler.Seat{
+			{AccountID: "c", Provider: provider.ProviderAgy, Status: hive.StatusReady, MaxActive: 2},
+			{AccountID: "a", Provider: provider.ProviderAgy, Status: hive.StatusReady, MaxActive: 2},
+		}, nil
+	}
+	outMix := parityPost(gwMix, keyMix, "/v1/chat/completions", `{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"hi"}]}`)
+	if outMix.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 preserved over later agy_model_unserved, got %d body=%s", outMix.Code, outMix.Body.String())
+	}
+
+	// Committed stream emitting late agy_model_unserved must NOT append a second JSON error body (P0).
+	stopD := startWorker("d", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":{\"status\":400,\"code\":\"agy_model_unserved\",\"message\":\"swapped\"}}\n\ndata: [DONE]\n\n")
+	})
+	defer stopD()
+	defer purge("d")
+	gwStream, keyStream, _ := parityGateway(t, provider.ProviderAgy, fwd)
+	gwStream.SeatsFunc = func(context.Context) ([]scheduler.Seat, error) {
+		return []scheduler.Seat{{AccountID: "d", Provider: provider.ProviderAgy, Status: hive.StatusReady, MaxActive: 2}}, nil
+	}
+	outStream := parityPost(gwStream, keyStream, "/v1/chat/completions", `{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	if strings.Count(outStream.Body.String(), "agy_model_unserved") != 1 {
+		t.Fatalf("committed SSE must not double-write agy_model_unserved: %s", outStream.Body.String())
+	}
 }

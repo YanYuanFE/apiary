@@ -1063,6 +1063,13 @@ func main() {
 				// Antigravity AI credits exhaustion affects every model pool on the account (Magpie 99c51dc80).
 				_ = st.RecordAccountCooldown(ctx, accountID, creditExhaustedCooldown)
 				eventBus.Broadcast("refresh")
+			case errCode == "agy_model_unserved":
+				// Magpie provider.ModelUnserved (agy-tui 0.1.100): rest only this model on this account
+				// for 24h so other models in the same pool continue serving cleanly.
+				if norm := provider.NormalizeModelID(model); norm != "" {
+					_ = st.RecordFamilyCooldown(ctx, accountID, "unserved:"+norm, 24*time.Hour)
+					eventBus.Broadcast("refresh")
+				}
 			case statusCode == http.StatusTooManyRequests && provider.IsFreeUsageExhausted(errCode):
 				// Free-tier Grok account hit its rolling 24h cap (no active paid subscription).
 				// Block pool probes immediately via quota:<pool> and auto-pause the account;
