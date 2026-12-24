@@ -739,3 +739,14 @@ func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, for
 	}
 	return parseTokenResponse(body, cur)
 }
+
+// RefreshCredentials exchanges cur.RefreshToken for fresh credentials without
+// touching disk. Callers must persist the returned credentials immediately
+// because OpenAI rotates refresh tokens on receipt.
+func RefreshCredentials(ctx context.Context, cfg Config, cur *Credentials) (*Credentials, error) {
+	if cur == nil || strings.TrimSpace(cur.RefreshToken) == "" {
+		return nil, errors.New("missing refresh_token")
+	}
+	tm := NewTokenManager(cfg)
+	return tm.refreshLocked(ctx, cur, true)
+}

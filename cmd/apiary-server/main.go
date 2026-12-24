@@ -2540,8 +2540,11 @@ func main() {
 					if r.Body != nil {
 						_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&authReq)
 					}
-					if strings.EqualFold(strings.TrimSpace(authReq.Mode), codexbridge.AuthModeSIWC) {
-						prevCreds, _ := codexbridge.LoadCredentials(volDir)
+					reqMode := strings.TrimSpace(authReq.Mode)
+					prevCreds, _ := codexbridge.LoadCredentials(volDir)
+					useSIWC := strings.EqualFold(reqMode, codexbridge.AuthModeSIWC) ||
+						(reqMode == "" && prevCreds != nil && prevCreds.IsSIWC())
+					if useSIWC {
 						sess, err := codexbridge.StartSIWCAuth(codexbridge.Config{}, prevCreds)
 						if err != nil {
 							writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2923,17 +2926,68 @@ func main() {
 						writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 						return
 					}
-					if creds.Email != "" {
-						if dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, creds.Email, accountID); derr == nil && dup != nil {
+					checkDupEmail := func(email string) bool {
+						if email == "" {
+							return true
+						}
+						dup, derr := st.FindDuplicateHiveByEmail(r.Context(), acc.Provider, email, accountID)
+						if derr != nil {
+							writeJSON(w, http.StatusInternalServerError, map[string]any{"error": derr.Error()})
+							return false
+						}
+						if dup != nil {
 							writeJSON(w, http.StatusConflict, map[string]any{
-								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", creds.Email, dup.ID),
+								"error":               fmt.Sprintf("该账号（%s）已存在于实例 %s 中，请勿重复接入；如需更新登录态请对原实例重新授权", email, dup.ID),
 								"code":                "duplicate_account",
 								"existing_account_id": dup.ID,
 							})
+							return false
+						}
+						return true
+					}
+					// Check duplicate email BEFORE refreshing so we do not burn
+					// OpenAI's single-use refresh token for an already-imported account.
+					if !checkDupEmail(creds.Email) {
+						return
+					}
+					saveCreds := func() error { return codexbridge.SaveCredentialJSON(volDir, rawCreds) }
+					refreshedOnImport := false
+					if (creds.AccessToken == "" || creds.Email == "") && creds.RefreshToken != "" {
+						var proxyURL string
+						if strings.TrimSpace(acc.EgressNodeID) != "" {
+							resolved, perr := egressMgr.ResolveProxyURL(r.Context(), acc.EgressNodeID)
+							if perr != nil || strings.TrimSpace(resolved) == "" {
+								msg := "解析已绑定出口代理失败，已终止导入（Fail-Closed）"
+								if perr != nil {
+									msg += ": " + perr.Error()
+								}
+								writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
+								return
+							}
+							proxyURL = resolved
+						} else if provider.RequiresEgressProxy(acc.Provider) {
+							writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先为该实例绑定出口代理节点"})
 							return
 						}
+						codexAuthCli, cerr := codexbridge.NewHTTPClientWithTimeout(proxyURL, 30*time.Second)
+						if cerr != nil {
+							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + cerr.Error()})
+							return
+						}
+						refreshed, rerr := codexbridge.RefreshCredentials(r.Context(), codexbridge.Config{HTTPClient: codexAuthCli}, creds)
+						codexAuthCli.CloseIdleConnections()
+						if rerr != nil {
+							writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Refresh Token 无效或换票失败: " + rerr.Error()})
+							return
+						}
+						creds = refreshed
+						refreshedOnImport = true
+						saveCreds = func() error { return codexbridge.SaveCredentials(volDir, creds) }
 					}
-					if err := installCodex(r.Context(), accountID, volDir, creds, func() error { return codexbridge.SaveCredentialJSON(volDir, rawCreds) }); err != nil {
+					if refreshedOnImport && !checkDupEmail(creds.Email) {
+						return
+					}
+					if err := installCodex(r.Context(), accountID, volDir, creds, saveCreds); err != nil {
 						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 						return
 					}
