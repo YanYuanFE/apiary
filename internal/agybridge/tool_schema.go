@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 const (
@@ -23,14 +25,8 @@ var (
 	agyCalledLineRe    = regexp.MustCompile(`^\[called ([A-Za-z0-9_.:-]+) (\{.*\}) as [A-Za-z0-9_.:-]{1,128}\]$`)
 	agyExamplesBlockRe = regexp.MustCompile(`(?is)\s*\bExamples?:[\s\S]*$`)
 	agyDecimalBoundRe  = regexp.MustCompile(`^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$`)
-	agyNonNegIntStrRe  = regexp.MustCompile(`^\s*\d+\s*$`)
-	agyNonNegIntKeys   = []string{
-		"minLength", "maxLength", "minItems", "maxItems",
-		"minProperties", "maxProperties", "minContains", "maxContains",
-	}
-	agyNumberBoundKeys = []string{
-		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-	}
+	agyNonNegIntKeys   = provider.NonNegIntSchemaKeys
+	agyNumberBoundKeys = provider.NumberSchemaKeys
 	agyDecorKeywords   = map[string]bool{
 		"$schema":  true,
 		"title":    true,
@@ -267,11 +263,8 @@ func coerceAgyNonNegativeInt(value any) (int64, bool) {
 		}
 		return coerceAgyNonNegativeInt(f)
 	case string:
-		if !agyNonNegIntStrRe.MatchString(v) {
-			return 0, false
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil || n < 0 || n > agyMaxSafeInt {
+		n, ok := provider.ParseSchemaNonNegIntString(v)
+		if !ok || n > agyMaxSafeInt {
 			return 0, false
 		}
 		return n, true
@@ -764,8 +757,7 @@ func heldAgyTextCallIndex(text string) int {
 }
 
 func normalizeSchemaType(v string) string {
-	switch lower := strings.ToLower(v); lower {
-	case "object", "array", "string", "integer", "number", "boolean", "null":
+	if lower, ok := provider.NormalizeSchemaType(v); ok {
 		return lower
 	}
 	return v

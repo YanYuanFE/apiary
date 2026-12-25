@@ -5,10 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"regexp"
-	"strconv"
 	"strings"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 // sanitizeCodexTools filters unsupported hosted tools and normalizes function JSON schemas
@@ -47,194 +47,15 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 	if schema == nil {
 		return map[string]any{"type": "object", "properties": map[string]any{}}
 	}
-	props, ok := schema["properties"].(map[string]any)
-	if !ok || props == nil {
-		props = map[string]any{}
-	}
-	// Recursively preserve parameter properties defined inside top-level oneOf/anyOf/allOf
-	// branches (including nested combinators) before stripping them at the root.
-	var mergedReq []any
-	reqSeen := make(map[string]bool)
-	if existingReq, ok := schema["required"].([]any); ok {
-		for _, r := range existingReq {
-			if s, ok := r.(string); ok && !reqSeen[s] {
-				reqSeen[s] = true
-				mergedReq = append(mergedReq, s)
-			}
-		}
-	}
-	mergeSchemaCombinators(schema, props, &mergedReq, reqSeen, true, 0)
-	if len(mergedReq) > 0 {
-		schema["required"] = mergedReq
-	}
-	for _, bad := range []string{"$schema", "$id", "oneOf", "anyOf", "allOf", "not"} {
-		delete(schema, bad)
-	}
+	provider.NormalizeJSONSchema(schema)
+	provider.ObjectRoot(schema)
+	delete(schema, "not")
 	schema["type"] = "object"
-	schema["properties"] = props
-	normalizeCodexSchemaNode(schema, 0)
-	stripMetaSchemaKeys(schema)
+	if _, ok := schema["properties"].(map[string]any); !ok {
+		schema["properties"] = map[string]any{}
+	}
+	provider.StripSchemaMetaKeys(schema)
 	return schema
-}
-
-var (
-	codexSchemaMaps = map[string]bool{
-		"properties": true, "$defs": true, "definitions": true,
-		"patternProperties": true, "dependentSchemas": true,
-	}
-	codexSchemaOne = map[string]bool{
-		"items": true, "additionalProperties": true, "not": true, "if": true,
-		"then": true, "else": true, "contains": true, "propertyNames": true,
-		"unevaluatedProperties": true, "unevaluatedItems": true, "contentSchema": true,
-	}
-	codexSchemaList = map[string]bool{
-		"anyOf": true, "oneOf": true, "allOf": true, "prefixItems": true,
-	}
-	codexSchemaTypes = map[string]string{
-		"string":  "string",
-		"integer": "integer",
-		"number":  "number",
-		"boolean": "boolean",
-		"object":  "object",
-		"array":   "array",
-		"null":    "null",
-	}
-	codexNonNegIntSchemaKeys = []string{
-		"minLength", "maxLength", "minItems", "maxItems",
-		"minProperties", "maxProperties", "minContains", "maxContains",
-	}
-	codexNumberSchemaKeys = []string{
-		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-	}
-)
-
-// normalizeCodexSchemaNode recursively normalizes Gemini/Protobuf-shaped JSON Schema
-// nodes in-place without touching data values (enum/const/default/examples) or
-// property names:
-//   - Uppercase Gemini type names ("STRING", "INTEGER", ...) -> lowercase JSON Schema types
-//   - Stringified int64/number bounds ("maxItems": "12", "minLength": "1", ...) -> numbers
-func normalizeCodexSchemaNode(v any, depth int) {
-	if depth > 32 || v == nil {
-		return
-	}
-	s, ok := v.(map[string]any)
-	if !ok {
-		return
-	}
-	if rawType, hasType := s["type"]; hasType {
-		switch t := rawType.(type) {
-		case string:
-			if lower, ok := codexSchemaTypes[strings.ToLower(strings.TrimSpace(t))]; ok {
-				s["type"] = lower
-			}
-		case []any:
-			for i, el := range t {
-				if str, ok := el.(string); ok {
-					if lower, ok := codexSchemaTypes[strings.ToLower(strings.TrimSpace(str))]; ok {
-						t[i] = lower
-					}
-				}
-			}
-		}
-	}
-	for _, k := range codexNonNegIntSchemaKeys {
-		raw, exists := s[k]
-		if !exists {
-			continue
-		}
-		if str, ok := raw.(string); ok {
-			trimmed := strings.TrimSpace(str)
-			if trimmed != "" && !strings.HasPrefix(trimmed, "-") && !strings.HasPrefix(trimmed, "+") {
-				if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil && n >= 0 {
-					s[k] = n
-				}
-			}
-		}
-	}
-	for _, k := range codexNumberSchemaKeys {
-		raw, exists := s[k]
-		if !exists {
-			continue
-		}
-		if str, ok := raw.(string); ok {
-			trimmed := strings.TrimSpace(str)
-			if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-				s[k] = n
-			} else if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				s[k] = f
-			}
-		}
-	}
-	for k, child := range s {
-		switch {
-		case codexSchemaMaps[k]:
-			if m, ok := child.(map[string]any); ok {
-				for _, sub := range m {
-					normalizeCodexSchemaNode(sub, depth+1)
-				}
-			}
-		case codexSchemaOne[k]:
-			normalizeCodexSchemaNode(child, depth+1)
-		case codexSchemaList[k]:
-			if arr, ok := child.([]any); ok {
-				for _, sub := range arr {
-					normalizeCodexSchemaNode(sub, depth+1)
-				}
-			}
-		}
-	}
-}
-
-func mergeSchemaCombinators(node map[string]any, props map[string]any, mergedReq *[]any, reqSeen map[string]bool, collectAllOfReq bool, depth int) {
-	if depth > 8 || node == nil {
-		return
-	}
-	for _, comb := range []string{"allOf", "anyOf", "oneOf"} {
-		branches, ok := node[comb].([]any)
-		if !ok {
-			continue
-		}
-		keepReq := collectAllOfReq && comb == "allOf"
-		for _, br := range branches {
-			bm, ok := br.(map[string]any)
-			if !ok {
-				continue
-			}
-			if bProps, ok := bm["properties"].(map[string]any); ok {
-				for k, v := range bProps {
-					if _, exists := props[k]; !exists {
-						props[k] = v
-					}
-				}
-			}
-			if keepReq {
-				if bReq, ok := bm["required"].([]any); ok {
-					for _, r := range bReq {
-						if s, ok := r.(string); ok && !reqSeen[s] {
-							reqSeen[s] = true
-							*mergedReq = append(*mergedReq, s)
-						}
-					}
-				}
-			}
-			mergeSchemaCombinators(bm, props, mergedReq, reqSeen, keepReq, depth+1)
-		}
-	}
-}
-
-func stripMetaSchemaKeys(v any) {
-	switch cur := v.(type) {
-	case map[string]any:
-		delete(cur, "$schema")
-		delete(cur, "$id")
-		for _, child := range cur {
-			stripMetaSchemaKeys(child)
-		}
-	case []any:
-		for _, child := range cur {
-			stripMetaSchemaKeys(child)
-		}
-	}
 }
 
 // A store=false request has no upstream item references. Only standalone
@@ -312,22 +133,7 @@ func sanitizeCodexEncryptedContent(m map[string]any, stripAll bool) bool {
 	if m == nil {
 		return false
 	}
-	changed := false
-	if inc, ok := m["include"].([]any); ok {
-		kept := make([]any, 0, len(inc))
-		for _, v := range inc {
-			if s, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(s), "output.encrypted_content") {
-				changed = true
-				continue
-			}
-			kept = append(kept, v)
-		}
-		if len(kept) == 0 {
-			delete(m, "include")
-		} else {
-			m["include"] = kept
-		}
-	}
+	changed := provider.StripIncludeValue(m, "output.encrypted_content")
 	items, ok := m["input"].([]any)
 	if !ok {
 		return changed
@@ -650,28 +456,10 @@ func codexAgentMessageAsUser(item map[string]any) (map[string]any, bool) {
 }
 
 // sanitizeCodexCommonParams normalizes request-level fields shared by both
-// ChatGPT Codex and SIWC Responses backends:
-//   - strips Chat-Completions-only stream_options.include_usage while keeping native
-//     Responses stream_options keys (e.g. include_obfuscation, reasoning_summary_delivery)
-//   - repairs or drops malformed tool_choice objects missing "type" (e.g. {})
-//   - lowercases valid reasoning.effort values (e.g. "MINIMAL" -> "minimal")
+// ChatGPT Codex and SIWC Responses backends via shared provider primitives.
 func sanitizeCodexCommonParams(m map[string]any, siwc bool) {
-	if so, ok := m["stream_options"].(map[string]any); ok {
-		delete(so, "include_usage")
-		if len(so) == 0 {
-			delete(m, "stream_options")
-		}
-	}
-	if tc, ok := m["tool_choice"].(map[string]any); ok {
-		typ, _ := tc["type"].(string)
-		if strings.TrimSpace(typ) == "" {
-			if name, _ := tc["name"].(string); strings.TrimSpace(name) != "" {
-				tc["type"] = "function"
-			} else {
-				delete(m, "tool_choice")
-			}
-		}
-	}
+	provider.SanitizeResponsesStreamOptions(m)
+	provider.SanitizeToolChoice(m)
 	if r, ok := m["reasoning"].(map[string]any); ok {
 		if effortStr, ok := r["effort"].(string); ok {
 			norm := strings.ToLower(strings.TrimSpace(effortStr))
@@ -685,8 +473,10 @@ func sanitizeCodexCommonParams(m map[string]any, siwc bool) {
 					// The backend names this CLI level "disabled". It still carries encrypted reasoning.
 					r["effort"] = "disabled"
 				}
-			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
-				r["effort"] = norm
+			default:
+				if std, ok := provider.NormalizeEffort(effortStr); ok {
+					r["effort"] = std
+				}
 			}
 		}
 	}
@@ -722,10 +512,10 @@ func applyCodexDefaults(m map[string]any, lite, hasLiteHeader bool) {
 	case "persistent":
 		// The backend names this CLI level "disabled". It still carries encrypted reasoning.
 		r["effort"] = "disabled"
-	case "none":
-		r["effort"] = "none"
-	case "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
-		r["effort"] = strings.ToLower(strings.TrimSpace(effortStr))
+	default:
+		if std, ok := provider.NormalizeEffort(effortStr); ok {
+			r["effort"] = std
+		}
 	}
 	if r["effort"] == "none" {
 		delete(m, "include")

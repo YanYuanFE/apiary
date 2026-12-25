@@ -323,6 +323,13 @@ func TestGrokMagpieParityP0AndP1(t *testing.T) {
 	if strings.Contains(string(objTC), "x_search") {
 		t.Fatalf("autoXSearch must not inject when tool_choice is an object: %s", string(objTC))
 	}
+	emptyObjTC := ShapeResponsesBodyWithOptions([]byte(`{"model":"grok-4.7","tools":[{"type":"function","name":"f","parameters":{"type":"OBJECT","properties":{"n":{"type":"INTEGER","maxItems":"12"}}}}],"tool_choice":{},"input":"hi"}`), true)
+	if strings.Contains(string(emptyObjTC), "x_search") {
+		t.Fatalf("autoXSearch must not inject when original tool_choice is empty object {}: %s", string(emptyObjTC))
+	}
+	if strings.Contains(string(emptyObjTC), `"tool_choice"`) || strings.Contains(string(emptyObjTC), `"INTEGER"`) || strings.Contains(string(emptyObjTC), `"12"`) {
+		t.Fatalf("expected empty tool_choice dropped and Gemini schema normalized: %s", string(emptyObjTC))
+	}
 
 	// Review fix #3b: epoch-ms x-ratelimit-reset parses cleanly within 24h cap.
 	hdrMs := http.Header{}

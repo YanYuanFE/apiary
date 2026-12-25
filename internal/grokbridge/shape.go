@@ -64,6 +64,7 @@ func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
 		!bytes.Contains(body, []byte(`"namespace"`)) &&
 		!bytes.Contains(body, []byte(`"agent_message"`)) &&
 		!bytes.Contains(body, []byte(`"include"`)) &&
+		!bytes.Contains(body, []byte(`"stream_options"`)) &&
 		!bytes.Contains(body, []byte(`"custom_tool_call"`)) &&
 		!bytes.Contains(body, []byte(`"tool_search_call"`)) &&
 		!bytes.Contains(body, []byte(`"tool_search_output"`)) {
@@ -77,28 +78,29 @@ func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
 	}
 	dirty := false
 
-	// P0 #4: Grok rejects "output.encrypted_content" inside `include`.
-	if inc, ok := m["include"].([]any); ok {
-		keptInc := make([]any, 0, len(inc))
-		for _, v := range inc {
-			if s, ok := v.(string); ok && s == "output.encrypted_content" {
+	// Snapshot original tool_choice BEFORE SanitizeToolChoice so malformed object
+	// tool_choice (e.g. {}) never becomes nil and triggers autoXSearch injection.
+	origToolChoice := m["tool_choice"]
+
+	// P0 #4: Grok rejects "output.encrypted_content" inside `include`, Chat-only stream_options.include_usage,
+	// malformed object tool_choice missing "type", and uppercase reasoning.effort.
+	if provider.StripIncludeValue(m, "output.encrypted_content") {
+		dirty = true
+	}
+	if provider.SanitizeResponsesStreamOptions(m) {
+		dirty = true
+	}
+	if provider.SanitizeToolChoice(m) {
+		dirty = true
+	}
+	if r, ok := m["reasoning"].(map[string]any); ok {
+		if effortStr, ok := r["effort"].(string); ok {
+			if std, ok := provider.NormalizeEffort(effortStr); ok && std != effortStr {
+				r["effort"] = std
 				dirty = true
-				continue
 			}
-			keptInc = append(keptInc, v)
-		}
-		if len(keptInc) == 0 {
-			if len(inc) > 0 {
-				dirty = true
-			}
-			delete(m, "include")
-		} else if len(keptInc) != len(inc) {
-			m["include"] = keptInc
 		}
 	}
-
-	// Snapshot original tool_choice before filtering (for autoXSearch eligibility, matching Magpie).
-	origToolChoice := m["tool_choice"]
 
 	if tools, ok := m["tools"].([]any); ok {
 		kept := make([]any, 0, len(tools))
@@ -129,12 +131,22 @@ func ShapeResponsesBodyWithOptions(body []byte, autoXSearch bool) []byte {
 			if !ok || tm["type"] != "function" {
 				continue
 			}
-			if ps, ok := tm["parameters"].(map[string]any); ok && ObjectRoot(ps) {
-				dirty = true
+			if ps, ok := tm["parameters"].(map[string]any); ok {
+				if provider.NormalizeJSONSchema(ps) {
+					dirty = true
+				}
+				if ObjectRoot(ps) {
+					dirty = true
+				}
 			}
 			if fn, ok := tm["function"].(map[string]any); ok {
-				if ps, ok := fn["parameters"].(map[string]any); ok && ObjectRoot(ps) {
-					dirty = true
+				if ps, ok := fn["parameters"].(map[string]any); ok {
+					if provider.NormalizeJSONSchema(ps) {
+						dirty = true
+					}
+					if ObjectRoot(ps) {
+						dirty = true
+					}
 				}
 			}
 		}
@@ -338,5 +350,5 @@ func convertAgentMessage(it any) (map[string]any, bool) {
 	return map[string]any{"type": "message", "role": "user", "content": content}, true
 }
 
-// ObjectRoot is shared with Claude's MCP bridge.
+// ObjectRoot forwards to the shared provider.ObjectRoot helper.
 func ObjectRoot(ps map[string]any) bool { return provider.ObjectRoot(ps) }

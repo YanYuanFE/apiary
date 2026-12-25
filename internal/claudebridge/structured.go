@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/apiary-dev/apiary/internal/provider"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -47,9 +48,16 @@ func (t *CanonicalTurn) configureOutput() error {
 	default:
 		return nil
 	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(raw, &root) != nil || root == nil {
+	var rawObj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&rawObj) != nil || rawObj == nil {
 		return errors.New("expected an object for the output JSON schema")
+	}
+	if provider.NormalizeJSONSchema(rawObj) {
+		if normalized, merr := json.Marshal(rawObj); merr == nil {
+			raw = normalized
+		}
 	}
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
@@ -67,8 +75,8 @@ func (t *CanonicalTurn) configureOutput() error {
 		return fmt.Errorf("invalid output schema: %w", err)
 	}
 	// Claude CLI uses draft-07 and rejects a root declaration for later drafts.
-	delete(root, "$schema")
-	cliSchema, _ := json.Marshal(root)
+	delete(rawObj, "$schema")
+	cliSchema, _ := json.Marshal(rawObj)
 	used := make(map[string]bool)
 	for _, tool := range t.Tools {
 		used[tool.Name] = true

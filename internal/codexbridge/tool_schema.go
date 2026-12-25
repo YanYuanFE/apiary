@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/apiary-dev/apiary/internal/provider"
 )
 
 // Validate the complete tree before committing oneOf substitutions. A
@@ -136,7 +138,7 @@ func sanitizeCodexTextFormat(m map[string]any) {
 			format = map[string]any{"type": "json_object"}
 			text["format"] = format
 		} else {
-			normalizeCodexSchemaNode(schema, 0)
+			provider.NormalizeJSONSchema(schema)
 			if s, hasStrict := format["strict"].(bool); !hasStrict || s {
 				strictOK, unions := codexCheckStrictSchema(schema)
 				if !strictOK {

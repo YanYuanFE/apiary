@@ -77,7 +77,9 @@ func (turn *CanonicalTurn) configureTools(choice any) {
 			turn.ToolError = "expected object input schema for " + tool.clientName
 			return
 		}
-		if provider.ObjectRoot(ps) {
+		normChanged := provider.NormalizeJSONSchema(ps)
+		rootChanged := provider.ObjectRoot(ps)
+		if normChanged || rootChanged {
 			b, err := json.Marshal(ps)
 			if err != nil {
 				turn.ToolError = "invalid schema for " + tool.clientName
