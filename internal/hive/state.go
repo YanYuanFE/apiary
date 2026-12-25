@@ -31,7 +31,7 @@ var allowedTransitions = map[Status]map[Status]bool{
 	StatusResting:      {StatusReady: true, StatusCooldown: true, StatusEgressErr: true, StatusAuthExpired: true, StatusDraining: true, StatusPaused: true},
 	StatusCooldown:     {StatusReady: true, StatusProbeEgress: true, StatusDraining: true, StatusAuthExpired: true, StatusBanned: true, StatusPaused: true},
 	StatusEgressErr:    {StatusProbeEgress: true, StatusPaused: true, StatusProvisioning: true},
-	StatusAuthExpired:  {StatusNeedAuth: true, StatusProbeEgress: true, StatusBanned: true},
+	StatusAuthExpired:  {StatusNeedAuth: true, StatusProbeEgress: true, StatusPaused: true, StatusBanned: true},
 }
 
 // CanTransition reports whether moving a Hive Pod from -> to is valid.

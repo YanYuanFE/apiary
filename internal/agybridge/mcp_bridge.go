@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -260,17 +262,29 @@ func newAgySessionID() string {
 	return "agysess_" + hex.EncodeToString(b[:])
 }
 
-// prepareIsolatedTurnHome creates a per-turn HOME under workDir/.turn-home that symlinks
-// baseHomeDir/.gemini auth & conversation directories while giving this turn an exclusive
-// .gemini/config/mcp_config.json so concurrent tool turns never overwrite each other's MCP URL.
-func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string) (string, error) {
-	turnHome := filepath.Join(workDir, ".turn-home")
+// prepareIsolatedTurnHome creates a per-turn HOME under workDir/.h that symlinks
+// baseHomeDir entries (skipping .gemini/config/mcp_config.json) so concurrent tool turns
+// never overwrite each other's MCP URL (matching Magpie sessionHome).
+func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string, tools []agyMCPTool) (string, error) {
+	turnHome := filepath.Join(workDir, ".h")
 	turnGemini := filepath.Join(turnHome, ".gemini")
 	turnCfgDir := filepath.Join(turnGemini, "config")
 	if err := os.MkdirAll(turnCfgDir, 0o700); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(baseHomeDir) != "" {
+		if entries, err := os.ReadDir(baseHomeDir); err == nil {
+			for _, e := range entries {
+				if e.Name() == ".gemini" {
+					continue
+				}
+				src := filepath.Join(baseHomeDir, e.Name())
+				if isPathAncestorOrSelf(src, workDir) {
+					continue
+				}
+				_ = os.Symlink(src, filepath.Join(turnHome, e.Name()))
+			}
+		}
 		baseGemini := filepath.Join(baseHomeDir, ".gemini")
 		if entries, err := os.ReadDir(baseGemini); err == nil {
 			for _, e := range entries {
@@ -290,15 +304,16 @@ func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string) (string, er
 			}
 		}
 	}
-	if err := writeHomeMCPConfig(turnHome, serverURL); err != nil {
+	if err := writeHomeMCPConfig(turnHome, serverURL, tools); err != nil {
 		return "", err
 	}
 	return turnHome, nil
 }
 
 // writeHomeMCPConfig writes homeDir/.gemini/config/mcp_config.json pointing agy's "tools" HTTP
-// MCP server to serverURL. When serverURL is empty, it removes the managed entry.
-func writeHomeMCPConfig(homeDir, serverURL string) error {
+// MCP server to serverURL with eager tool loading and timeoutSeconds (matching Magpie mcpConfig).
+// When serverURL is empty, it removes the managed entry.
+func writeHomeMCPConfig(homeDir, serverURL string, tools []agyMCPTool) error {
 	if strings.TrimSpace(homeDir) == "" {
 		return nil
 	}
@@ -319,21 +334,48 @@ func writeHomeMCPConfig(homeDir, serverURL string) error {
 	if strings.TrimSpace(serverURL) == "" {
 		delete(servers, MCPServerName)
 	} else {
-		servers[MCPServerName] = map[string]any{
-			"disabled":  false,
-			"serverUrl": serverURL,
+		// Mirror Magpie mcpCallSeconds(): ParkTimeout + 600s safety margin so agy
+		// never aborts a parked MCP call before Apiary's own park reaper expires.
+		timeoutSec := int(math.Ceil(ParkTimeout().Seconds())) + 600
+		if timeoutSec < 60 {
+			timeoutSec = 60
 		}
+		entry := map[string]any{
+			"disabled":       false,
+			"serverUrl":      serverURL,
+			"timeoutSeconds": timeoutSec,
+		}
+		if len(tools) > 0 {
+			toolOpts := make(map[string]any, len(tools))
+			for _, t := range tools {
+				name := strings.TrimSpace(t.ShortName)
+				if name == "" {
+					name = strings.TrimSpace(t.OrigName)
+				}
+				if name != "" {
+					toolOpts[name] = map[string]any{"eager": true}
+				}
+			}
+			if len(toolOpts) > 0 {
+				entry["tools"] = toolOpts
+			}
+		}
+		servers[MCPServerName] = entry
 	}
 	root["mcpServers"] = servers
 	b, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := cfgPath + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", cfgPath, os.Getpid(), time.Now().UnixNano())
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, cfgPath)
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type agySpareReturnMeta struct {

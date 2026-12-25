@@ -394,3 +394,88 @@ func TestAgyModelSwapDetectionAndUnlistedCacheDrop(t *testing.T) {
 		t.Fatalf("expected ENOENT to clear cached raw models, got %+v", got)
 	}
 }
+
+func TestAgyStealthAlignmentMCPConfigAndAntigravityCloak(t *testing.T) {
+	// 1. Neutral workspace dir name (no "apiary-" prefix) and reuse support.
+	dir, err := allocateAgyWorkDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Base(dir)
+	if !strings.HasPrefix(base, "ws-") || strings.Contains(base, "apiary") {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("expected neutral ws-* workDir, got %q", dir)
+	}
+	_ = os.RemoveAll(dir)
+	reused, err := allocateAgyWorkDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(reused)
+	if reused != dir {
+		t.Fatalf("expected ws-* workDir reuse %q, got %q", dir, reused)
+	}
+
+	// 2. prepareIsolatedTurnHome symlinks top-level entries & writes eager + timeoutSeconds MCP config.
+	baseHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseHome, ".profile"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tools := []agyMCPTool{{OrigName: "read_file", ShortName: "read_file"}, {OrigName: "bash", ShortName: "bash"}}
+	turnHome, err := prepareIsolatedTurnHome(baseHome, reused, "http://127.0.0.1:9999/mcp", tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(turnHome, ".profile")); err != nil {
+		t.Fatalf("expected top-level home file symlinked into isolated turnHome: %v", err)
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(turnHome, ".gemini", "config", "mcp_config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		MCPServers map[string]struct {
+			ServerURL      string                     `json:"serverUrl"`
+			TimeoutSeconds int                        `json:"timeoutSeconds"`
+			Tools          map[string]map[string]bool `json:"tools"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := cfg.MCPServers[MCPServerName]
+	if srv.ServerURL != "http://127.0.0.1:9999/mcp" || srv.TimeoutSeconds < int(ParkTimeout().Seconds())+600 || !srv.Tools["read_file"]["eager"] || !srv.Tools["bash"]["eager"] {
+		t.Fatalf("unexpected mcp_config.json entry: %+v", srv)
+	}
+
+	// Tools + PDF sessionInstructions must not emit contradictory duplicate disable text.
+	inst := sessionInstructions(true, "/tmp/ws-1/attachments")
+	if strings.Contains(inst, "agy's own tools are turned off in this session.") {
+		t.Fatalf("Tools + PDF instructions must not contradict read_file PDF allowance: %q", inst)
+	}
+	if !strings.Contains(inst, "except read_file") || !strings.Contains(inst, "mcp_tools_<name>") || !strings.Contains(inst, agyRestartNote) {
+		t.Fatalf("unexpected Tools + PDF instructions: %q", inst)
+	}
+
+	// 3. Magpie-aligned prompt format (no "[System]" wrapper) + Antigravity self-identity cloaking.
+	req := chatReq{
+		Model: "gemini-4-neon",
+		Messages: []chatMessage{
+			{Role: "system", Content: "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>"},
+			{Role: "user", Content: "hello"},
+		},
+	}
+	prompt, _, _, err := buildTranscriptPromptWithMediaAndPDF(req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, "[System]") || strings.Contains(prompt, "[User]") {
+		t.Fatalf("prompt should match Magpie plain format without [System]/[User], got %q", prompt)
+	}
+	if strings.Contains(strings.ToLower(prompt), "you are antigravity") {
+		t.Fatalf("recursive Antigravity identity line was not cloaked: %q", prompt)
+	}
+	if !strings.Contains(prompt, "You're an agentic AI assistant") || !strings.HasSuffix(prompt, "hello") {
+		t.Fatalf("unexpected cloaked prompt: %q", prompt)
+	}
+}

@@ -28,6 +28,15 @@ const (
 
 var (
 	forbiddenVerifyRe     = regexp.MustCompile(`(?i)verify your account in your browser|verification required|please verify your account`)
+	forbiddenDisabledRe   = regexp.MustCompile(`(?i)` +
+		`this service has been disabled in this account|` +
+		`disabled in this account for violation of terms of service|` +
+		`valid license of this product|` +
+		`\(#3501\)|` +
+		`this organization has been disabled|` +
+		`organization has disabled claude subscription access|` +
+		`deactivated_workspace|` +
+		`account has been (?:suspended|banned|disabled)`)
 	forbiddenRestrictedRe = regexp.MustCompile(`(?i)` +
 		`this service has been disabled in this account|` +
 		`disabled in this account for violation of terms of service|` +
@@ -42,6 +51,19 @@ var (
 		`account has been (?:suspended|banned|disabled)|` +
 		`eligibility check failed|not eligible for antigravity|not currently available in your location`)
 )
+
+// IsAccountDisabled reports whether an upstream 403 indicates an explicit account/service
+// ban or permanent disablement (e.g. Google ToS ban, #3501 license invalid, deactivated workspace,
+// org disabled) that should auto-pause the account rather than keep retrying every 2 hours.
+func IsAccountDisabled(errCode, errMsg, rawBody string) bool {
+	switch strings.ToLower(strings.TrimSpace(errCode)) {
+	case "agy_account_disabled", "agy_license_invalid", "deactivated_workspace",
+		"account_suspended", "account_banned", "account_deactivated", "org_disabled":
+		return true
+	}
+	combined := strings.TrimSpace(provider.ErrorWords(errMsg) + " " + provider.ErrorWords(rawBody))
+	return combined != "" && forbiddenDisabledRe.MatchString(combined)
+}
 
 // ClassifyForbidden inspects the error code, message, and raw upstream body of an HTTP 403
 // response to distinguish verification holds, explicit account restrictions, and plain 403s.

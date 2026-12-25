@@ -254,13 +254,14 @@ func allocateAgyWorkDir(preferWorkDir string) (string, error) {
 		tmpRoot := filepath.Clean(os.TempDir())
 		cleaned := filepath.Clean(preferWorkDir)
 		base := filepath.Base(cleaned)
-		if filepath.Dir(cleaned) == tmpRoot && strings.HasPrefix(base, "apiary-agy-turn-") && !strings.Contains(base, "..") {
+		validPrefix := strings.HasPrefix(base, "ws-") || strings.HasPrefix(base, "apiary-agy-turn-")
+		if filepath.Dir(cleaned) == tmpRoot && validPrefix && !strings.Contains(base, "..") {
 			if err := os.Mkdir(cleaned, 0o700); err == nil {
 				return cleaned, nil
 			}
 		}
 	}
-	return os.MkdirTemp("", "apiary-agy-turn-*")
+	return os.MkdirTemp("", "ws-*")
 }
 
 // launchAgyTerminal spawns a fresh `agy` PTY process and asynchronously waits for it to reach
@@ -283,15 +284,19 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 			return nil, fmt.Errorf("pdf_dir_error: %w", err)
 		}
 	}
-	ownHome := filepath.Join(workDir, ".turn-home")
-	settingsJSON, err := WriteDefaultAgentFilesWithPDF(workDir, h.cfg.HomeDir, ownHome, len(parsedTools) > 0, pdfDir)
+	hasTools := len(parsedTools) > 0
+	ownHome := ""
+	if hasTools {
+		ownHome = filepath.Join(workDir, ".h")
+	}
+	settingsJSON, err := WriteDefaultAgentFilesWithPDF(workDir, h.cfg.HomeDir, ownHome, hasTools, pdfDir)
 	if err != nil {
 		_ = os.RemoveAll(workDir)
 		return nil, fmt.Errorf("workspace_setup_error: %w", err)
 	}
 
 	var mcpSrv *agyMCPServer
-	if len(parsedTools) > 0 {
+	if hasTools {
 		mcpSrv, err = newAgyMCPServer(parsedTools)
 		if err != nil {
 			_ = os.RemoveAll(workDir)
@@ -299,18 +304,16 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		}
 	}
 
-	var turnHome string
+	// Only isolate HOME for tool turns (matching Magpie sessionHome); tool-free turns
+	// run directly under the account's stable HOME so appDataDir does not churn every turn.
+	turnHome := h.cfg.HomeDir
 	if mcpSrv != nil {
-		turnHome, err = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, mcpSrv.url)
-	} else {
-		turnHome, err = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, "")
-	}
-	if err != nil {
-		if mcpSrv != nil {
+		turnHome, err = prepareIsolatedTurnHome(h.cfg.HomeDir, workDir, mcpSrv.url, parsedTools)
+		if err != nil {
 			mcpSrv.Close()
+			_ = os.RemoveAll(workDir)
+			return nil, fmt.Errorf("mcp_config_error: %w", err)
 		}
-		_ = os.RemoveAll(workDir)
-		return nil, fmt.Errorf("mcp_config_error: %w", err)
 	}
 
 	var dbPath string

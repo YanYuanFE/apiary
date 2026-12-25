@@ -1727,7 +1727,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 						if fClass == ForbiddenVerify {
 							alertCode = "agy_verification_required"
 						} else {
-							alertCode = "agy_account_disabled"
+							alertCode = "account_restricted"
 						}
 					}
 					gw.OnAccountAlert(acctCtx, seat.AccountID, alertCode, errMsg)

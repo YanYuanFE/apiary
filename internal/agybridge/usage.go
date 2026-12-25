@@ -43,7 +43,7 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	if signedOut(homeDir) {
 		return nil, &UsageRefusalError{Status: 401, ErrType: "authentication_error", ErrCode: "agy_auth_failed", Message: "agy is signed out; sign in again"}
 	}
-	tmpDir, err := os.MkdirTemp("", "apiary-agy-usage-*")
+	tmpDir, err := os.MkdirTemp("", "ws-u-*")
 	if err != nil {
 		return nil, err
 	}

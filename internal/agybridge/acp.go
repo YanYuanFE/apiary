@@ -177,7 +177,7 @@ func probeAcpSession(ctx context.Context, bin string, env []string, timeout time
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	dir, err := os.MkdirTemp("", "apiary-agy-models-*")
+	dir, err := os.MkdirTemp("", "ws-m-*")
 	if err != nil {
 		return nil, "", ""
 	}

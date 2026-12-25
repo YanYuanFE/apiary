@@ -81,6 +81,32 @@ func TestClassifyForbidden(t *testing.T) {
 			}
 		})
 	}
+
+	// Permanent bans auto-pause; transient verification/eligibility/plain 403s do not.
+	if !IsAccountDisabled("agy_account_disabled", "", "") {
+		t.Fatal("agy_account_disabled must be classified as disabled")
+	}
+	if !IsAccountDisabled("agy_license_invalid", "", "") {
+		t.Fatal("agy_license_invalid must be classified as disabled")
+	}
+	if !IsAccountDisabled("", "This service has been disabled in this account for violation of Terms of Service.", "") {
+		t.Fatal("ToS disabled message must be classified as disabled")
+	}
+	if IsAccountDisabled("agy_verification_required", "Please verify your account in your browser", "") {
+		t.Fatal("verification required must not auto-pause")
+	}
+	if IsAccountDisabled("agy_not_eligible", "Eligibility check failed", "") {
+		t.Fatal("generic eligibility check must not auto-pause")
+	}
+	if IsAccountDisabled("Forbidden", "Access denied", "") {
+		t.Fatal("plain 403 must not auto-pause")
+	}
+	if IsAccountDisabled("account_restricted", "Eligibility check failed: not eligible for Antigravity", "") {
+		t.Fatal("account_restricted with non-permanent eligibility error must not auto-pause")
+	}
+	if !IsAccountDisabled("account_restricted", "This service has been disabled in this account for violation of Terms of Service.", "") {
+		t.Fatal("account_restricted with ToS ban message must trigger auto-pause")
+	}
 }
 
 func TestParseUpstreamErrorBody(t *testing.T) {

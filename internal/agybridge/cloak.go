@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	agyCloakVersion    = 1
+	agyCloakVersion    = 2
 	slashJoiner        = "\u2060"
 	invisibleClass     = `[\x{00ad}\x{180e}\x{200b}-\x{200f}\x{2060}-\x{2064}\x{feff}]`
 	unicodeSpaceClass  = `[\t\n\v\f\r \x{0085}\x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
@@ -129,6 +129,12 @@ var agyCloakRules = []cloakRule{
 		re:       compileCloakPhrase("this conversation is powered by", invisibleClass+`*`+unicodeHSpaceClass+`+`+invisibleClass+`*`),
 		tailMode: "workbuddy",
 		replace:  func(s string) string { return poweredByRe.ReplaceAllString(s, "${1} an AI model.") },
+	},
+	{
+		phrase:   "you are antigravity, a powerful agentic ai assistant designed by the google deepmind team",
+		userTurn: true,
+		re:       compileCloakPhrase("you are antigravity, a powerful agentic ai assistant designed by the google deepmind team", ""),
+		replace:  func(string) string { return "You're an agentic AI assistant" },
 	},
 }
 

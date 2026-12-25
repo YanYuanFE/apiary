@@ -131,6 +131,11 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:verify", verifyRequiredCooldown)
 			} else {
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:restricted", restrictedAccountCooldown)
+				if gateway.IsAccountDisabled(alertCode, errEnv.Error.Message, string(uBody)) {
+					cooldownTracker.ClearAccount(a.ID)
+					detail, _ := json.Marshal(map[string]string{"reason": alertCode})
+					_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusPaused, "usage_poller", string(detail))
+				}
 			}
 			return true
 		}

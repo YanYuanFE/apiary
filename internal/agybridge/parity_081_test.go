@@ -238,7 +238,7 @@ sleep .18
 			t.Fatalf("boot %d %v: %s", term.bootStatus, term.bootErr, term.screen())
 		}
 		if tt.status == 0 {
-			key, err := os.ReadFile(filepath.Join(term.workDir, ".turn-home", "key"))
+			key, err := os.ReadFile(filepath.Join(home, "key"))
 			if err != nil || string(key) != "\x1b" {
 				t.Fatalf("Esc not delivered: %q %v", key, err)
 			}

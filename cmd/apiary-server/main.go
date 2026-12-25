@@ -942,6 +942,25 @@ func main() {
 
 	workerFwd, purgeForwardClient := gateway.NewManagedUnixWorkerForwarderWithResolver(resolveWorkerSock)
 
+	pauseAccountAsync := func(ctx context.Context, accountID, reason, stopMsg string) {
+		cooldownTracker.ClearAccount(accountID)
+		detail, _ := json.Marshal(map[string]string{"reason": reason})
+		_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusPaused, "gateway", string(detail))
+		if act, prk := loadTracker.Counts(accountID); act == 0 && prk == 0 {
+			go func(id, msg string) {
+				sctx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+				defer cancel()
+				unlock := lockAccountOp(id)
+				defer unlock()
+				cur, gerr := st.GetHiveAccount(sctx, id)
+				a, p := loadTracker.Counts(id)
+				if gerr == nil && cur != nil && cur.Status == hive.StatusPaused && a == 0 && p == 0 {
+					_ = stopAccountWorker(sctx, id, msg)
+				}
+			}(accountID, stopMsg)
+		}
+	}
+
 	// Data Plane (/v1/messages, /v1/chat/completions, /v1/responses, /v1/models)
 	gw := &gateway.Gateway{
 		Store:          st,
@@ -1075,22 +1094,8 @@ func main() {
 				// Block pool probes immediately via quota:<pool> and auto-pause the account;
 				// idle workers are stopped asynchronously (or by reconcileHives once in-flight turns finish).
 				pool := resolvePool()
-				cooldownTracker.ClearAccount(accountID)
 				_ = st.RecordFamilyCooldown(ctx, accountID, "quota:"+pool, creditExhaustedCooldown)
-				_ = st.TransitionHiveStatus(ctx, accountID, hive.StatusPaused, "gateway", `{"reason":"grok_free_usage_exhausted"}`)
-				if act, prk := loadTracker.Counts(accountID); act == 0 && prk == 0 {
-					go func(id string) {
-						sctx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
-						defer cancel()
-						unlock := lockAccountOp(id)
-						defer unlock()
-						cur, gerr := st.GetHiveAccount(sctx, id)
-						a, p := loadTracker.Counts(id)
-						if gerr == nil && cur != nil && cur.Status == hive.StatusPaused && a == 0 && p == 0 {
-							_ = stopAccountWorker(sctx, id, "auto-paused: grok free usage exhausted")
-						}
-					}(accountID)
-				}
+				pauseAccountAsync(ctx, accountID, "grok_free_usage_exhausted", "auto-paused: grok free usage exhausted")
 				eventBus.Broadcast("refresh")
 			case statusCode == http.StatusForbidden:
 				// Fallback when OnUpstreamForbidden is not invoked directly: apply plain 403
@@ -1157,6 +1162,13 @@ func main() {
 		},
 		OnAccountAlert: func(ctx context.Context, accountID, alertCode, alertMessage string) {
 			if err := st.SetAccountAlert(ctx, accountID, alertCode, alertMessage); err == nil {
+				eventBus.Broadcast("refresh")
+			}
+			// Auto-pause permanently banned/disabled accounts (e.g. Google ToS violation,
+			// #3501 license invalid, deactivated workspace, org disabled) so they stop waking
+			// up every 2h to hammer the vendor from the same egress IP.
+			if alertCode != "" && gateway.IsAccountDisabled(alertCode, alertMessage, "") {
+				pauseAccountAsync(ctx, accountID, alertCode, "auto-paused: "+alertCode)
 				eventBus.Broadcast("refresh")
 			}
 		},
@@ -2320,10 +2332,17 @@ func main() {
 					}
 				}
 				if req.To == hive.StatusReady {
-					if acc.Status == hive.StatusPaused && extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_code") == "grok_free_usage_exhausted" {
-						cooldownTracker.ClearAccount(accountID)
-						_, _ = st.ClearFamilyCooldown(r.Context(), accountID, provider.ModelPool(acc.Provider, ""))
-						_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, acc.Quota7dUsedPct, "", acc.Reset7dAt)
+					if acc.Status == hive.StatusPaused {
+						prevAlert := extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_code")
+						prevMsg := extractMetaFromFamilyLimits(acc.FamilyLimitsJSON, "meta:alert_message")
+						if prevAlert == "grok_free_usage_exhausted" {
+							cooldownTracker.ClearAccount(accountID)
+							_, _ = st.ClearFamilyCooldown(r.Context(), accountID, provider.ModelPool(acc.Provider, ""))
+							_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, acc.Quota7dUsedPct, "", acc.Reset7dAt)
+						} else if gateway.IsAccountDisabled(prevAlert, prevMsg, "") {
+							cooldownTracker.ClearAccount(accountID)
+							_ = st.ClearAccountCooldown(r.Context(), accountID)
+						}
 					}
 					loadTracker.Signal()
 				}

@@ -25,21 +25,23 @@ const (
 	MCPServerName       = "tools"
 	MaxAgyToolNameLen   = 64
 	defaultInstructions = "Answer in text. Every tool is turned off in this session."
-	toolInstructions    = "agy's own tools are turned off in this session. The user's tools are given to you as mcp_tools_<name>: each is the tool the conversation calls <name>, run on the user's computer. Call them when the task needs one."
+	toolInstructions    = "The user's tools are given to you as mcp_tools_<name>: each is the tool the conversation calls <name>, run on the user's computer. Call them when the task needs one."
+	agyRestartNote      = "A notice that your subagents and background tasks have been stopped due to a server restart is about agy's own process only: the user's tools, and any work started with them, were not stopped by it, so don't stop or start any of that work again because of it."
 )
 
 func sessionInstructions(hasTools bool, pdfDir string) string {
-	base := defaultInstructions
-	if hasTools {
-		base = toolInstructions
+	pdfDir = strings.TrimSpace(pdfDir)
+	if !hasTools {
+		if pdfDir == "" {
+			return defaultInstructions
+		}
+		return "Answer in text. Every tool is turned off in this session, except read_file, which is enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
 	}
-	if strings.TrimSpace(pdfDir) == "" {
-		return base
+	own := "agy's own tools are turned off in this session."
+	if pdfDir != "" {
+		own = "agy's own tools are turned off in this session except read_file, which is enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
 	}
-	if hasTools {
-		return base + " read_file is also enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
-	}
-	return "Answer in text. Every tool is turned off in this session, except read_file, which is enabled only to read the attached PDF files under " + pdfDir + ". Read any attached PDF with read_file before answering."
+	return own + " " + toolInstructions + " " + agyRestartNote
 }
 
 var (

@@ -123,6 +123,11 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 			_, h.modelRoutes = foldAgyModels(disk.RawModels)
 		}
 	}
+	if cfg.HomeDir != "" {
+		if _, err := os.Stat(filepath.Join(cfg.HomeDir, ".gemini", "config", "mcp_config.json")); err == nil {
+			_ = writeHomeMCPConfig(cfg.HomeDir, "", nil)
+		}
+	}
 	h.sessions.open(cfg.HomeDir, &h.spares)
 	return h
 }
@@ -1973,7 +1978,12 @@ func buildTranscriptPromptWithMediaAndPDF(req chatReq, allowPDF bool) (string, [
 	}
 	replayed := replayToolHistory(req.Messages)
 	lastAsst := lastAssistantIndex(replayed)
-	var parts []string
+	var sysParts []string
+	type renderedTurn struct {
+		role string
+		text string
+	}
+	var turns []renderedTurn
 	for idx, m := range replayed {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		isSys := role == "system" || role == "developer"
@@ -1987,11 +1997,27 @@ func buildTranscriptPromptWithMediaAndPDF(req chatReq, allowPDF bool) (string, [
 			continue
 		}
 		if isSys {
-			parts = append(parts, "[System]\n"+cloakAgyOutgoing(txt))
+			sysParts = append(sysParts, cloakAgyOutgoing(txt))
 		} else if role == "assistant" {
-			parts = append(parts, "[Assistant]\n"+cloakAgyUser(txt))
+			turns = append(turns, renderedTurn{role: "assistant", text: cloakAgyUser(txt)})
 		} else {
-			parts = append(parts, "[User]\n"+cloakAgyUser(txt))
+			turns = append(turns, renderedTurn{role: "user", text: cloakAgyUser(txt)})
+		}
+	}
+	// Match Magpie turnOf formatting: plain system instructions (no "[System]" wrapper)
+	// and "User: " / "Assistant: " turns (bare text when there is only a single user turn).
+	var parts []string
+	if len(sysParts) > 0 {
+		parts = append(parts, strings.Join(sysParts, "\n\n"))
+	}
+	bare := len(turns) == 1 && turns[0].role == "user"
+	for _, t := range turns {
+		if bare {
+			parts = append(parts, t.text)
+		} else if t.role == "assistant" {
+			parts = append(parts, "Assistant: "+t.text)
+		} else {
+			parts = append(parts, "User: "+t.text)
 		}
 	}
 	return strings.Join(parts, "\n\n"), media, pdfs, nil
