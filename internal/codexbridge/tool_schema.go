@@ -135,14 +135,17 @@ func sanitizeCodexTextFormat(m map[string]any) {
 			// means any JSON object; sending schema: null fails OpenAI Responses with HTTP 400.
 			format = map[string]any{"type": "json_object"}
 			text["format"] = format
-		} else if s, hasStrict := format["strict"].(bool); !hasStrict || s {
-			strictOK, unions := codexCheckStrictSchema(schema)
-			if !strictOK {
-				format["strict"] = false
-			} else {
-				for _, u := range unions {
-					u["anyOf"] = u["oneOf"]
-					delete(u, "oneOf")
+		} else {
+			normalizeCodexSchemaNode(schema, 0)
+			if s, hasStrict := format["strict"].(bool); !hasStrict || s {
+				strictOK, unions := codexCheckStrictSchema(schema)
+				if !strictOK {
+					format["strict"] = false
+				} else {
+					for _, u := range unions {
+						u["anyOf"] = u["oneOf"]
+						delete(u, "oneOf")
+					}
 				}
 			}
 		}

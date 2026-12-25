@@ -184,3 +184,124 @@ func TestSanitizeCodexTextFormatNullSchemaAndJSONObjectPrompt(t *testing.T) {
 		t.Fatalf("expected no duplicate json instruction when input already mentions json, got %s", string(bodyWithJSON))
 	}
 }
+
+func TestSanitizeCodexGeminiToolSchemasAndCommonParams(t *testing.T) {
+	h := &WorkerHandler{modelsFetched: time.Now()}
+	h.basePrompts = map[string]string{"gpt-6-luna": "base"}
+
+	// Real-world failing shapes from production logs:
+	// - uppercase Gemini schema types ("OBJECT", "INTEGER", "STRING", ["STRING", "NULL"])
+	// - protobuf-stringified int64/number bounds ("maxItems": "12", "minLength": "1", "minimum": "0")
+	// - property literally named "type" or "maxItems", and enum ["STRING"] must NOT be mangled
+	// - empty tool_choice: {} -> "auto"
+	// - uppercase reasoning.effort: "MINIMAL" -> "minimal"
+	// - stream_options.include_usage stripped while native include_obfuscation is kept
+	raw := `{
+		"model": "gpt-6-luna",
+		"input": "plan",
+		"stream": true,
+		"stream_options": {"include_usage": true, "include_obfuscation": false},
+		"tool_choice": {},
+		"reasoning": {"effort": "MINIMAL"},
+		"tools": [
+			{
+				"type": "function",
+				"name": "update_steps",
+				"parameters": {
+					"type": "OBJECT",
+					"properties": {
+						"steps": {
+							"type": "ARRAY",
+							"maxItems": "12",
+							"items": {
+								"type": "OBJECT",
+								"properties": {
+									"type": {"type": "STRING", "enum": ["STRING", "INTEGER"], "default": "12"},
+									"maxItems": {"type": "INTEGER", "minimum": "1"}
+								}
+							}
+						},
+						"count": {"type": ["INTEGER", "NULL"], "minLength": "1"}
+					}
+				}
+			}
+		]
+	}`
+
+	body, _, _, err := h.prepareResponsesBody(t.Context(), []byte(raw))
+	if err != nil {
+		t.Fatalf("prepareResponsesBody: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["tool_choice"] != "auto" {
+		t.Fatalf("expected empty tool_choice {} -> auto, got %#v", got["tool_choice"])
+	}
+	reasoning, _ := got["reasoning"].(map[string]any)
+	if reasoning["effort"] != "minimal" {
+		t.Fatalf("expected MINIMAL -> minimal, got %#v", reasoning["effort"])
+	}
+	so, _ := got["stream_options"].(map[string]any)
+	if _, hasUsage := so["include_usage"]; hasUsage {
+		t.Fatalf("expected stream_options.include_usage stripped, got %#v", so)
+	}
+	if so["include_obfuscation"] != false {
+		t.Fatalf("expected native stream_options.include_obfuscation preserved, got %#v", so)
+	}
+
+	tools, _ := got["tools"].([]any)
+	fn, _ := tools[0].(map[string]any)
+	params, _ := fn["parameters"].(map[string]any)
+	props, _ := params["properties"].(map[string]any)
+	steps, _ := props["steps"].(map[string]any)
+	if steps["type"] != "array" {
+		t.Fatalf("expected ARRAY -> array, got %#v", steps["type"])
+	}
+	if steps["maxItems"] != float64(12) {
+		t.Fatalf("expected maxItems \"12\" -> 12, got %T %#v", steps["maxItems"], steps["maxItems"])
+	}
+	items, _ := steps["items"].(map[string]any)
+	if items["type"] != "object" {
+		t.Fatalf("expected items OBJECT -> object, got %#v", items["type"])
+	}
+	itemProps, _ := items["properties"].(map[string]any)
+	typeProp, _ := itemProps["type"].(map[string]any)
+	if typeProp["type"] != "string" {
+		t.Fatalf("expected property named 'type' to keep its name and normalize inner type -> string, got %#v", typeProp)
+	}
+	if enumVals, ok := typeProp["enum"].([]any); !ok || len(enumVals) != 2 || enumVals[0] != "STRING" || enumVals[1] != "INTEGER" {
+		t.Fatalf("enum values must not be lowercased, got %#v", typeProp["enum"])
+	}
+	if typeProp["default"] != "12" {
+		t.Fatalf("default string value must not be coerced, got %#v", typeProp["default"])
+	}
+	maxItemsProp, _ := itemProps["maxItems"].(map[string]any)
+	if maxItemsProp["type"] != "integer" || maxItemsProp["minimum"] != float64(1) {
+		t.Fatalf("expected property named 'maxItems' normalized properly, got %#v", maxItemsProp)
+	}
+	countProp, _ := props["count"].(map[string]any)
+	if countProp["minLength"] != float64(1) {
+		t.Fatalf("expected minLength \"1\" -> 1, got %#v", countProp["minLength"])
+	}
+	if ct, ok := countProp["type"].([]any); !ok || len(ct) != 2 || ct[0] != "integer" || ct[1] != "null" {
+		t.Fatalf("expected type array lowercased, got %#v", countProp["type"])
+	}
+
+	// stream_options containing ONLY include_usage must be deleted entirely.
+	onlyUsage := `{"model":"gpt-6-luna","input":"hi","stream":true,"stream_options":{"include_usage":true},"tool_choice":{"name":"read_file"}}`
+	body2, _, _, err := h.prepareResponsesBody(t.Context(), []byte(onlyUsage))
+	if err != nil {
+		t.Fatalf("prepare onlyUsage: %v", err)
+	}
+	var got2 map[string]any
+	_ = json.Unmarshal(body2, &got2)
+	if _, hasSO := got2["stream_options"]; hasSO {
+		t.Fatalf("expected empty stream_options removed after stripping include_usage, got %#v", got2["stream_options"])
+	}
+	tc2, _ := got2["tool_choice"].(map[string]any)
+	if tc2["type"] != "function" || tc2["name"] != "read_file" {
+		t.Fatalf("expected named tool_choice missing type repaired to function, got %#v", got2["tool_choice"])
+	}
+}

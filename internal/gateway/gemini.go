@@ -558,6 +558,17 @@ func geminiJSONSchema(raw json.RawMessage) json.RawMessage {
 					}
 				case "nullable", "propertyOrdering", "example":
 					// Drop Gemini/OpenAPI-only keywords.
+				case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+					if str, ok := val.(string); ok {
+						trimmed := strings.TrimSpace(str)
+						if trimmed != "" && !strings.HasPrefix(trimmed, "-") && !strings.HasPrefix(trimmed, "+") {
+							if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil && n >= 0 {
+								out[k] = n
+								break
+							}
+						}
+					}
+					out[k] = val
 				case "default", "const", "enum", "examples":
 					out[k] = val
 				case "properties", "patternProperties", "$defs", "definitions":

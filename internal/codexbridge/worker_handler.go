@@ -656,6 +656,7 @@ func (h *WorkerHandler) prepareResponsesRequestWithLite(ctx context.Context, sco
 	// ChatGPT Codex & SIWC backends require store=false and stream=true.
 	m["store"] = false
 	m["stream"] = true
+	sanitizeCodexCommonParams(m, siwc)
 	sanitizeCodexTextFormat(m)
 	liteMeta := cm[liteMetadata] == true || strings.EqualFold(strings.TrimSpace(liteFlag), "true")
 	hasLiteHeader := liteFromHeader || liteMeta

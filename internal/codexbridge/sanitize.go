@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -33,8 +35,9 @@ func sanitizeToolsForMode(tools []any, siwc bool) []any {
 				tm = fn
 			}
 			params, _ := tm["parameters"].(map[string]any)
+			params = sanitizeTopLevelSchema(params)
 			codexStrict(tm, params)
-			tm["parameters"] = sanitizeTopLevelSchema(params)
+			tm["parameters"] = params
 		}
 	}
 	return filtered
@@ -69,8 +72,117 @@ func sanitizeTopLevelSchema(schema map[string]any) map[string]any {
 	}
 	schema["type"] = "object"
 	schema["properties"] = props
+	normalizeCodexSchemaNode(schema, 0)
 	stripMetaSchemaKeys(schema)
 	return schema
+}
+
+var (
+	codexSchemaMaps = map[string]bool{
+		"properties": true, "$defs": true, "definitions": true,
+		"patternProperties": true, "dependentSchemas": true,
+	}
+	codexSchemaOne = map[string]bool{
+		"items": true, "additionalProperties": true, "not": true, "if": true,
+		"then": true, "else": true, "contains": true, "propertyNames": true,
+		"unevaluatedProperties": true, "unevaluatedItems": true, "contentSchema": true,
+	}
+	codexSchemaList = map[string]bool{
+		"anyOf": true, "oneOf": true, "allOf": true, "prefixItems": true,
+	}
+	codexSchemaTypes = map[string]string{
+		"string":  "string",
+		"integer": "integer",
+		"number":  "number",
+		"boolean": "boolean",
+		"object":  "object",
+		"array":   "array",
+		"null":    "null",
+	}
+	codexNonNegIntSchemaKeys = []string{
+		"minLength", "maxLength", "minItems", "maxItems",
+		"minProperties", "maxProperties", "minContains", "maxContains",
+	}
+	codexNumberSchemaKeys = []string{
+		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+	}
+)
+
+// normalizeCodexSchemaNode recursively normalizes Gemini/Protobuf-shaped JSON Schema
+// nodes in-place without touching data values (enum/const/default/examples) or
+// property names:
+//   - Uppercase Gemini type names ("STRING", "INTEGER", ...) -> lowercase JSON Schema types
+//   - Stringified int64/number bounds ("maxItems": "12", "minLength": "1", ...) -> numbers
+func normalizeCodexSchemaNode(v any, depth int) {
+	if depth > 32 || v == nil {
+		return
+	}
+	s, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	if rawType, hasType := s["type"]; hasType {
+		switch t := rawType.(type) {
+		case string:
+			if lower, ok := codexSchemaTypes[strings.ToLower(strings.TrimSpace(t))]; ok {
+				s["type"] = lower
+			}
+		case []any:
+			for i, el := range t {
+				if str, ok := el.(string); ok {
+					if lower, ok := codexSchemaTypes[strings.ToLower(strings.TrimSpace(str))]; ok {
+						t[i] = lower
+					}
+				}
+			}
+		}
+	}
+	for _, k := range codexNonNegIntSchemaKeys {
+		raw, exists := s[k]
+		if !exists {
+			continue
+		}
+		if str, ok := raw.(string); ok {
+			trimmed := strings.TrimSpace(str)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "-") && !strings.HasPrefix(trimmed, "+") {
+				if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil && n >= 0 {
+					s[k] = n
+				}
+			}
+		}
+	}
+	for _, k := range codexNumberSchemaKeys {
+		raw, exists := s[k]
+		if !exists {
+			continue
+		}
+		if str, ok := raw.(string); ok {
+			trimmed := strings.TrimSpace(str)
+			if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				s[k] = n
+			} else if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				s[k] = f
+			}
+		}
+	}
+	for k, child := range s {
+		switch {
+		case codexSchemaMaps[k]:
+			if m, ok := child.(map[string]any); ok {
+				for _, sub := range m {
+					normalizeCodexSchemaNode(sub, depth+1)
+				}
+			}
+		case codexSchemaOne[k]:
+			normalizeCodexSchemaNode(child, depth+1)
+		case codexSchemaList[k]:
+			if arr, ok := child.([]any); ok {
+				for _, sub := range arr {
+					normalizeCodexSchemaNode(sub, depth+1)
+				}
+			}
+		}
+	}
 }
 
 func mergeSchemaCombinators(node map[string]any, props map[string]any, mergedReq *[]any, reqSeen map[string]bool, collectAllOfReq bool, depth int) {
@@ -537,6 +649,49 @@ func codexAgentMessageAsUser(item map[string]any) (map[string]any, bool) {
 	return map[string]any{"type": "message", "role": "user", "content": content}, true
 }
 
+// sanitizeCodexCommonParams normalizes request-level fields shared by both
+// ChatGPT Codex and SIWC Responses backends:
+//   - strips Chat-Completions-only stream_options.include_usage while keeping native
+//     Responses stream_options keys (e.g. include_obfuscation, reasoning_summary_delivery)
+//   - repairs or drops malformed tool_choice objects missing "type" (e.g. {})
+//   - lowercases valid reasoning.effort values (e.g. "MINIMAL" -> "minimal")
+func sanitizeCodexCommonParams(m map[string]any, siwc bool) {
+	if so, ok := m["stream_options"].(map[string]any); ok {
+		delete(so, "include_usage")
+		if len(so) == 0 {
+			delete(m, "stream_options")
+		}
+	}
+	if tc, ok := m["tool_choice"].(map[string]any); ok {
+		typ, _ := tc["type"].(string)
+		if strings.TrimSpace(typ) == "" {
+			if name, _ := tc["name"].(string); strings.TrimSpace(name) != "" {
+				tc["type"] = "function"
+			} else {
+				delete(m, "tool_choice")
+			}
+		}
+	}
+	if r, ok := m["reasoning"].(map[string]any); ok {
+		if effortStr, ok := r["effort"].(string); ok {
+			norm := strings.ToLower(strings.TrimSpace(effortStr))
+			switch norm {
+			case "ultra":
+				if !siwc {
+					r["effort"] = "max"
+				}
+			case "persistent":
+				if !siwc {
+					// The backend names this CLI level "disabled". It still carries encrypted reasoning.
+					r["effort"] = "disabled"
+				}
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
+				r["effort"] = norm
+			}
+		}
+	}
+}
+
 func applyCodexDefaults(m map[string]any, lite, hasLiteHeader bool) {
 	switch m["service_tier"] {
 	case "fast":
@@ -569,6 +724,8 @@ func applyCodexDefaults(m map[string]any, lite, hasLiteHeader bool) {
 		r["effort"] = "disabled"
 	case "none":
 		r["effort"] = "none"
+	case "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
+		r["effort"] = strings.ToLower(strings.TrimSpace(effortStr))
 	}
 	if r["effort"] == "none" {
 		delete(m, "include")
