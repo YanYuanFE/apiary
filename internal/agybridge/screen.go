@@ -246,10 +246,16 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string, wit
 		term.bootErr = fmt.Errorf("%s", se.Message)
 		term.cleanup()
 	}
+	var mcpReadyCh <-chan struct{}
+	if withTools && term.mcpSrv != nil {
+		mcpReadyCh = term.mcpSrv.toolsListed
+	}
 	for {
 		exited, deadline := false, false
 		select {
 		case <-term.redraw:
+		case <-mcpReadyCh:
+			mcpReadyCh = nil
 		case <-tick.C:
 		case <-term.exitedCh:
 			exited = true
@@ -309,7 +315,8 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string, wit
 			readySince = now
 		}
 		state := agyExperimentsState(home, term.workDir, term.logsBefore)
-		if (needsWorkspace && state == "ready") || (!needsWorkspace && state != "") {
+		mcpReady := !withTools || term.mcpSrv == nil || term.mcpSrv.isToolsListed()
+		if (needsWorkspace && state == "ready" && mcpReady) || (!needsWorkspace && state != "") {
 			return
 		}
 		if now.Sub(readySince) >= experimentWait {
@@ -317,6 +324,15 @@ func (term *agyLiveTerminal) waitForPrompt(ctx context.Context, home string, wit
 				waited := fmt.Sprintf("%ds", max(1, int(math.Round(experimentWait.Seconds()))))
 				if experimentWait < time.Second {
 					waited = fmt.Sprintf("%dms", experimentWait.Milliseconds())
+				}
+				if withTools && !mcpReady {
+					fail(&agyScreenError{
+						Status:  http.StatusServiceUnavailable,
+						ErrType: "api_error",
+						ErrCode: "agy_mcp_not_ready",
+						Message: fmt.Sprintf("agy-tui: agy didn't load caller MCP tools within %s; retry shortly.", waited),
+					})
+					return
 				}
 				what := "reading PDF attachments"
 				if withTools {

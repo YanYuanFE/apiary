@@ -16,8 +16,27 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	agyInstallLocksMu sync.Mutex
+	agyInstallLocks   = map[string]*sync.Mutex{}
+)
+
+func lockAgyInstallPath(binPath string) func() {
+	key := filepath.Clean(binPath)
+	agyInstallLocksMu.Lock()
+	mu := agyInstallLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		agyInstallLocks[key] = mu
+	}
+	agyInstallLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 const defaultAgyUpdaterBaseURL = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
 
@@ -120,7 +139,9 @@ func installNativeCLIFromBase(ctx context.Context, client *http.Client, baseURL,
 		return "", "", err
 	}
 	binPath = filepath.Join(destDir, "agy")
-	if st, serr := os.Stat(binPath); serr == nil && st.Size() > 1024*1024 {
+	unlock := lockAgyInstallPath(binPath)
+	defer unlock()
+	if st, serr := os.Stat(binPath); serr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Mode()&0o111 != 0 {
 		return version, binPath, nil
 	}
 
@@ -157,25 +178,27 @@ func installNativeCLIFromBase(ctx context.Context, client *http.Client, baseURL,
 		return "", "", fmt.Errorf("agy SHA-512 checksum mismatch: got %s, want %s", actualHash, manifest.SHA512)
 	}
 
-	binTmp := binPath + ".tmp"
-	_ = os.Remove(binTmp)
+	binTmpFile, err := os.CreateTemp(destDir, "agy-bin-*.tmp")
+	if err != nil {
+		return "", "", err
+	}
+	binTmp := binTmpFile.Name()
+	_ = binTmpFile.Close()
+	defer os.Remove(binTmp)
 	if strings.Contains(strings.ToLower(manifest.URL), ".tar.gz") {
 		if err := extractAgyFromTarGz(payloadPath, binTmp); err != nil {
-			_ = os.Remove(binTmp)
 			return "", "", err
 		}
 	} else {
 		if err := os.Rename(payloadPath, binTmp); err != nil {
 			return "", "", err
 		}
-		if err := os.Chmod(binTmp, 0o755); err != nil {
-			_ = os.Remove(binTmp)
-			return "", "", err
-		}
+	}
+	if err := os.Chmod(binTmp, 0o755); err != nil {
+		return "", "", err
 	}
 
 	if err := os.Rename(binTmp, binPath); err != nil {
-		_ = os.Remove(binTmp)
 		return "", "", err
 	}
 	return version, binPath, nil

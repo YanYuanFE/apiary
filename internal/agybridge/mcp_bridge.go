@@ -69,6 +69,20 @@ type agyMCPServer struct {
 	parkCh      chan *agyPendingCall
 	done        chan struct{}
 	closeOnce   sync.Once
+	toolsListed chan struct{}
+	listedOnce  sync.Once
+}
+
+func (s *agyMCPServer) isToolsListed() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case <-s.toolsListed:
+		return true
+	default:
+		return false
+	}
 }
 
 func newAgyMCPServer(tools []agyMCPTool) (*agyMCPServer, error) {
@@ -96,6 +110,7 @@ func newAgyMCPServer(tools []agyMCPTool) (*agyMCPServer, error) {
 		stripped:    stripped,
 		parkCh:      make(chan *agyPendingCall, 16),
 		done:        make(chan struct{}),
+		toolsListed: make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleRPC)
@@ -182,6 +197,7 @@ func (s *agyMCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		writeResult(map[string]any{"tools": list})
+		s.listedOnce.Do(func() { close(s.toolsListed) })
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -312,7 +328,7 @@ func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string, tools []agy
 
 // writeHomeMCPConfig writes homeDir/.gemini/config/mcp_config.json pointing agy's "tools" HTTP
 // MCP server to serverURL with eager tool loading and timeoutSeconds (matching Magpie mcpConfig).
-// When serverURL is empty, it removes the managed entry.
+// When serverURL is empty, it removes only managed entries without clobbering corrupt files.
 func writeHomeMCPConfig(homeDir, serverURL string, tools []agyMCPTool) error {
 	if strings.TrimSpace(homeDir) == "" {
 		return nil
@@ -322,9 +338,20 @@ func writeHomeMCPConfig(homeDir, serverURL string, tools []agyMCPTool) error {
 		return err
 	}
 	cfgPath := filepath.Join(cfgDir, "mcp_config.json")
-	root := map[string]any{}
+	var root map[string]any
 	if existing, err := os.ReadFile(cfgPath); err == nil {
-		_ = json.Unmarshal(existing, &root)
+		if err := json.Unmarshal(existing, &root); err != nil {
+			if strings.TrimSpace(serverURL) == "" {
+				return nil
+			}
+			root = nil
+		}
+	}
+	if root == nil {
+		if strings.TrimSpace(serverURL) == "" {
+			return nil
+		}
+		root = map[string]any{}
 	}
 	servers, _ := root["mcpServers"].(map[string]any)
 	if servers == nil {
@@ -376,6 +403,54 @@ func writeHomeMCPConfig(homeDir, serverURL string, tools []agyMCPTool) error {
 		return err
 	}
 	return nil
+}
+
+// cleanStaleManagedMCPConfig removes only confirmed Apiary loopback MCP entries
+// (serverUrl starting with "http://127.0.0.1:") from homeDir/.gemini/config/mcp_config.json.
+// Corrupt files, JSON null, or user-defined custom "tools"/"magpie" entries are left untouched.
+func cleanStaleManagedMCPConfig(homeDir string) {
+	if strings.TrimSpace(homeDir) == "" {
+		return
+	}
+	cfgPath := filepath.Join(homeDir, ".gemini", "config", "mcp_config.json")
+	existing, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return
+	}
+	var root map[string]any
+	if json.Unmarshal(existing, &root) != nil || root == nil {
+		return
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok || servers == nil {
+		return
+	}
+	changed := false
+	for _, name := range []string{MCPServerName, "magpie"} {
+		entry, ok := servers[name].(map[string]any)
+		if !ok {
+			continue
+		}
+		if rawURL, _ := entry["serverUrl"].(string); strings.HasPrefix(strings.TrimSpace(rawURL), "http://127.0.0.1:") {
+			delete(servers, name)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	root["mcpServers"] = servers
+	b, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", cfgPath, os.Getpid(), time.Now().UnixNano())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 type agySpareReturnMeta struct {

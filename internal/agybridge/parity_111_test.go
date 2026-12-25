@@ -479,3 +479,231 @@ func TestAgyStealthAlignmentMCPConfigAndAntigravityCloak(t *testing.T) {
 		t.Fatalf("unexpected cloaked prompt: %q", prompt)
 	}
 }
+
+func TestAgyBracketedTextPastesAndHomeSweeper(t *testing.T) {
+	// 1. Existing host file path(s) must be split into 2 bracketed pastes so agy does not attach them.
+	existing := map[string]bool{
+		"/etc/hosts":          true,
+		"/tmp/my file.txt":    true,
+		"/tmp/中文文件":           true,
+	}
+	exists := func(p string) bool { return existing[p] }
+
+	split := bracketedTextPastesWithExists("/etc/hosts", "/tmp", exists)
+	if len(split) != 2 || split[0] != "\x1b[200~/etc/host\x1b[201~" || split[1] != "\x1b[200~s\x1b[201~" {
+		t.Fatalf("expected /etc/hosts split into 2 pastes, got %#v", split)
+	}
+	splitMulti := bracketedTextPastesWithExists(`"/tmp/my file.txt"`+"\nfile:///etc/hosts", "/tmp", exists)
+	if len(splitMulti) != 2 {
+		t.Fatalf("expected multi-line file paths split into 2 pastes, got %#v", splitMulti)
+	}
+	splitUTF8 := bracketedTextPastesWithExists("/tmp/中文文件", "/tmp", exists)
+	if len(splitUTF8) != 2 || splitUTF8[0] != "\x1b[200~/tmp/中文文\x1b[201~" || splitUTF8[1] != "\x1b[200~件\x1b[201~" {
+		t.Fatalf("expected UTF-8 path split on rune boundary, got %#v", splitUTF8)
+	}
+	// Normal prose or non-existent paths stay a single paste.
+	if plain := bracketedTextPastesWithExists("please inspect /etc/hosts", "/tmp", exists); len(plain) != 1 {
+		t.Fatalf("expected normal prose to stay 1 paste, got %#v", plain)
+	}
+	if missing := bracketedTextPastesWithExists("/no/such/file", "/tmp", exists); len(missing) != 1 {
+		t.Fatalf("expected non-existent path to stay 1 paste, got %#v", missing)
+	}
+
+	// 2. sweepHome prunes stale orphan conversations + >24h logs while sparing kept/parked/fresh-wal/spare IDs.
+	home := t.TempDir()
+	ac := filepath.Join(home, ".gemini", "antigravity-cli")
+	convDir := filepath.Join(ac, "conversations")
+	brainDir := filepath.Join(ac, "brain")
+	lDir := logDir(home)
+	for _, d := range []string{convDir, brainDir, lDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	oldTime := now.Add(-30 * time.Hour)
+	freshTime := now.Add(-1 * time.Hour)
+
+	staleOrphan := "11111111-1111-4111-8111-111111111111"
+	freshWalOrphan := "22222222-2222-4222-8222-222222222222"
+	keptID := "33333333-3333-4333-8333-333333333333"
+	parkedID := "44444444-4444-4444-8444-444444444444"
+	spareID := "55555555-5555-4555-8555-555555555555"
+
+	makeConv := func(id string, mt time.Time) {
+		t.Helper()
+		db := filepath.Join(convDir, id+".db")
+		bd := filepath.Join(brainDir, id)
+		_ = os.WriteFile(db, []byte("db"), 0o600)
+		_ = os.MkdirAll(bd, 0o700)
+		_ = os.Chtimes(db, mt, mt)
+		_ = os.Chtimes(bd, mt, mt)
+	}
+	makeConv(staleOrphan, oldTime)
+	makeConv(freshWalOrphan, oldTime)
+	walFile := filepath.Join(convDir, freshWalOrphan+".db-wal")
+	_ = os.WriteFile(walFile, []byte("wal"), 0o600)
+	_ = os.Chtimes(walFile, freshTime, freshTime)
+	makeConv(keptID, oldTime)
+	makeConv(parkedID, oldTime)
+	makeConv(spareID, oldTime)
+
+	oldLog := filepath.Join(lDir, "cli-old.log")
+	newLog := filepath.Join(lDir, "cli-new.log")
+	_ = os.WriteFile(oldLog, []byte("old"), 0o600)
+	_ = os.WriteFile(newLog, []byte("new"), 0o600)
+	_ = os.Chtimes(oldLog, oldTime, oldTime)
+	_ = os.Chtimes(newLog, freshTime, freshTime)
+
+	spares := &agySparePool{
+		entries: map[string]*agySpareEntry{
+			"k": {term: &agyLiveTerminal{convID: spareID}},
+		},
+	}
+	var cache agySessionCache
+	cache.open(home, spares)
+	cache.entries["key"] = agySessionEntry{ID: keptID, Expires: now.Add(time.Hour)}
+
+	orphans, logsRemoved := cache.sweepHome(now, map[string]bool{parkedID: true})
+	if orphans != 1 || logsRemoved != 1 {
+		t.Fatalf("sweepHome removed orphans=%d logs=%d, want 1 and 1", orphans, logsRemoved)
+	}
+	if _, err := os.Stat(filepath.Join(convDir, staleOrphan+".db")); !os.IsNotExist(err) {
+		t.Fatal("stale orphan db should be removed")
+	}
+	for _, survive := range []string{freshWalOrphan, keptID, parkedID, spareID} {
+		if _, err := os.Stat(filepath.Join(convDir, survive+".db")); err != nil {
+			t.Fatalf("expected %s to survive sweepHome: %v", survive, err)
+		}
+	}
+	if _, err := os.Stat(oldLog); !os.IsNotExist(err) {
+		t.Fatal("old log should be removed")
+	}
+	if _, err := os.Stat(newLog); err != nil {
+		t.Fatalf("fresh log should survive: %v", err)
+	}
+}
+
+func TestAgyConversationIgnoredMCPReadyAndSafeMCPCleanup(t *testing.T) {
+	// 1. P1 #1: Detect "Conversation <id> not found" vs "Resuming conversation <id>".
+	home := t.TempDir()
+	_ = os.MkdirAll(logDir(home), 0o700)
+	logs := snapshotAgyLogs(home)
+	convID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	_ = os.WriteFile(filepath.Join(logDir(home), "cli-1.log"), []byte(
+		"workspaceDirs=[/tmp/ws-resume1]\nW1225 01:00:00.000 1 a.go:1] Conversation "+convID+" not found, ignoring --conversation flag\n",
+	), 0o600)
+	if known, resumed := agyConversationResumed(home, "/tmp/ws-resume1", convID, logs); !known || resumed {
+		t.Fatalf("expected (true, false) for ignored conversation, got (%v, %v)", known, resumed)
+	}
+	_ = os.WriteFile(filepath.Join(logDir(home), "cli-2.log"), []byte(
+		"workspaceDirs=[/tmp/ws-resume2]\nI1225 01:00:01.000 1 a.go:1] Resuming conversation "+convID+"\n",
+	), 0o600)
+	if known, resumed := agyConversationResumed(home, "/tmp/ws-resume2", convID, logs); !known || !resumed {
+		t.Fatalf("expected (true, true) for resumed conversation, got (%v, %v)", known, resumed)
+	}
+
+	// 2. P1 #2: waitForPrompt waits for MCP tools/list (fails 503 if never listed, unblocks once listed).
+	t.Setenv("AGY_TUI_EXPERIMENTS_MS", "150")
+	homeMCP := t.TempDir()
+	_ = os.MkdirAll(logDir(homeMCP), 0o700)
+	logsMCP := snapshotAgyLogs(homeMCP)
+	_ = os.WriteFile(filepath.Join(logDir(homeMCP), "cli.log"), []byte(
+		"workspaceDirs=[/tmp/ws-mcp]\nI1225 01:00:00.000 1 exp.go:1] Experiments refreshed after login\n",
+	), 0o600)
+
+	srv1, err := newAgyMCPServer([]agyMCPTool{{OrigName: "bash", ShortName: "bash", InputSchema: json.RawMessage(`{"type":"object"}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv1.Close()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel1()
+	term1 := &agyLiveTerminal{
+		workDir:    "/tmp/ws-mcp",
+		mcpSrv:     srv1,
+		exitedCh:   make(chan error, 1),
+		screenMu:   &sync.Mutex{},
+		screenBuf:  &strings.Builder{},
+		redraw:     make(chan struct{}, 1),
+		logsBefore: logsMCP,
+		bootDone:   make(chan struct{}),
+		cancelBoot: cancel1,
+	}
+	term1.screenBuf.WriteString("agy\n────\n> \n────\n  " + readyMarker + "\n")
+	term1.waitForPrompt(ctx1, homeMCP, true, false)
+	if term1.bootScreenErr == nil || term1.bootScreenErr.Status != http.StatusServiceUnavailable || term1.bootScreenErr.ErrCode != "agy_mcp_not_ready" {
+		t.Fatalf("expected 503 agy_mcp_not_ready when tools/list never arrived, got %+v", term1.bootScreenErr)
+	}
+
+	// Now issue tools/list on a fresh MCP server and confirm waitForPrompt succeeds immediately.
+	srv2, err := newAgyMCPServer([]agyMCPTool{{OrigName: "bash", ShortName: "bash", InputSchema: json.RawMessage(`{"type":"object"}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	term2 := &agyLiveTerminal{
+		workDir:    "/tmp/ws-mcp",
+		mcpSrv:     srv2,
+		exitedCh:   make(chan error, 1),
+		screenMu:   &sync.Mutex{},
+		screenBuf:  &strings.Builder{},
+		redraw:     make(chan struct{}, 1),
+		logsBefore: logsMCP,
+		bootDone:   make(chan struct{}),
+		cancelBoot: cancel2,
+	}
+	term2.screenBuf.WriteString("agy\n────\n> \n────\n  " + readyMarker + "\n")
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		resp, postErr := http.Post(srv2.url, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if postErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	term2.waitForPrompt(ctx2, homeMCP, true, false)
+	if term2.bootErr != nil || term2.bootScreenErr != nil {
+		t.Fatalf("expected waitForPrompt to succeed once tools/list arrived, got err=%v se=%+v", term2.bootErr, term2.bootScreenErr)
+	}
+
+	// 3. P1 #3: mcp_config.json null / corrupt / custom entries must never panic or be clobbered.
+	cfgHome := t.TempDir()
+	cfgPath := filepath.Join(cfgHome, ".gemini", "config", "mcp_config.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Case A: literal "null" must not panic on cleanup or write.
+	_ = os.WriteFile(cfgPath, []byte("null"), 0o600)
+	cleanStaleManagedMCPConfig(cfgHome)
+	if raw, _ := os.ReadFile(cfgPath); string(raw) != "null" {
+		t.Fatalf("cleanStaleManagedMCPConfig should leave null file untouched, got %q", raw)
+	}
+	if err := writeHomeMCPConfig(cfgHome, "http://127.0.0.1:12345/mcp", nil); err != nil {
+		t.Fatalf("writeHomeMCPConfig on null file failed: %v", err)
+	}
+
+	// Case B: corrupt JSON must not be overwritten on cleanup.
+	_ = os.WriteFile(cfgPath, []byte("{corrupt"), 0o600)
+	cleanStaleManagedMCPConfig(cfgHome)
+	if raw, _ := os.ReadFile(cfgPath); string(raw) != "{corrupt" {
+		t.Fatalf("cleanStaleManagedMCPConfig overwrote corrupt file: %q", raw)
+	}
+
+	// Case C: custom user-defined tools/magpie preserved; only stale loopback 127.0.0.1 entry removed.
+	customCfg := `{"mcpServers":{"tools":{"command":"my-custom-tools"},"magpie":{"serverUrl":"https://custom.example/mcp"},"keep":{"command":"x"}}}`
+	_ = os.WriteFile(cfgPath, []byte(customCfg), 0o600)
+	cleanStaleManagedMCPConfig(cfgHome)
+	if raw, _ := os.ReadFile(cfgPath); string(raw) != customCfg {
+		t.Fatalf("cleanStaleManagedMCPConfig clobbered custom servers: %q", raw)
+	}
+
+	staleCfg := `{"mcpServers":{"tools":{"serverUrl":"http://127.0.0.1:54321/mcp"},"keep":{"command":"x"}}}`
+	_ = os.WriteFile(cfgPath, []byte(staleCfg), 0o600)
+	cleanStaleManagedMCPConfig(cfgHome)
+	after, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(after), "54321") || !strings.Contains(string(after), `"keep"`) {
+		t.Fatalf("expected only stale loopback tools entry removed, got %s", after)
+	}
+}

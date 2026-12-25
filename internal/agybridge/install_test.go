@@ -13,7 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func buildTestTarGz(t *testing.T, name string, content []byte) []byte {
@@ -104,5 +107,59 @@ func TestInstallNativeCLIChecksumMismatch(t *testing.T) {
 	_, _, err := installNativeCLIFromBase(context.Background(), srv.Client(), srv.URL, t.TempDir(), "linux", "amd64")
 	if err == nil || !strings.Contains(err.Error(), "SHA-512") {
 		t.Fatalf("expected SHA-512 mismatch error, got %v", err)
+	}
+}
+
+func TestInstallNativeCLIConcurrentSerialized(t *testing.T) {
+	fakeBin := []byte("#!/bin/sh\necho agy-fake-1.6.1\n")
+	archive := buildTestTarGz(t, "antigravity", fakeBin)
+	sum := sha512.Sum512(archive)
+	wantHash := hex.EncodeToString(sum[:])
+
+	var downloads atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/manifests/"):
+			_ = json.NewEncoder(w).Encode(ReleaseManifest{
+				Version: "1.6.1",
+				URL:     srv.URL + "/cli_linux_x64.tar.gz",
+				SHA512:  wantHash,
+			})
+		case r.URL.Path == "/cli_linux_x64.tar.gz":
+			downloads.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_, _ = w.Write(archive)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dest := t.TempDir()
+	const callers = 4
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, bp, err := installNativeCLIFromBase(context.Background(), srv.Client(), srv.URL, dest, "linux", "amd64")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if _, statErr := os.Stat(bp); statErr != nil {
+				errs <- statErr
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent install failed: %v", err)
+	}
+	if got := downloads.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 download across %d concurrent installers, got %d", callers, got)
 	}
 }

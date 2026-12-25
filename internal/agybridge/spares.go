@@ -436,6 +436,29 @@ func (p *agySparePool) markRetiring(t *agyLiveTerminal) {
 	}
 	p.retiring[t] = true
 }
+func (p *agySparePool) activeConvIDs() map[string]bool {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.entries) == 0 && len(p.retiring) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(p.entries)+len(p.retiring))
+	for _, s := range p.entries {
+		if s.term != nil && s.term.convID != "" {
+			ids[s.term.convID] = true
+		}
+	}
+	for term := range p.retiring {
+		if term != nil && term.convID != "" {
+			ids[term.convID] = true
+		}
+	}
+	return ids
+}
+
 func (p *agySparePool) retire(t *agyLiveTerminal) {
 	t.cleanup()
 	p.mu.Lock()

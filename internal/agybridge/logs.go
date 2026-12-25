@@ -217,3 +217,22 @@ func detectAgyLogRefusal(home, work string, logs *agyLogs) *agyScreenError {
 func detectAgyTurnLogRateLimit(home, work string, logs *agyLogs, offsets map[string]int64) *agyScreenError {
 	return detectAgyRetryRateLimit(readAgyLogDelta(home, work, logs, offsets), false)
 }
+
+// agyConversationResumed inspects this terminal's log for whether agy accepted or ignored
+// `--conversation <convID>` (matching Magpie seed.mjs resumed).
+func agyConversationResumed(home, work, convID string, logs *agyLogs) (known bool, resumed bool) {
+	if convID == "" {
+		return false, false
+	}
+	text := readAgyTurnLogs(home, work, logs)
+	if !strings.Contains(text, convID) {
+		return false, false
+	}
+	if strings.Contains(text, "Conversation "+convID+" not found") {
+		return true, false
+	}
+	if strings.Contains(text, "Resuming conversation "+convID) {
+		return true, true
+	}
+	return false, false
+}

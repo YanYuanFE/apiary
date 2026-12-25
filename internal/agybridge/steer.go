@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -314,6 +317,125 @@ func (p *parkedAgyTurn) attach(ctx context.Context, media []agyMedia) bool {
 	return true
 }
 
+var (
+	agyPathTokenRe  = regexp.MustCompile(`"[^"]*"|'[^']*'|(?:\\.|[^\s"'])+`)
+	agyPathEscapeRe = regexp.MustCompile(`\\(.)`)
+)
+
+func agyTokenNamesFile(token, cwd string, exists func(string) bool) bool {
+	f := token
+	if len(f) >= 2 && ((f[0] == '"' && f[len(f)-1] == '"') || (f[0] == '\'' && f[len(f)-1] == '\'')) {
+		f = f[1 : len(f)-1]
+	} else {
+		f = agyPathEscapeRe.ReplaceAllString(f, "$1")
+	}
+	if strings.HasPrefix(strings.ToLower(f), "file://") {
+		u, err := url.Parse(f)
+		if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Path == "" {
+			return false
+		}
+		f = u.Path
+	}
+	if f == "~" || strings.HasPrefix(f, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			f = filepath.Join(home, strings.TrimPrefix(f, "~"))
+		}
+	}
+	if f == "" {
+		return false
+	}
+	target := f
+	if !filepath.IsAbs(target) && cwd != "" {
+		target = filepath.Join(cwd, target)
+	}
+	return exists(filepath.Clean(target))
+}
+
+// bracketedTextPastes mirrors Magpie agy-tui textPastes/bracketed:
+// when every non-empty line in text resolves exclusively to existing host file path(s),
+// agy 1.5.29+ intercepts a single bracketed paste as file attachment(s) and leaves the
+// input box empty. Split into two bracketed pastes before the first path's final rune
+// so agy inserts the literal text instead of attaching host files.
+func bracketedTextPastes(text, cwd string) []string {
+	return bracketedTextPastesWithExists(text, cwd, func(p string) bool {
+		_, err := os.Stat(p)
+		return err == nil
+	})
+}
+
+func bracketedTextPastesWithExists(text, cwd string, exists func(string) bool) []string {
+	one := []string{"\x1b[200~" + text + "\x1b[201~"}
+	if text == "" {
+		return one
+	}
+	firstPathEnd := func(line string) int {
+		bare := strings.TrimSpace(line)
+		if agyTokenNamesFile(bare, cwd, exists) {
+			return strings.Index(line, bare) + len(bare)
+		}
+		locs := agyPathTokenRe.FindAllStringIndex(line, -1)
+		if len(locs) == 0 || strings.TrimSpace(agyPathTokenRe.ReplaceAllString(line, "")) != "" {
+			return -1
+		}
+		for _, loc := range locs {
+			if !agyTokenNamesFile(line[loc[0]:loc[1]], cwd, exists) {
+				return -1
+			}
+		}
+		return locs[0][1]
+	}
+	lines := strings.Split(text, "\n")
+	at := -1
+	firstEnd := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		end := firstPathEnd(line)
+		if end < 0 {
+			return one
+		}
+		if at < 0 {
+			at = i
+			firstEnd = end
+		}
+	}
+	if at < 0 {
+		return one
+	}
+	prefixLen := 0
+	for i := 0; i < at; i++ {
+		prefixLen += len(lines[i]) + 1
+	}
+	pathEnd := prefixLen + firstEnd
+	_, lastSize := utf8.DecodeLastRuneInString(text[:pathEnd])
+	cut := pathEnd - lastSize
+	if cut <= 0 {
+		_, firstSize := utf8.DecodeRuneInString(text)
+		cut = firstSize
+	}
+	if cut <= 0 || cut >= len(text) {
+		return one
+	}
+	return []string{
+		"\x1b[200~" + text[:cut] + "\x1b[201~",
+		"\x1b[200~" + text[cut:] + "\x1b[201~",
+	}
+}
+
+func (p *parkedAgyTurn) writeTextPastes(ctx context.Context, text string) bool {
+	pastes := bracketedTextPastes(text, p.workDir)
+	for i, chunk := range pastes {
+		if !p.writeInput(ctx, chunk) {
+			return false
+		}
+		if i+1 < len(pastes) && !waitAgy(ctx, 20*time.Millisecond) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *parkedAgyTurn) steer(ctx context.Context, part steerPart) bool {
 	if p.term == nil || strings.Contains(p.screen(), readyMarker) {
 		return false
@@ -330,7 +452,7 @@ func (p *parkedAgyTurn) steer(ctx context.Context, part steerPart) bool {
 		if safe == "" {
 			safe = "."
 		}
-		if !p.writeInput(ctx, "\x1b[200~"+safe+"\x1b[201~") {
+		if !p.writeTextPastes(ctx, safe) {
 			return false
 		}
 		p.waitScreen(ctx, keyWait, promptHasInput)

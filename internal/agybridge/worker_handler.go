@@ -93,6 +93,7 @@ type WorkerHandler struct {
 
 	sessions agySessionCache
 	spares   agySparePool
+	sweepWG  sync.WaitGroup
 }
 
 type agyEffortRoute struct {
@@ -124,12 +125,51 @@ func NewWorkerHandler(cfg Config) *WorkerHandler {
 		}
 	}
 	if cfg.HomeDir != "" {
-		if _, err := os.Stat(filepath.Join(cfg.HomeDir, ".gemini", "config", "mcp_config.json")); err == nil {
-			_ = writeHomeMCPConfig(cfg.HomeDir, "", nil)
-		}
+		cleanStaleManagedMCPConfig(cfg.HomeDir)
 	}
 	h.sessions.open(cfg.HomeDir, &h.spares)
+	if cfg.HomeDir != "" {
+		h.sweepWG.Add(1)
+		go h.runHomeSweeper()
+	}
 	return h
+}
+
+func (h *WorkerHandler) parkedConvIDs() map[string]bool {
+	h.parkedMu.Lock()
+	defer h.parkedMu.Unlock()
+	if len(h.parked) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(h.parked))
+	for _, p := range h.parked {
+		if p != nil && p.dbPath != "" {
+			if id := agyConversationUUIDFromDB(p.dbPath); id != "" {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
+}
+
+func (h *WorkerHandler) runHomeSweeper() {
+	defer h.sweepWG.Done()
+	select {
+	case <-h.closed:
+		return
+	default:
+		h.sessions.sweepHome(time.Now(), h.parkedConvIDs())
+	}
+	ticker := time.NewTicker(agySweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.closed:
+			return
+		case <-ticker.C:
+			h.sessions.sweepHome(time.Now(), h.parkedConvIDs())
+		}
+	}
 }
 
 func (h *WorkerHandler) supportsNoDefaultCustomizations() bool {
@@ -157,6 +197,7 @@ func (h *WorkerHandler) Register(mux *http.ServeMux) {
 func (h *WorkerHandler) Close() {
 	h.once.Do(func() {
 		close(h.closed)
+		h.sweepWG.Wait()
 		h.sessions.close()
 		h.spares.closeAll()
 		h.parkedMu.Lock()
@@ -1188,6 +1229,21 @@ func (h *WorkerHandler) runInteractiveTurn(
 		}
 		return true
 	}
+	if convID != "" {
+		if known, resumed := agyConversationResumed(h.cfg.HomeDir, term.workDir, convID, term.logsBefore); known && !resumed {
+			term.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+				writeErr(w, http.StatusBadGateway, "api_error", "agy_conversation_not_found", "agy ignored the seeded conversation; retry shortly")
+				return true
+			}
+			if allowResumeFallback {
+				return false
+			}
+			writeErr(w, http.StatusBadGateway, "api_error", "agy_conversation_not_found", "agy could not resume the requested conversation")
+			return true
+		}
+	}
 	if se, settling := h.checkModelSwap(term, agyModel, convID == ""); se != nil {
 		if settling {
 			// agy retries resolving --model once loadCodeAssist returns (0.7-3.8s, agy-tui 0.1.111).
@@ -1301,7 +1357,7 @@ func (h *WorkerHandler) runInteractiveTurn(
 
 	turn.markStart(h.cfg.HomeDir)
 	pasted := sanitizePaste(defuseSlashCommands(prompt))
-	if !turn.attach(ctx, media) || pasted != "" && (!turn.writeInput(ctx, "\x1b[200~"+pasted+"\x1b[201~") || !waitAgy(ctx, 300*time.Millisecond)) || !turn.writeInput(ctx, "\r") {
+	if !turn.attach(ctx, media) || pasted != "" && (!turn.writeTextPastes(ctx, pasted) || !waitAgy(ctx, 300*time.Millisecond)) || !turn.writeInput(ctx, "\r") {
 		turn.cleanup()
 		if seededConv {
 			forgetAgyConversation(h.cfg.HomeDir, convID)

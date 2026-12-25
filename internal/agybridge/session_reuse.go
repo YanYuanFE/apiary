@@ -17,6 +17,9 @@ import (
 const (
 	agySessionReuseTTL     = 24 * time.Hour
 	agySessionReuseMaxSize = 32
+	agySweepInterval       = 10 * time.Minute
+	agyOrphanKeepTTL       = 24 * time.Hour
+	agyLogKeepTTL          = 24 * time.Hour
 )
 
 type agySessionEntry struct {
@@ -296,4 +299,102 @@ func (c *agySessionCache) sweepSnapshotsLocked() {
 			_ = os.RemoveAll(filepath.Join(root, id))
 		}
 	}
+}
+
+// sweepHome prunes stale orphan conversations (conversations/<uuid>.db* + brain/<uuid>)
+// and old cli logs (>24h) under c.home, skipping any kept, busy, parked, or warm-spare
+// conversation IDs (matching Magpie agy-tui sweepHome).
+func (c *agySessionCache) sweepHome(now time.Time, extraKeep map[string]bool) (orphans, logs int) {
+	c.mu.Lock()
+	home := c.home
+	if home == "" || c.closed {
+		c.mu.Unlock()
+		return 0, 0
+	}
+	keep := make(map[string]bool, len(c.entries)+len(c.busy)+len(extraKeep))
+	for _, e := range c.entries {
+		if e.Expires.After(now) {
+			keep[e.ID] = true
+		}
+	}
+	for id := range c.busy {
+		keep[id] = true
+	}
+	spares := c.spares
+	c.mu.Unlock()
+
+	for id := range extraKeep {
+		keep[id] = true
+	}
+	for id := range spares.activeConvIDs() {
+		keep[id] = true
+	}
+
+	ac := filepath.Join(home, ".gemini", "antigravity-cli")
+	orphanMtime := make(map[string]time.Time)
+	recordMtime := func(id string, mt time.Time) {
+		if cur, ok := orphanMtime[id]; !ok || mt.After(cur) {
+			orphanMtime[id] = mt
+		}
+	}
+	// Track newest mtime across brain/<id> and conversations/<id>.db* so an active
+	// -wal write prevents treating the conversation as stale.
+	if brainEntries, err := os.ReadDir(filepath.Join(ac, "brain")); err == nil {
+		for _, e := range brainEntries {
+			id := e.Name()
+			if len(id) != 36 || keep[id] {
+				continue
+			}
+			if _, err := uuid.Parse(id); err != nil {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				recordMtime(id, info.ModTime())
+			}
+		}
+	}
+	if convEntries, err := os.ReadDir(filepath.Join(ac, "conversations")); err == nil {
+		for _, e := range convEntries {
+			name := e.Name()
+			id := name
+			for _, suf := range []string{".db-wal", ".db-shm", ".db"} {
+				if trimmed, ok := strings.CutSuffix(id, suf); ok {
+					id = trimmed
+					break
+				}
+			}
+			if len(id) != 36 || keep[id] {
+				continue
+			}
+			if _, err := uuid.Parse(id); err != nil {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				recordMtime(id, info.ModTime())
+			}
+		}
+	}
+	orphanCutoff := now.Add(-agyOrphanKeepTTL)
+	for id, mt := range orphanMtime {
+		if mt.Before(orphanCutoff) {
+			forgetAgyConversation(home, id)
+			orphans++
+		}
+	}
+
+	logCutoff := now.Add(-agyLogKeepTTL)
+	ld := logDir(home)
+	if logEntries, err := os.ReadDir(ld); err == nil {
+		for _, e := range logEntries {
+			if !e.Type().IsRegular() {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().Before(logCutoff) {
+				if os.Remove(filepath.Join(ld, e.Name())) == nil {
+					logs++
+				}
+			}
+		}
+	}
+	return orphans, logs
 }

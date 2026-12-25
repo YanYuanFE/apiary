@@ -126,12 +126,19 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 					alertCode = "account_restricted"
 				}
 			}
-			_ = st.SetAccountAlert(rctx, a.ID, alertCode, errEnv.Error.Message)
+			alertMsg := strings.TrimSpace(errEnv.Error.Message)
+			if alertMsg == "" {
+				alertMsg = strings.Join(strings.Fields(string(uBody)), " ")
+				if len(alertMsg) > 512 {
+					alertMsg = alertMsg[:512]
+				}
+			}
+			_ = st.SetAccountAlert(rctx, a.ID, alertCode, alertMsg)
 			if cls == gateway.ForbiddenVerify {
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:verify", verifyRequiredCooldown)
 			} else {
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:restricted", restrictedAccountCooldown)
-				if gateway.IsAccountDisabled(alertCode, errEnv.Error.Message, string(uBody)) {
+				if gateway.IsAccountDisabled(alertCode, alertMsg, string(uBody)) {
 					cooldownTracker.ClearAccount(a.ID)
 					detail, _ := json.Marshal(map[string]string{"reason": alertCode})
 					_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusPaused, "usage_poller", string(detail))
