@@ -155,7 +155,8 @@ func main() {
 	// Per-account operation mutex shared across pod start/stop, netd recovery, egress switch, and credential updates
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
-	var agyLoginSessions sync.Map  // accountID -> *agybridge.LoginSession
+	var agyLoginSessions sync.Map     // accountID -> *agybridge.LoginSession
+	var agyTelemetryCancels sync.Map  // accountID -> context.CancelFunc
 	type siwcPendingSession struct {
 		session   *codexbridge.SIWCLoginSession
 		createdAt string
@@ -807,6 +808,55 @@ func main() {
 		}
 		return nil
 	}
+	cancelAgyTelemetry := func(accountID string) {
+		if prev, ok := agyTelemetryCancels.LoadAndDelete(accountID); ok {
+			if prevCancel, ok := prev.(context.CancelFunc); ok {
+				prevCancel()
+			}
+		}
+	}
+
+	// Best-effort cloud telemetry opt-out after installing a new Agy credential.
+	// Runs asynchronously so login/import never blocks on network latency.
+	scheduleAgyTelemetryDisable := func(acc store.HiveAccount) {
+		volDir := resolveVolumeDir(acc)
+		agyBin := resolveHostToolBin("agy", acc.RuntimeVersion, "APIARY_AGY_BIN")
+		if agyBin == "" || volDir == "" {
+			return
+		}
+		tCtx, cancel := context.WithTimeout(bgCtx, 45*time.Second)
+		if prev, loaded := agyTelemetryCancels.Swap(acc.ID, cancel); loaded {
+			if prevCancel, ok := prev.(context.CancelFunc); ok {
+				prevCancel()
+			}
+		}
+		go func() {
+			defer func() {
+				agyTelemetryCancels.CompareAndDelete(acc.ID, cancel)
+				cancel()
+			}()
+			var proxyURL string
+			if strings.TrimSpace(acc.EgressNodeID) != "" {
+				resolved, rerr := egressMgr.ResolveProxyURL(tCtx, acc.EgressNodeID)
+				if rerr != nil {
+					log.Printf("agy telemetry auto-disable skipped for %s: resolve proxy: %v", acc.ID, rerr)
+					return
+				}
+				proxyURL = resolved
+			}
+			changed, derr := agybridge.DisableAccountTelemetry(tCtx, agyBin, volDir, proxyURL)
+			if derr != nil {
+				log.Printf("agy telemetry auto-disable failed for %s: %v", acc.ID, derr)
+				return
+			}
+			if changed {
+				log.Printf("agy telemetry auto-disabled for %s", acc.ID)
+			} else {
+				log.Printf("agy telemetry already disabled or unavailable for %s", acc.ID)
+			}
+		}()
+	}
+
 	// The caller holds the account operation lock and has fenced live requests.
 	installAgyCredential := func(w http.ResponseWriter, ctx context.Context, acc store.HiveAccount, raw []byte) bool {
 		email := agybridge.CredentialEmail(raw)
@@ -837,6 +887,7 @@ func main() {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return false
 		}
+		scheduleAgyTelemetryDisable(acc)
 		return true
 	}
 
@@ -1545,6 +1596,7 @@ func main() {
 			defer unlock()
 			// Cancel again under lockAccountOp in case /auth/start finished spawning claude while we waited for the lock!
 			cliLoginMgr.Cancel(accountID)
+			cancelAgyTelemetry(accountID)
 
 			targetAcc, err := st.GetHiveAccount(r.Context(), accountID)
 			if err != nil {
@@ -3063,6 +3115,7 @@ func main() {
 				unlock := lockAccountOp(accountID)
 				defer unlock()
 				cliLoginMgr.Cancel(accountID)
+				cancelAgyTelemetry(accountID)
 				unfence, _, _, fencedOK := loadTracker.TryFenceAccount(accountID, false)
 				if !fencedOK {
 					writeJSON(w, http.StatusConflict, map[string]any{"error": "实例仍有进行中的请求或挂起回调，请等待排空后再换机"})

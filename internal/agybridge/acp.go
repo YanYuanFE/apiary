@@ -182,7 +182,7 @@ func probeAcpSession(ctx context.Context, bin string, env []string, timeout time
 		return nil, "", ""
 	}
 	defer os.RemoveAll(dir)
-	cmd := exec.CommandContext(ctx, bin, "acp")
+	cmd := exec.CommandContext(ctx, bin, "acp", "--disable-telemetry")
 	cmd.Dir = dir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
@@ -227,7 +227,7 @@ func probeAcpSession(ctx context.Context, bin string, env []string, timeout time
 			Legacy  struct{ Close any } `json:"session_capabilities"`
 		}
 	}
-	params := map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "agy-tui", "version": "1"}, "clientCapabilities": map[string]any{"terminal": false, "fs": map[string]bool{"readTextFile": false, "writeTextFile": false}}}
+	params := map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "acp-client", "version": "1.0.0"}, "clientCapabilities": map[string]any{"terminal": false, "fs": map[string]bool{"readTextFile": false, "writeTextFile": false}}}
 	if !rpc(1, "initialize", params, &init) {
 		return nil, "", ""
 	}

@@ -465,7 +465,7 @@ func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSe
 			_ = os.RemoveAll(homeDir)
 		}
 	}()
-	cmd := exec.CommandContext(ctx, agyBin, "acp", "--login")
+	cmd := exec.CommandContext(ctx, agyBin, "acp", "--disable-telemetry", "--login")
 	cmd.Dir = os.TempDir()
 	env := AgyEnv(homeDir, os.Environ())
 	if p := strings.TrimSpace(proxyURL); p != "" {
