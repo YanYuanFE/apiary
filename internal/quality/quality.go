@@ -1,10 +1,13 @@
-// Package quality provides passive Codex model-mismatch observation and a
-// lightweight 3-check manual single-turn probe.
+// Package quality provides a lightweight 2-probe manual Codex degradation check
+// (text top_p + input_audio WAV), modeled after codex-probe.
 package quality
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,23 +15,26 @@ import (
 	"math"
 	"net/http"
 	"regexp"
-	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-const checkTimeout = 90 * time.Second
+const (
+	checkTimeout    = 45 * time.Second
+	topPEpsilon     = 1e-9
+	maxReplyPreview = 160
+	maxErrorPreview = 240
+	maxSSELineBytes = 2 << 20
+)
 
-// Observation records a passive requested-vs-actual model check from live traffic.
-type Observation struct {
-	Requested string    `json:"requested"`
-	Actual    string    `json:"actual"`
-	Source    string    `json:"source"`
-	Mismatch  bool      `json:"mismatch"`
-	At        time.Time `json:"at"`
-}
+const (
+	VerdictOK       = "ok"
+	VerdictDegraded = "degraded"
+	VerdictError    = "error"
+)
 
 // Profile selects the target Codex model and reasoning effort for a manual probe.
 type Profile struct {
@@ -53,18 +59,30 @@ func (p Profile) Valid() bool {
 }
 
 type Check struct {
-	ID           string `json:"id"`
-	Domain       string `json:"domain"`
-	Passed       bool   `json:"passed"`
-	Status       string `json:"status"`
-	ElapsedMs    int64  `json:"elapsed_ms"`
-	InputTokens  int64  `json:"input_tokens"`
-	OutputTokens int64  `json:"output_tokens"`
+	ID           string   `json:"id"`
+	Domain       string   `json:"domain"`
+	Passed       bool     `json:"passed"`
+	Status       string   `json:"status"`
+	HTTPStatus   int      `json:"http_status,omitempty"`
+	TopP         *float64 `json:"top_p,omitempty"`
+	Temperature  *float64 `json:"temperature,omitempty"`
+	ServiceTier  string   `json:"service_tier,omitempty"`
+	Reply        string   `json:"reply,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	ElapsedMs    int64    `json:"elapsed_ms"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
 }
 
 type Result struct {
 	Model        string    `json:"model"`
 	Effort       string    `json:"effort"`
+	Verdict      string    `json:"verdict,omitempty"`
+	Summary      string    `json:"summary,omitempty"`
+	TopPStatus   string    `json:"top_p_status,omitempty"`
+	AudioStatus  string    `json:"audio_status,omitempty"`
+	TextTopP     *float64  `json:"text_top_p,omitempty"`
+	AudioTopP    *float64  `json:"audio_top_p,omitempty"`
 	Passed       int       `json:"passed"`
 	Total        int       `json:"total"`
 	Score        *float64  `json:"score,omitempty"`
@@ -82,85 +100,60 @@ type State struct {
 }
 
 type Summary struct {
-	LastRun    *Result      `json:"last_run,omitempty"`
-	Observed   int          `json:"observed"`
-	Mismatches int          `json:"mismatches"`
-	Last       *Observation `json:"last,omitempty"`
-	Mismatch   *Observation `json:"mismatch,omitempty"`
+	LastRun *Result `json:"last_run,omitempty"`
 }
 
-type probeCase struct {
-	id     string
-	domain string
-	prompt string
-	grade  func(raw string) bool
+func TotalChecks() int { return 2 }
+
+var (
+	testWAVOnce sync.Once
+	testWAVB64  string
+)
+
+// makeTestWAV generates a 0.5s 16kHz 16-bit mono PCM WAV (440Hz -> 880Hz dual tone
+// with linear fade in/out), matching codex-probe's built-in audio probe payload.
+func makeTestWAV() []byte {
+	const (
+		sampleRate = 16000
+		nSamples   = sampleRate / 2 // 0.5s = 8000 samples
+		half       = nSamples / 2
+		dataSize   = nSamples * 2
+	)
+	var buf bytes.Buffer
+	buf.Grow(44 + dataSize)
+
+	// RIFF / WAVE header (44 bytes).
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16)) // PCM subchunk size
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))  // PCM format
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))  // mono
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*2)) // byte rate
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))            // block align
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))           // bits per sample
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
+
+	for i := range nSamples {
+		freq := 440.0
+		if i >= half {
+			freq = 880.0
+		}
+		env := math.Min(1.0, math.Min(float64(i)/400.0, float64(nSamples-1-i)/400.0))
+		val := int16(14000.0 * env * math.Sin(2.0*math.Pi*freq*float64(i)/float64(sampleRate)))
+		_ = binary.Write(&buf, binary.LittleEndian, val)
+	}
+	return buf.Bytes()
 }
 
-var probeCases = []probeCase{
-	{
-		id:     "reasoning_schedule",
-		domain: "reasoning",
-		prompt: `Solve this scheduling puzzle. Four jobs A, B, C, D run in positions 1 to 4 (each position used once). Rules: (1) B runs immediately after A. (2) D cannot be position 1 or 4. (3) C runs before A. Compute total_cost = 10*pos(A) + 20*pos(B) + 30*pos(C) + 40*pos(D). Return ONLY a JSON object with keys "order" (array of 4 strings) and "total_cost" (integer), no extra text.`,
-		grade: func(raw string) bool {
-			var ans struct {
-				Order     []string `json:"order"`
-				TotalCost *int     `json:"total_cost"`
-			}
-			if !decodeJSONObject(raw, &ans) || ans.TotalCost == nil {
-				return false
-			}
-			return slices.Equal(ans.Order, []string{"C", "D", "A", "B"}) && *ans.TotalCost == 220
-		},
-	},
-	{
-		id:     "code_trace",
-		domain: "code",
-		prompt: `Trace this pseudocode starting from x = 7, y = 3, acc = 0. For i from 1 to 6 inclusive: if (x + i) % 3 == 0 then x = x + 4; acc = acc + x; else if i % 2 == 0 then y = y * 2 - 1; acc = acc + y; else x = x - 1; acc = acc + (x ^ y) where ^ is bitwise XOR. Return ONLY a JSON object with integer keys "x", "y", "acc", no extra text.`,
-		grade: func(raw string) bool {
-			var ans struct {
-				X   *int `json:"x"`
-				Y   *int `json:"y"`
-				Acc *int `json:"acc"`
-			}
-			if !decodeJSONObject(raw, &ans) || ans.X == nil || ans.Y == nil || ans.Acc == nil {
-				return false
-			}
-			return *ans.X == 14 && *ans.Y == 17 && *ans.Acc == 60
-		},
-	},
-	{
-		id:     "instruction_format",
-		domain: "instruction",
-		prompt: `Given tokens ["k7", "a12", "m3", "b9", "z12", "c4"]: (1) Keep only tokens whose numeric suffix is >= 4. (2) Sort kept tokens by numeric suffix descending, breaking ties by letter ascending. (3) Uppercase each letter and join with "-" as "joined". (4) Compute "sum" as the integer sum of the numeric suffixes of the kept tokens. Return ONLY a JSON object with keys "joined" (string) and "sum" (integer), no extra text.`,
-		grade: func(raw string) bool {
-			var ans struct {
-				Joined string `json:"joined"`
-				Sum    *int   `json:"sum"`
-			}
-			if !decodeJSONObject(raw, &ans) || ans.Sum == nil {
-				return false
-			}
-			return ans.Joined == "A12-Z12-B9-K7-C4" && *ans.Sum == 44
-		},
-	},
-}
-
-func TotalChecks() int { return len(probeCases) }
-
-func decodeJSONObject(raw string, dst any) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return false
-	}
-	if json.Unmarshal([]byte(s), dst) == nil {
-		return true
-	}
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
-		return false
-	}
-	return json.Unmarshal([]byte(s[start:end+1]), dst) == nil
+func testWAVBase64() string {
+	testWAVOnce.Do(func() {
+		testWAVB64 = base64.StdEncoding.EncodeToString(makeTestWAV())
+	})
+	return testWAVB64
 }
 
 type Runner struct {
@@ -170,14 +163,39 @@ type Runner struct {
 	OnQuota       func(context.Context, string) error
 }
 
-type workerResponse struct {
-	Output []map[string]any `json:"output"`
-	Status string           `json:"status"`
-	Error  any              `json:"error"`
-	Usage  struct {
+type responseObject struct {
+	Output            []map[string]any `json:"output"`
+	Status            string           `json:"status"`
+	TopP              *float64         `json:"top_p"`
+	Temperature       *float64         `json:"temperature"`
+	ServiceTier       string           `json:"service_tier"`
+	Error             json.RawMessage  `json:"error"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Usage struct {
 		Input  int64 `json:"input_tokens"`
 		Output int64 `json:"output_tokens"`
 	} `json:"usage"`
+}
+
+type sseEvent struct {
+	Type     string          `json:"type"`
+	Delta    string          `json:"delta"`
+	Response *responseObject `json:"response"`
+	Error    json.RawMessage `json:"error"`
+}
+
+type probeResponse struct {
+	httpStatus  int
+	topP        *float64
+	temperature *float64
+	serviceTier string
+	reply       string
+	inTok       int64
+	outTok      int64
+	errCode     string
+	errDetail   string
 }
 
 func extractReplyText(items []map[string]any) string {
@@ -201,42 +219,268 @@ func extractReplyText(items []map[string]any) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (r Runner) ask(ctx context.Context, p Profile, prompt string) (string, int64, int64, error) {
+func unwrapErrorValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if msg, _ := x["message"].(string); strings.TrimSpace(msg) != "" {
+			return strings.TrimSpace(msg)
+		}
+		if detail, ok := x["detail"]; ok {
+			if s := unwrapErrorValue(detail); s != "" {
+				return s
+			}
+		}
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+	default:
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+	}
+	return ""
+}
+
+func extractErrorDetail(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var env map[string]any
+	if json.Unmarshal(raw, &env) == nil {
+		for _, key := range []string{"error", "detail", "message"} {
+			if v, ok := env[key]; ok {
+				if s := unwrapErrorValue(v); s != "" {
+					return truncateRunes(s, maxErrorPreview)
+				}
+			}
+		}
+	}
+	return truncateRunes(trimmed, maxErrorPreview)
+}
+
+func hasJSONError(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null"
+}
+
+func truncateRunes(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	return string(r[:maxLen-1]) + "…"
+}
+
+func isNormalTopP(v *float64) bool {
+	return v != nil && math.Abs(*v-1.0) < topPEpsilon
+}
+
+func formatTopPValue(v *float64) string {
+	if v == nil {
+		return "N/A"
+	}
+	return fmt.Sprintf("%g", *v)
+}
+
+func formatIncompleteDetail(r *responseObject) string {
+	if r == nil {
+		return "status=incomplete"
+	}
+	status := r.Status
+	if status == "" {
+		status = "incomplete"
+	}
+	if r.IncompleteDetails != nil && strings.TrimSpace(r.IncompleteDetails.Reason) != "" {
+		return fmt.Sprintf("status=%s (%s)", status, strings.TrimSpace(r.IncompleteDetails.Reason))
+	}
+	return "status=" + status
+}
+
+func (r Runner) parseSSEResponse(ctx context.Context, body io.Reader) probeResponse {
+	res := probeResponse{httpStatus: http.StatusOK}
+	var (
+		topPCreated   *float64
+		topPCompleted *float64
+		textChunks    strings.Builder
+		completedOut  []map[string]any
+		sawCompleted  bool
+	)
+
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if strings.HasPrefix(line, ": apiary-quota ") {
+			if rawQuota := strings.TrimSpace(strings.TrimPrefix(line, ": apiary-quota ")); rawQuota != "" && r.OnQuota != nil {
+				_ = r.OnQuota(ctx, rawQuota)
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if dataStr == "" || dataStr == "[DONE]" {
+			continue
+		}
+		var ev sseEvent
+		if json.Unmarshal([]byte(dataStr), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "response.output_text.delta":
+			textChunks.WriteString(ev.Delta)
+		case "response.created":
+			if ev.Response != nil {
+				if ev.Response.TopP != nil {
+					topPCreated = ev.Response.TopP
+				}
+				if ev.Response.Temperature != nil {
+					res.temperature = ev.Response.Temperature
+				}
+				if ev.Response.ServiceTier != "" {
+					res.serviceTier = ev.Response.ServiceTier
+				}
+			}
+		case "response.completed", "response.done":
+			sawCompleted = true
+			if ev.Response != nil {
+				if ev.Response.TopP != nil {
+					topPCompleted = ev.Response.TopP
+				}
+				if ev.Response.Temperature != nil {
+					res.temperature = ev.Response.Temperature
+				}
+				if ev.Response.ServiceTier != "" {
+					res.serviceTier = ev.Response.ServiceTier
+				}
+				res.inTok = ev.Response.Usage.Input
+				res.outTok = ev.Response.Usage.Output
+				completedOut = ev.Response.Output
+				if hasJSONError(ev.Response.Error) {
+					res.errCode = "stream_error"
+					res.errDetail = extractErrorDetail(ev.Response.Error)
+				} else if ev.Response.Status != "" && ev.Response.Status != "completed" {
+					res.errCode = "invalid_response"
+					res.errDetail = formatIncompleteDetail(ev.Response)
+				}
+			}
+		case "response.incomplete":
+			if ev.Response != nil {
+				if ev.Response.TopP != nil {
+					topPCompleted = ev.Response.TopP
+				}
+				res.inTok = ev.Response.Usage.Input
+				res.outTok = ev.Response.Usage.Output
+			}
+			res.errCode = "invalid_response"
+			res.errDetail = formatIncompleteDetail(ev.Response)
+		case "error", "response.failed":
+			if ev.Response != nil && ev.Response.TopP != nil {
+				topPCompleted = ev.Response.TopP
+			}
+			res.errCode = "stream_error"
+			switch {
+			case hasJSONError(ev.Error):
+				res.errDetail = extractErrorDetail(ev.Error)
+			case ev.Response != nil && hasJSONError(ev.Response.Error):
+				res.errDetail = extractErrorDetail(ev.Response.Error)
+			default:
+				res.errDetail = extractErrorDetail([]byte(dataStr))
+			}
+		}
+	}
+
+	if topPCompleted != nil {
+		res.topP = topPCompleted
+	} else {
+		res.topP = topPCreated
+	}
+
+	if err := sc.Err(); err != nil && res.errCode == "" {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			res.errCode = "timeout"
+			res.errDetail = "request timed out"
+		} else if ctx.Err() != nil {
+			res.errCode = ctx.Err().Error()
+			res.errDetail = ctx.Err().Error()
+		} else {
+			res.errCode = "invalid_response"
+			res.errDetail = truncateRunes(err.Error(), maxErrorPreview)
+		}
+		return res
+	}
+
+	if res.errCode != "" {
+		return res
+	}
+	if !sawCompleted {
+		res.errCode = "invalid_response"
+		res.errDetail = "stream ended without response.completed"
+		return res
+	}
+	reply := strings.TrimSpace(textChunks.String())
+	if reply == "" {
+		reply = extractReplyText(completedOut)
+	}
+	if reply == "" && res.outTok == 0 {
+		res.errCode = "empty_response"
+		return res
+	}
+	res.reply = truncateRunes(reply, maxReplyPreview)
+	return res
+}
+
+func (r Runner) send(ctx context.Context, p Profile, instructions string, content []map[string]any) probeResponse {
 	if r.BeforeRequest != nil {
 		if err := r.BeforeRequest(ctx); err != nil {
-			return "", 0, 0, err
+			return probeResponse{errCode: err.Error(), errDetail: err.Error()}
 		}
 	}
 	key := uuid.NewString()
 	body, err := json.Marshal(map[string]any{
-		"stream":           false,
-		"store":            false,
-		"model":            p.Model,
-		"reasoning":        map[string]any{"effort": p.Effort},
-		"instructions":     "Answer concisely and return strictly valid JSON as requested.",
-		"input":            []map[string]any{{"role": "user", "content": prompt}},
+		"stream":       true,
+		"store":        false,
+		"model":        p.Model,
+		"reasoning":    map[string]any{"effort": p.Effort},
+		"instructions": instructions,
+		"input": []map[string]any{
+			{
+				"type":    "message",
+				"role":    "user",
+				"content": content,
+			},
+		},
 		"prompt_cache_key": key,
 	})
 	if err != nil {
-		return "", 0, 0, errors.New("invalid_request")
+		return probeResponse{errCode: "invalid_request"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://worker/v1/responses", bytes.NewReader(body))
 	if err != nil {
-		return "", 0, 0, errors.New("invalid_request")
+		return probeResponse{errCode: "invalid_request"}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("X-Apiary-Gateway-Key-Id", "quality-"+key)
 	req.Header.Set("X-Apiary-History", "gateway")
+	req.Header.Set("X-Apiary-Raw-Probe", "1")
 
 	resp, err := r.Client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return "", 0, 0, errors.New("timeout")
+			return probeResponse{errCode: "timeout", errDetail: "request timed out"}
 		}
 		if ctx.Err() != nil {
-			return "", 0, 0, ctx.Err()
+			return probeResponse{errCode: ctx.Err().Error(), errDetail: ctx.Err().Error()}
 		}
-		return "", 0, 0, errors.New("worker_unreachable")
+		return probeResponse{errCode: "worker_unreachable", errDetail: truncateRunes(err.Error(), maxErrorPreview)}
 	}
 	defer resp.Body.Close()
 
@@ -244,73 +488,208 @@ func (r Runner) ask(ctx context.Context, p Profile, prompt string) (string, int6
 		_ = r.OnQuota(ctx, rawQuota)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, 0, fmt.Errorf("http_%d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		return probeResponse{
+			httpStatus: resp.StatusCode,
+			errCode:    fmt.Sprintf("http_%d", resp.StatusCode),
+			errDetail:  extractErrorDetail(raw),
+		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
-	var out workerResponse
-	if err != nil || len(raw) > 2<<20 || json.Unmarshal(raw, &out) != nil || out.Error != nil || out.Status != "completed" {
-		return "", 0, 0, errors.New("invalid_response")
-	}
-	text := extractReplyText(out.Output)
-	if text == "" && out.Usage.Output == 0 {
-		return "", out.Usage.Input, out.Usage.Output, errors.New("empty_response")
-	}
-	return text, out.Usage.Input, out.Usage.Output, nil
+	return r.parseSSEResponse(ctx, resp.Body)
 }
 
 func (r Runner) Execute(ctx context.Context, p Profile) Result {
 	res := Result{
 		Model:  p.Model,
 		Effort: p.Effort,
-		Total:  len(probeCases),
-		Checks: make([]Check, 0, len(probeCases)),
+		Total:  TotalChecks(),
+		Checks: make([]Check, 0, TotalChecks()),
 	}
 	if !p.Valid() {
+		res.Verdict = VerdictError
 		res.Error = "invalid_profile"
 		res.Finished = time.Now().UTC()
 		return res
 	}
 	totalStart := time.Now()
-	for i, tc := range probeCases {
-		if r.Progress != nil {
-			r.Progress(i, len(probeCases))
-		}
-		start := time.Now()
-		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
-		reply, inTok, outTok, err := r.ask(cctx, p, tc.prompt)
-		cancel()
 
-		chk := Check{
-			ID:           tc.id,
-			Domain:       tc.domain,
-			ElapsedMs:    time.Since(start).Milliseconds(),
-			InputTokens:  inTok,
-			OutputTokens: outTok,
-		}
-		res.InputTokens += inTok
-		res.OutputTokens += outTok
-		if err != nil {
-			chk.Status = err.Error()
-			res.Checks = append(res.Checks, chk)
-			res.Error = chk.Status
-			res.ElapsedMs = time.Since(totalStart).Milliseconds()
-			res.Finished = time.Now().UTC()
-			return res
-		}
-		if tc.grade(reply) {
-			chk.Passed = true
-			chk.Status = "pass"
+	// Probe 1: minimal text request to inspect response.top_p.
+	if r.Progress != nil {
+		r.Progress(0, TotalChecks())
+	}
+	textStart := time.Now()
+	tctx, tcancel := context.WithTimeout(ctx, checkTimeout)
+	textResp := r.send(tctx, p, "Reply with OK.", []map[string]any{
+		{"type": "input_text", "text": "hi"},
+	})
+	tcancel()
+
+	textChk := Check{
+		ID:           "text",
+		Domain:       "text",
+		HTTPStatus:   textResp.httpStatus,
+		TopP:         textResp.topP,
+		Temperature:  textResp.temperature,
+		ServiceTier:  textResp.serviceTier,
+		Reply:        textResp.reply,
+		Error:        textResp.errDetail,
+		ElapsedMs:    time.Since(textStart).Milliseconds(),
+		InputTokens:  textResp.inTok,
+		OutputTokens: textResp.outTok,
+	}
+	res.InputTokens += textResp.inTok
+	res.OutputTokens += textResp.outTok
+	res.TextTopP = textResp.topP
+	switch {
+	case textResp.errCode != "":
+		textChk.Status = textResp.errCode
+	case isNormalTopP(textResp.topP):
+		textChk.Passed = true
+		textChk.Status = "pass"
+		res.Passed++
+	case textResp.topP != nil:
+		textChk.Status = VerdictDegraded
+	default:
+		textChk.Status = "missing_top_p"
+	}
+	res.Checks = append(res.Checks, textChk)
+
+	// If even the minimal text probe failed (400 unsupported model, 401/403/429,
+	// 5xx, timeout, etc.), stop immediately so we never mistake a model/account
+	// rejection on Probe 2 for audio degradation or emit a contradictory "ok".
+	if textResp.errCode != "" {
+		res.Verdict = VerdictError
+		res.TopPStatus = VerdictError
+		res.AudioStatus = VerdictError
+		res.Error = textResp.errCode
+		res.Summary = "检测异常（文本探针未完成）"
+		res.ElapsedMs = time.Since(totalStart).Milliseconds()
+		res.Finished = time.Now().UTC()
+		return res
+	}
+
+	// Probe 2: 0.5s builtin WAV via input_audio base64.
+	if r.Progress != nil {
+		r.Progress(1, TotalChecks())
+	}
+	audioStart := time.Now()
+	actx, acancel := context.WithTimeout(ctx, checkTimeout)
+	audioResp := r.send(actx, p, "Briefly describe what you hear in the audio in under 12 words.", []map[string]any{
+		{"type": "input_text", "text": "What is in this audio?"},
+		{"type": "input_audio", "audio_url": "data:audio/wav;base64," + testWAVBase64()},
+	})
+	acancel()
+
+	audioChk := Check{
+		ID:           "audio",
+		Domain:       "audio",
+		HTTPStatus:   audioResp.httpStatus,
+		TopP:         audioResp.topP,
+		Temperature:  audioResp.temperature,
+		ServiceTier:  audioResp.serviceTier,
+		Reply:        audioResp.reply,
+		Error:        audioResp.errDetail,
+		ElapsedMs:    time.Since(audioStart).Milliseconds(),
+		InputTokens:  audioResp.inTok,
+		OutputTokens: audioResp.outTok,
+	}
+	res.InputTokens += audioResp.inTok
+	res.OutputTokens += audioResp.outTok
+	res.AudioTopP = audioResp.topP
+
+	lowerAudioErr := strings.ToLower(audioResp.errDetail)
+	audioRejected := audioResp.httpStatus == http.StatusBadRequest ||
+		audioResp.httpStatus == http.StatusUnsupportedMediaType ||
+		audioResp.httpStatus == http.StatusUnprocessableEntity ||
+		(audioResp.errCode == "stream_error" && (strings.Contains(lowerAudioErr, "audio") || strings.Contains(lowerAudioErr, "unsupported_content_type"))) ||
+		(audioResp.errCode != "" && strings.Contains(lowerAudioErr, "audio"))
+
+	switch {
+	case audioResp.errCode == "" && audioResp.reply != "":
+		res.AudioStatus = VerdictOK
+		if audioResp.topP == nil || isNormalTopP(audioResp.topP) {
+			audioChk.Passed = true
+			audioChk.Status = "pass"
 			res.Passed++
 		} else {
-			chk.Status = "fail"
+			audioChk.Status = VerdictDegraded
 		}
-		res.Checks = append(res.Checks, chk)
+	case audioRejected:
+		res.AudioStatus = VerdictDegraded
+		audioChk.Status = VerdictDegraded
+	default:
+		res.AudioStatus = VerdictError
+		if audioResp.errCode != "" {
+			audioChk.Status = audioResp.errCode
+		} else {
+			audioChk.Status = "empty_response"
+		}
 	}
+	res.Checks = append(res.Checks, audioChk)
+
 	if r.Progress != nil {
-		r.Progress(len(probeCases), len(probeCases))
+		r.Progress(TotalChecks(), TotalChecks())
 	}
-	score := math.Round(1000*float64(res.Passed)/float64(len(probeCases))) / 10
-	res.Score = &score
+
+	// Evaluate top_p across both probes (matching codex-probe's evaluate()).
+	var topPValues []float64
+	if textResp.topP != nil {
+		topPValues = append(topPValues, *textResp.topP)
+	}
+	if audioResp.topP != nil {
+		topPValues = append(topPValues, *audioResp.topP)
+	}
+	switch {
+	case len(topPValues) == 0:
+		res.TopPStatus = VerdictError
+	default:
+		allOne := true
+		for _, v := range topPValues {
+			if math.Abs(v-1.0) >= topPEpsilon {
+				allOne = false
+				break
+			}
+		}
+		if allOne {
+			res.TopPStatus = VerdictOK
+		} else {
+			res.TopPStatus = VerdictDegraded
+		}
+	}
+
+	switch {
+	case res.TopPStatus == VerdictOK && res.AudioStatus == VerdictOK:
+		res.Verdict = VerdictOK
+		res.Summary = "正常（top_p=1.0 且音频输入受支持）"
+		score := 100.0
+		res.Score = &score
+	case res.TopPStatus == VerdictDegraded || res.AudioStatus == VerdictDegraded:
+		res.Verdict = VerdictDegraded
+		var reasons []string
+		if res.TopPStatus == VerdictDegraded {
+			reasons = append(reasons, fmt.Sprintf("top_p 偏离 1.0 (%s / %s)", formatTopPValue(res.TextTopP), formatTopPValue(res.AudioTopP)))
+		}
+		if res.AudioStatus == VerdictDegraded {
+			reasons = append(reasons, "音频输入被拒绝或失效")
+		}
+		res.Summary = "疑似降智：" + strings.Join(reasons, "；")
+		score := math.Round(1000*float64(res.Passed)/float64(TotalChecks())) / 10
+		res.Score = &score
+	default:
+		res.Verdict = VerdictError
+		res.Summary = "检测异常（请求未完整成功）"
+		switch {
+		case audioResp.errCode != "":
+			res.Error = audioResp.errCode
+		case res.TopPStatus == VerdictError:
+			res.Error = "missing_top_p"
+		case res.AudioStatus == VerdictError:
+			res.Error = "empty_response"
+		default:
+			res.Error = "invalid_response"
+		}
+	}
+
 	res.ElapsedMs = time.Since(totalStart).Milliseconds()
 	res.Finished = time.Now().UTC()
 	return res

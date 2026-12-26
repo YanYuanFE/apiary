@@ -102,7 +102,6 @@ func collectTerminal(ctx context.Context, body io.Reader, w http.ResponseWriter,
 	var terminal responseEvent
 	var progress responseProgress
 	readResponseEvents(ctx, body, &provider.ResponseTail{}, func(e responseEvent) bool {
-		e.observeModel(prepared)
 		e.restoreToolNames(prepared)
 		progress.observe(e)
 		if e.Type == "codex.rate_limits" {

@@ -208,11 +208,11 @@ func (q *qualityService) run(ctx context.Context, j *qualityJob) {
 	var res quality.Result
 	switch {
 	case !a.CanProbe(j.Model):
-		res = quality.Result{Model: j.Model, Effort: j.Effort, Total: quality.TotalChecks(), Error: "not_ready", Finished: time.Now().UTC()}
+		res = quality.Result{Model: j.Model, Effort: j.Effort, Verdict: quality.VerdictError, Total: quality.TotalChecks(), Error: "not_ready", Finished: time.Now().UTC()}
 	default:
 		release, ok := q.load.TryAcquireInGroup(a.GroupID, id, a.MaxActiveConcurrency, false)
 		if !ok {
-			res = quality.Result{Model: j.Model, Effort: j.Effort, Total: quality.TotalChecks(), Error: "busy", Finished: time.Now().UTC()}
+			res = quality.Result{Model: j.Model, Effort: j.Effort, Verdict: quality.VerdictError, Total: quality.TotalChecks(), Error: "busy", Finished: time.Now().UTC()}
 			break
 		}
 		defer release()
@@ -224,6 +224,8 @@ func (q *qualityService) run(ctx context.Context, j *qualityJob) {
 		return
 	}
 	if ctx.Err() != nil {
+		res.Verdict = quality.VerdictError
+		res.Summary = ""
 		res.Score = nil
 		res.Error = "timeout"
 		res.Finished = time.Now().UTC()
@@ -239,14 +241,14 @@ func (q *qualityService) run(ctx context.Context, j *qualityJob) {
 func (q *qualityService) probe(ctx context.Context, a *store.HiveAccount, p quality.Profile) quality.Result {
 	sock, started, err := q.start(ctx, a.ID)
 	if err != nil {
-		return quality.Result{Model: p.Model, Effort: p.Effort, Total: quality.TotalChecks(), Error: "worker_start", Finished: time.Now().UTC()}
+		return quality.Result{Model: p.Model, Effort: p.Effort, Verdict: quality.VerdictError, Total: quality.TotalChecks(), Error: "worker_start", Finished: time.Now().UTC()}
 	}
 	if started {
 		defer q.stop(ctx, a.ID)
 	}
 	client, err := waitForWorkerUnixClient(ctx, sock, 2*time.Minute)
 	if err != nil {
-		return quality.Result{Model: p.Model, Effort: p.Effort, Total: quality.TotalChecks(), Error: "worker_unreachable", Finished: time.Now().UTC()}
+		return quality.Result{Model: p.Model, Effort: p.Effort, Verdict: quality.VerdictError, Total: quality.TotalChecks(), Error: "worker_unreachable", Finished: time.Now().UTC()}
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return quality.Runner{
@@ -351,7 +353,7 @@ func (q *qualityService) handle(w http.ResponseWriter, r *http.Request) {
 	case "run":
 		effort := strings.TrimSpace(req.Effort)
 		if effort == "" {
-			effort = "medium"
+			effort = "low"
 		}
 		p := quality.Profile{Model: strings.TrimSpace(req.Model), Effort: effort}
 		if !p.Valid() || req.All == (len(req.Accounts) > 0) {

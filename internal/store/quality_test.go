@@ -36,25 +36,20 @@ func TestStoreQualityLifecycle(t *testing.T) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := st.ObserveModel(ctx, acc.ID, quality.Observation{
-		Requested: "gpt-6.3-astra", Actual: "gpt-6.3-astra", Source: "response.completed", At: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.ObserveModel(ctx, acc.ID, quality.Observation{
-		Requested: "gpt-6.3-astra", Actual: "gpt-5-mini", Source: "response.completed", Mismatch: true, At: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	score := 100.0
+	topP := 1.0
 	if err := st.SaveQualityResult(ctx, acc.ID, &quality.Result{
-		Model:    "gpt-6.3-astra",
-		Effort:   "medium",
-		Passed:   3,
-		Total:    3,
-		Score:    &score,
-		Finished: now,
+		Model:       "gpt-6.3-astra",
+		Effort:      "low",
+		Verdict:     quality.VerdictOK,
+		TopPStatus:  quality.VerdictOK,
+		AudioStatus: quality.VerdictOK,
+		TextTopP:    &topP,
+		AudioTopP:   &topP,
+		Passed:      2,
+		Total:       2,
+		Score:       &score,
+		Finished:    now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -64,10 +59,7 @@ func TestStoreQualityLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := sums[acc.ID]
-	if got.Observed != 2 || got.Mismatches != 1 || got.Mismatch == nil || got.Mismatch.Actual != "gpt-5-mini" {
-		t.Fatalf("unexpected observation summary: %+v", got)
-	}
-	if got.LastRun == nil || got.LastRun.Score == nil || *got.LastRun.Score != 100 || got.LastRun.Passed != 3 {
+	if got.LastRun == nil || got.LastRun.Verdict != quality.VerdictOK || got.LastRun.Score == nil || *got.LastRun.Score != 100 || got.LastRun.Passed != 2 {
 		t.Fatalf("unexpected last run summary: %+v", got.LastRun)
 	}
 
@@ -76,7 +68,7 @@ func TestStoreQualityLifecycle(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	sums, _ = st.QualitySummaries(ctx)
-	if sums[acc.ID].Observed != 2 {
+	if sums[acc.ID].LastRun == nil || sums[acc.ID].LastRun.Verdict != quality.VerdictOK {
 		t.Fatalf("expected rollback to preserve quality row, got %+v", sums[acc.ID])
 	}
 

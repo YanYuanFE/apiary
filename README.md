@@ -82,7 +82,7 @@ Chat 请求按 `reasoning_effort`、`reasoning.effort`、`output_config.effort` 
 
 ## Codex 账号质量
 
-在「已接入订阅」打开「Codex 质量」，可按需对 Codex 账号发起轻量 3 题单轮手动快测，并查看真实流量的被动模型一致性观测。检测不跑后台自动巡检，也不自动停调账号，详见[极简探针说明](./docs/codex-quality.md)。
+在「已接入订阅」打开「Codex 质量」，可按需对 Codex 账号发起 2 项轻量降智探针（文本 `top_p` + 音频 Base64 输入）。检测不跑后台自动巡检，也不自动停调账号，详见[降智探针说明](./docs/codex-quality.md)。
 
 ## 设计文档
 

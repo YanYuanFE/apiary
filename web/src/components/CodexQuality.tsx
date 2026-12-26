@@ -36,18 +36,17 @@ type ModelOption = {
   efforts?: string[];
 };
 
-type Observation = {
-  requested: string;
-  actual: string;
-  source: string;
-  at: string;
-};
-
 type Check = {
   id: string;
   domain: string;
   passed: boolean;
   status: string;
+  http_status?: number;
+  top_p?: number;
+  temperature?: number;
+  service_tier?: string;
+  reply?: string;
+  error?: string;
   elapsed_ms: number;
   input_tokens: number;
   output_tokens: number;
@@ -56,6 +55,12 @@ type Check = {
 type RunResult = {
   model: string;
   effort: string;
+  verdict?: "ok" | "degraded" | "error";
+  summary?: string;
+  top_p_status?: "ok" | "degraded" | "error";
+  audio_status?: "ok" | "degraded" | "error";
+  text_top_p?: number;
+  audio_top_p?: number;
   passed: number;
   total: number;
   score?: number;
@@ -69,10 +74,6 @@ type RunResult = {
 
 type Summary = {
   last_run?: RunResult;
-  observed: number;
-  mismatches: number;
-  last?: Observation;
-  mismatch?: Observation;
 };
 
 type Job = {
@@ -90,6 +91,8 @@ type Snapshot = {
 };
 
 const domainLabels: Record<string, string> = {
+  text: "文本",
+  audio: "音频",
   reasoning: "推理",
   code: "代码",
   instruction: "指令",
@@ -103,6 +106,9 @@ const errorLabels: Record<string, string> = {
   worker_unreachable: "Worker 不可达",
   empty_response: "空响应",
   invalid_response: "响应异常",
+  stream_error: "流响应异常",
+  missing_top_p: "缺少 top_p",
+  degraded: "疑似降智",
   account_changed: "账号状态变更",
 };
 
@@ -129,6 +135,37 @@ const fmtErr = (code?: string) => {
   if (errorLabels[code]) return errorLabels[code];
   if (code.startsWith("http_")) return `HTTP ${code.slice(5)}`;
   return code;
+};
+
+const fmtTopP = (v?: number) => (v == null ? "N/A" : String(v));
+
+const formatCheckSummary = (c: Check) => {
+  const name = domainLabels[c.domain] || c.domain;
+  if (c.domain === "text") {
+    if (c.passed) {
+      return `${name}: top_p=${fmtTopP(c.top_p)} ✓`;
+    }
+    if (c.status === "degraded") {
+      return `${name}: top_p=${fmtTopP(c.top_p)} (偏离)`;
+    }
+    return `${name}: ${fmtErr(c.status)}`;
+  }
+  if (c.domain === "audio") {
+    if (c.passed) {
+      return `${name}: 支持${c.top_p != null ? ` (top_p=${fmtTopP(c.top_p)})` : ""} ✓`;
+    }
+    if (c.status === "degraded") {
+      if (c.http_status && c.http_status !== 200) {
+        return `${name}: 被拒 (HTTP ${c.http_status})`;
+      }
+      if (c.top_p != null && Math.abs(c.top_p - 1.0) >= 1e-9) {
+        return `${name}: top_p=${fmtTopP(c.top_p)} (偏离)`;
+      }
+      return `${name}: 被拒或失效`;
+    }
+    return `${name}: ${fmtErr(c.status)}`;
+  }
+  return `${name}: ${c.passed ? "✓" : fmtErr(c.status)}`;
 };
 
 const accountName = (a?: Account, fallback = "") =>
@@ -208,17 +245,21 @@ export function useCodexQuality(
       const sum = data?.accounts?.[id];
       const job = data?.jobs?.[id];
       const run = sum?.last_run;
-      const hasMismatch = (sum?.mismatches ?? 0) > 0;
       let label = "质量 · 未测";
       let variant: "success" | "warning" | "danger" | "neutral" = "neutral";
+      let showAlert = false;
       if (job) {
-        label = `检测中 ${job.done}/${job.total || 3}`;
+        label = `检测中 ${job.done}/${job.total || 2}`;
         variant = "warning";
-      } else if (hasMismatch) {
-        label = `模型偏差 ${sum?.mismatches}`;
-        variant = "danger";
-      } else if (run?.error) {
-        label = `快测失败 · ${fmtErr(run.error)}`;
+      } else if (run?.verdict === "ok") {
+        label = `正常 · top_p=${fmtTopP(run.text_top_p ?? run.audio_top_p ?? 1)}`;
+        variant = "success";
+      } else if (run?.verdict === "degraded") {
+        label = "疑似降智";
+        variant = "warning";
+        showAlert = true;
+      } else if (run?.verdict === "error" || run?.error) {
+        label = `检测失败 · ${fmtErr(run.error || "invalid_response")}`;
         variant = "danger";
       } else if (run?.score != null) {
         label = `质量 ${run.passed}/${run.total} (${Math.round(run.score)})`;
@@ -232,10 +273,10 @@ export function useCodexQuality(
             e.stopPropagation();
             setOpenTarget(id);
           }}
-          title="查看或运行 Codex 轻量质量快测"
+          title="查看或运行 Codex 降智探针（top_p + 音频输入）"
         >
           <Badge variant={variant} className="cursor-pointer font-normal">
-            {hasMismatch && <AlertTriangle className="mr-1 size-3" />}
+            {showAlert && <AlertTriangle className="mr-1 size-3" />}
             {label}
           </Badge>
         </button>
@@ -274,7 +315,7 @@ function QualityDialog({
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("medium");
+  const [effort, setEffort] = useState("low");
   const [submitting, setSubmitting] = useState(false);
 
   // Only initialize selection when the dialog opens (or target changes), so
@@ -308,7 +349,7 @@ function QualityDialog({
 
   useEffect(() => {
     if (!activeEfforts.includes(effort)) {
-      setEffort(activeEfforts.includes("medium") ? "medium" : activeEfforts[0]);
+      setEffort(activeEfforts.includes("low") ? "low" : activeEfforts[0]);
     }
   }, [activeEfforts, effort]);
 
@@ -333,7 +374,7 @@ function QualityDialog({
       const queued = Array.isArray(res?.queued) ? res.queued.length : 0;
       const skipped = Array.isArray(res?.skipped) ? res.skipped.length : 0;
       toast.success(
-        `已发起 ${queued} 个快测${skipped > 0 ? `（跳过 ${skipped} 个未就绪/进行中）` : ""}`,
+        `已发起 ${queued} 个探针检测${skipped > 0 ? `（跳过 ${skipped} 个未就绪/进行中）` : ""}`,
       );
       await onRefresh();
     } catch (err) {
@@ -372,10 +413,10 @@ function QualityDialog({
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Codex 轻量质量快测</DialogTitle>
+          <DialogTitle>Codex 降智检测</DialogTitle>
           <DialogDescription>
-            3 题单轮确定性探针（推理 / 代码 /
-            指令），手动触发，不跑后台巡检也不自动停调；同时展示真实流量的被动模型一致性观测。
+            发送 2 项轻量探针（文本 top_p + 0.5s WAV 音频 Base64
+            输入），检测疑似降智信号；手动触发，不跑后台巡检也不自动停调。
           </DialogDescription>
         </DialogHeader>
 
@@ -430,7 +471,7 @@ function QualityDialog({
             onClick={() => void runFor(selected)}
           >
             <Play className="size-3.5" />
-            快测选中 ({selected.length})
+            检测选中 ({selected.length})
           </Button>
         </div>
 
@@ -459,9 +500,6 @@ function QualityDialog({
                       </div>
                       <div className="text-[11px] text-[var(--muted-foreground)]">
                         {acc.id} · {acc.status}
-                        {sum?.observed
-                          ? ` · 被动观测 ${sum.observed} 次`
-                          : " · 暂无观测"}
                       </div>
                     </div>
                   </div>
@@ -470,7 +508,7 @@ function QualityDialog({
                     {job ? (
                       <>
                         <Badge variant="warning">
-                          检测中 {job.done}/{job.total || 3} ({job.model})
+                          检测中 {job.done}/{job.total || 2} ({job.model})
                         </Badge>
                         <Button
                           size="sm"
@@ -492,15 +530,15 @@ function QualityDialog({
                           onClick={() => void runFor([acc.id])}
                         >
                           <Play className="size-3" />
-                          快测
+                          检测
                         </Button>
-                        {(run || (sum?.observed ?? 0) > 0) && (
+                        {run && (
                           <Button
                             size="sm"
                             variant="ghost"
                             className="h-7 px-2 text-xs text-[var(--muted-foreground)]"
                             onClick={() => void clearAccount(acc.id)}
-                            title="清空质量结果与观测计数"
+                            title="清空质量检测结果"
                           >
                             <RotateCcw className="size-3" />
                           </Button>
@@ -510,49 +548,55 @@ function QualityDialog({
                   </div>
                 </div>
 
-                {sum?.mismatch && (sum.mismatches ?? 0) > 0 && (
-                  <div className="mt-2 flex items-center gap-1.5 rounded bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400">
-                    <AlertTriangle className="size-3.5 shrink-0" />
-                    <span className="break-all">
-                      模型偏差 {sum.mismatches} 次 · 最近：
-                      {sum.mismatch.requested} → {sum.mismatch.actual} (
-                      {fmtTime(sum.mismatch.at)})
-                    </span>
-                  </div>
-                )}
-
                 {run && (
-                  <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--border)]/60 pt-2 text-[11px]">
-                    {run.error ? (
-                      <Badge variant="danger">失败：{fmtErr(run.error)}</Badge>
-                    ) : (
-                      <Badge
-                        variant={
-                          run.passed === run.total ? "success" : "warning"
-                        }
-                      >
-                        {run.passed}/{run.total} 通过 ({run.score ?? 0} 分)
-                      </Badge>
-                    )}
-                    <span className="text-[var(--muted-foreground)]">
-                      {run.model} ({run.effort}) · {fmtSec(run.elapsed_ms)} ·{" "}
-                      {run.input_tokens + run.output_tokens} tok ·{" "}
-                      {fmtTime(run.finished)}
-                    </span>
+                  <div className="mt-2 space-y-1.5 border-t border-[var(--border)]/60 pt-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {run.verdict === "ok" ? (
+                        <Badge variant="success">正常</Badge>
+                      ) : run.verdict === "degraded" ? (
+                        <Badge variant="warning">疑似降智</Badge>
+                      ) : run.verdict === "error" || run.error ? (
+                        <Badge variant="danger">
+                          失败：{fmtErr(run.error || "invalid_response")}
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant={
+                            run.passed === run.total ? "success" : "warning"
+                          }
+                        >
+                          {run.passed}/{run.total} 通过 ({run.score ?? 0} 分)
+                        </Badge>
+                      )}
+                      {run.summary && (
+                        <span className="font-medium text-[var(--foreground)]">
+                          {run.summary}
+                        </span>
+                      )}
+                      <span className="text-[var(--muted-foreground)]">
+                        {run.model} ({run.effort}) · {fmtSec(run.elapsed_ms)} ·{" "}
+                        {run.input_tokens + run.output_tokens} tok ·{" "}
+                        {fmtTime(run.finished)}
+                      </span>
+                    </div>
+
                     {run.checks && run.checks.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
                         {run.checks.map((c) => (
                           <span
                             key={c.id}
+                            title={c.error || c.reply || undefined}
                             className={`rounded px-1.5 py-0.5 ${
                               c.passed
                                 ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                                : "bg-red-500/10 text-red-600 dark:text-red-400"
+                                : c.status === "degraded"
+                                  ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                                  : "bg-red-500/10 text-red-600 dark:text-red-400"
                             }`}
                           >
-                            {domainLabels[c.domain] || c.domain}:{" "}
-                            {c.passed ? "✓" : fmtErr(c.status)} (
-                            {fmtSec(c.elapsed_ms)})
+                            {formatCheckSummary(c)} ({fmtSec(c.elapsed_ms)})
+                            {c.reply ? ` · 「${c.reply}」` : ""}
+                            {!c.passed && c.error ? ` · ${c.error}` : ""}
                           </span>
                         ))}
                       </div>

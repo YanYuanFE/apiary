@@ -44,7 +44,6 @@ import (
 	"github.com/apiary-dev/apiary/internal/identity"
 	"github.com/apiary-dev/apiary/internal/netstack"
 	"github.com/apiary-dev/apiary/internal/provider"
-	"github.com/apiary-dev/apiary/internal/quality"
 	apruntime "github.com/apiary-dev/apiary/internal/runtime"
 	"github.com/apiary-dev/apiary/internal/scheduler"
 	"github.com/apiary-dev/apiary/internal/store"
@@ -274,13 +273,6 @@ func main() {
 	defer func() { _ = os.RemoveAll(localWorkerSockDir) }()
 
 	localWorkers := newLocalWorkerManager()
-	localWorkers.observeModel = func(id string, o quality.Observation) {
-		ctx, cancel := context.WithTimeout(bgCtx, 2*time.Second)
-		defer cancel()
-		if err := st.ObserveModel(ctx, id, o); err != nil && bgCtx.Err() == nil {
-			log.Printf("record Codex model for %s: %v", id, err)
-		}
-	}
 	defer localWorkers.CloseAll()
 
 	localWorkerSockPath := func(accountID string) string {

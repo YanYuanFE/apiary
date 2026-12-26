@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
-	"github.com/apiary-dev/apiary/internal/quality"
 	"github.com/google/uuid"
 )
 
@@ -248,7 +247,8 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		scopeKey = ""
 	}
 	liteFromHeader := strings.EqualFold(strings.TrimSpace(r.Header.Get(liteHeader)), "true")
-	prepared, err := h.prepareResponsesRequestWithLite(r.Context(), scopeKey, rawBody, liteFromHeader)
+	rawProbe := r.Header.Get("X-Apiary-Raw-Probe") == "1"
+	prepared, err := h.prepareResponsesRequestWithOptions(r.Context(), scopeKey, rawBody, liteFromHeader, rawProbe)
 	if err != nil {
 		code := "invalid_json"
 		if errors.Is(err, errPreviousResponseNotFound) {
@@ -266,11 +266,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 	}
 	defer resp.Body.Close()
 
-	if h.cfg.ObserveModel != nil {
-		prepared.beginObservation(r.Header, rawBody, resp)
-	}
 	saveTurn := func(completedPayload []byte) {
-		h.reportModel(prepared)
 		if scopeKey == "" {
 			return
 		}
@@ -439,7 +435,6 @@ var (
 )
 
 type preparedResponses struct {
-	observation  *quality.Observation
 	names        map[string]string
 	model        string
 	body         []byte
@@ -465,6 +460,10 @@ func (h *WorkerHandler) prepareResponsesRequest(ctx context.Context, scopeKey st
 }
 
 func (h *WorkerHandler) prepareResponsesRequestWithLite(ctx context.Context, scopeKey string, raw []byte, liteFromHeader bool) (*preparedResponses, error) {
+	return h.prepareResponsesRequestWithOptions(ctx, scopeKey, raw, liteFromHeader, false)
+}
+
+func (h *WorkerHandler) prepareResponsesRequestWithOptions(ctx context.Context, scopeKey string, raw []byte, liteFromHeader, rawProbe bool) (*preparedResponses, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var m map[string]any
@@ -601,7 +600,20 @@ func (h *WorkerHandler) prepareResponsesRequestWithLite(ctx context.Context, sco
 	}
 
 	lite := strings.TrimSpace(own) == "" && isCodexLite(m, inputSlice)
-	if siwc {
+	if rawProbe {
+		// Internal quality probes send minimal instructions verbatim (matching
+		// codex-probe) without injecting ~4K Codex CLI system instructions or
+		// applying verbose defaults.
+		if strings.TrimSpace(own) != "" {
+			m["instructions"] = own
+		} else {
+			delete(m, "instructions")
+		}
+		if inputSlice == nil {
+			inputSlice = []any{}
+		}
+		m["input"] = inputSlice
+	} else if siwc {
 		// SIWC hits api.openai.com/v1/responses directly with the caller's own instructions
 		// (matching Magpie's siwcBody): never inject Codex's base prompt.
 		if strings.TrimSpace(own) != "" {
@@ -660,7 +672,7 @@ func (h *WorkerHandler) prepareResponsesRequestWithLite(ctx context.Context, sco
 	sanitizeCodexTextFormat(m)
 	liteMeta := cm[liteMetadata] == true || strings.EqualFold(strings.TrimSpace(liteFlag), "true")
 	hasLiteHeader := liteFromHeader || liteMeta
-	if !siwc {
+	if !siwc && !rawProbe {
 		applyCodexDefaults(m, lite, hasLiteHeader)
 	}
 	names := codexToolNames(m)
@@ -857,7 +869,6 @@ func (h *WorkerHandler) relaySSE(ctx context.Context, w http.ResponseWriter, res
 		tail.Model = prepared[0].model
 	}
 	readResponseEvents(ctx, resp.Body, &tail, func(e responseEvent) bool {
-		e.observeModel(prepared)
 		e.restoreToolNames(prepared)
 		ended = e.failed || provider.ResponseTerminal(e.Type)
 		if e.Type == "codex.rate_limits" {

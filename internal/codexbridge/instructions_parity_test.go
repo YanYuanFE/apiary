@@ -3,6 +3,7 @@ package codexbridge
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -221,6 +222,40 @@ func TestPrepareResponsesInstructionsMagpieParity(t *testing.T) {
 		}
 		if key3 != "client-custom-key" {
 			t.Fatalf("explicit prompt_cache_key = %q, want client-custom-key", key3)
+		}
+	})
+
+	t.Run("rawProbe skips defaultInstructions and applyCodexDefaults", func(t *testing.T) {
+		h := newHandler()
+		prep, err := h.prepareResponsesRequestWithOptions(ctx, "", []byte(`{
+			"model":"gpt-6.3-astra",
+			"instructions":"Reply with OK.",
+			"reasoning":{"effort":"low"},
+			"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGR"}]}]
+		}`), false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(prep.body, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["instructions"] != "Reply with OK." {
+			t.Fatalf("instructions = %v, want exact raw probe instructions", out["instructions"])
+		}
+		if _, hasText := out["text"]; hasText {
+			t.Fatalf("rawProbe should not inject applyCodexDefaults text field: %v", out["text"])
+		}
+		if _, hasInc := out["include"]; hasInc {
+			t.Fatalf("rawProbe should not inject applyCodexDefaults include field: %v", out["include"])
+		}
+		inputItems, _ := out["input"].([]any)
+		if len(inputItems) != 1 {
+			t.Fatalf("expected 1 input item without injected developer prompt, got %d: %v", len(inputItems), inputItems)
+		}
+		raw, _ := json.Marshal(inputItems)
+		if !strings.Contains(string(raw), `"input_audio"`) {
+			t.Fatalf("rawProbe dropped input_audio: %s", raw)
 		}
 	})
 

@@ -66,23 +66,25 @@ func TestQualityServiceRunAndClear(t *testing.T) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		raw, _ := json.Marshal(body["input"])
-		prompt := string(raw)
-		reply := ""
-		switch {
-		case strings.Contains(prompt, "scheduling puzzle"):
-			reply = `{"order":["C","D","A","B"],"total_cost":220}`
-		case strings.Contains(prompt, "Trace this pseudocode"):
-			reply = `{"x":14,"y":17,"acc":60}`
-		default:
-			reply = `{"joined":"A12-Z12-B9-K7-C4","sum":44}`
+		payload := string(raw)
+		reply := "OK."
+		if strings.Contains(payload, `"input_audio"`) {
+			reply = "A short electronic beep."
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "completed",
-			"output": []map[string]any{
-				{"type": "message", "content": []map[string]any{{"type": "output_text", "text": reply}}},
+		w.Header().Set("Content-Type", "text/event-stream")
+		ev1, _ := json.Marshal(map[string]any{"type": "response.created", "response": map[string]any{"top_p": 1.0, "temperature": 1.0, "service_tier": "default"}})
+		ev2, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": reply})
+		ev3, _ := json.Marshal(map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"status":       "completed",
+				"top_p":        1.0,
+				"temperature":  1.0,
+				"service_tier": "default",
+				"usage":        map[string]any{"input_tokens": 35, "output_tokens": 10},
 			},
-			"usage": map[string]any{"input_tokens": 100, "output_tokens": 30},
 		})
+		_, _ = w.Write([]byte("data: " + string(ev1) + "\n\ndata: " + string(ev2) + "\n\ndata: " + string(ev3) + "\n\n"))
 	})}
 	go func() { _ = workerSrv.Serve(ln) }()
 	defer workerSrv.Close()
@@ -101,7 +103,7 @@ func TestQualityServiceRunAndClear(t *testing.T) {
 
 	// Enqueue manual quick probe.
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/codex/quality", bytes.NewBufferString(`{"action":"run","accounts":["hv-q-1"],"model":"gpt-6.3-astra","effort":"medium"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/codex/quality", bytes.NewBufferString(`{"action":"run","accounts":["hv-q-1"],"model":"gpt-6.3-astra"}`))
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST run status=%d body=%s", rec.Code, rec.Body.String())
@@ -116,7 +118,7 @@ func TestQualityServiceRunAndClear(t *testing.T) {
 		_ = json.Unmarshal(getRec.Body.Bytes(), &snap)
 		if len(snap.Jobs) == 0 && snap.Accounts[acc.ID].LastRun != nil {
 			lr := snap.Accounts[acc.ID].LastRun
-			if lr.Error != "" || lr.Score == nil || *lr.Score != 100 || lr.Passed != 3 {
+			if lr.Error != "" || lr.Verdict != "ok" || lr.Effort != "low" || lr.Score == nil || *lr.Score != 100 || lr.Passed != 2 || lr.Total != 2 {
 				t.Fatalf("unexpected last run: %+v", lr)
 			}
 			goto clearCheck
