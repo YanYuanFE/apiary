@@ -305,3 +305,41 @@ func TestSanitizeCodexGeminiToolSchemasAndCommonParams(t *testing.T) {
 		t.Fatalf("expected named tool_choice missing type repaired to function, got %#v", got2["tool_choice"])
 	}
 }
+
+func TestSanitizeToolsPreservesCollaborationNamespace(t *testing.T) {
+	tools := []any{
+		map[string]any{
+			"type": "namespace",
+			"name": "collaboration",
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"name": "followup_task",
+					"parameters": map[string]any{
+						"$schema": "http://json-schema.org/draft-07/schema#",
+						"type":    "object",
+						"not":     map[string]any{"required": []any{"forbidden"}},
+						"properties": map[string]any{
+							"target":  map[string]any{"type": "string"},
+							"message": map[string]any{"type": "string", "encrypted": true},
+						},
+					},
+				},
+			},
+		},
+	}
+	cleaned := sanitizeCodexTools(tools)
+	ns := cleaned[0].(map[string]any)
+	nested := ns["tools"].([]any)
+	fn := nested[0].(map[string]any)
+	if fn["strict"] != false {
+		t.Fatalf("expected missing strict defaulted to false, got %v", fn["strict"])
+	}
+	params := fn["parameters"].(map[string]any)
+	if params["$schema"] != "http://json-schema.org/draft-07/schema#" {
+		t.Fatalf("collaboration.followup_task $schema must be preserved verbatim, got %#v", params)
+	}
+	if _, hasNot := params["not"]; !hasNot {
+		t.Fatalf("collaboration.followup_task schema keywords must not be mutated, got %#v", params)
+	}
+}

@@ -1023,3 +1023,23 @@ func TestGatewaySpeculativeCooldownProbe(t *testing.T) {
 		t.Fatalf("expected OnUpstreamStatus to receive 200 callbacks, got %v", gotCodes)
 	}
 }
+
+func TestExtractCodexParentThreadHint(t *testing.T) {
+	req1, _ := http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req1.Header.Set("X-Codex-Parent-Thread-Id", "thread-parent-1")
+	if got := extractCodexParentThreadHint(req1, nil); got != "thread-parent-1" {
+		t.Fatalf("header parent_thread_id = %q, want thread-parent-1", got)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req2.Header.Set("X-Codex-Turn-Metadata", `{"thread_source":"collab_spawn","parent_thread_id":"thread-parent-2"}`)
+	if got := extractCodexParentThreadHint(req2, nil); got != "thread-parent-2" {
+		t.Fatalf("turn metadata header parent_thread_id = %q, want thread-parent-2", got)
+	}
+
+	req3, _ := http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	body := []byte(`{"model":"gpt-6-luna","client_metadata":{"x-codex-turn-metadata":"{\"parent_thread_id\":\"thread-parent-3\"}"}}`)
+	if got := extractCodexParentThreadHint(req3, body); got != "thread-parent-3" {
+		t.Fatalf("body client_metadata parent_thread_id = %q, want thread-parent-3", got)
+	}
+}

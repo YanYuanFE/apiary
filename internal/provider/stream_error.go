@@ -488,6 +488,7 @@ func ResponseErrorHeaders(h http.Header) map[string]string {
 var rejectedHistoryPattern = regexp.MustCompile(`(?i)invalid[ _]encrypted[ _](content|summary|reasoning)` +
 	`|reasoning[ _]items[ _]with[ _]encrypted[ _]content[ _]are[ _]not[ _]supported` +
 	`|encrypted[ _]content.{0,80}could not be (verified|decrypted)` +
+	`|encrypted[ _]function[ _]output.{0,40}could not be (decrypted|decoded|verified)` +
 	`|could not (verify|decrypt).{0,40}encrypted[ _]content` +
 	`|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)` +
 	`|could not (decode|decrypt).{0,20}compaction[ _]blob` +

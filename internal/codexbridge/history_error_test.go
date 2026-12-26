@@ -347,3 +347,84 @@ func TestCodexSealedAgentMessageRetryAlignsMagpie7830(t *testing.T) {
 		t.Fatalf("expected NEW_TASK-only body to remain untouched, got changed=%v out=%s", changed, string(out))
 	}
 }
+
+func TestCodexEncryptedFunctionOutputRetry(t *testing.T) {
+	var attempts atomic.Int32
+	var secondBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(426)
+			return
+		}
+		reqBody, _ := io.ReadAll(r.Body)
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded."}}`)
+			return
+		}
+		secondBody = reqBody
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	h := socketWorker(t, server)
+	h.basePrompts["gpt-6-luna"] = "base"
+	input := `{
+		"model":"gpt-6-luna",
+		"stream":true,
+		"input":[
+			{"type":"compaction","encrypted_content":"owned-checkpoint"},
+			{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":[
+				{"type":"input_text","text":"stdout ok"},
+				{"type":"encrypted_content","encrypted_content":"gAAA_fn_out"}
+			]},
+			{"type":"function_call","call_id":"call_2","name":"secret_tool","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_2","output":[
+				{"type":"encrypted_content","encrypted_content":"gAAA_only_enc"}
+			]}
+		]
+	}`
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(input))
+	req.Header.Set("X-Apiary-Checkpoint", "1")
+	w := httptest.NewRecorder()
+	h.handleResponses(w, req)
+
+	if attempts.Load() != 2 || w.Code != http.StatusOK {
+		t.Fatalf("attempts=%d status=%d body=%s", attempts.Load(), w.Code, w.Body.String())
+	}
+	got := string(secondBody)
+	if strings.Contains(got, "gAAA_fn_out") || strings.Contains(got, "gAAA_only_enc") {
+		t.Fatalf("expected encrypted function_call_output parts stripped, got %s", got)
+	}
+	if !strings.Contains(got, "stdout ok") {
+		t.Fatalf("expected readable function output preserved, got %s", got)
+	}
+	if !strings.Contains(got, "owned-checkpoint") {
+		t.Fatalf("expected protected compaction checkpoint preserved, got %s", got)
+	}
+}
+
+func TestCodexUnreadableAmsgFallback(t *testing.T) {
+	// 1. Sealed FINAL_ANSWER agent_message is stripped on retry.
+	finalAns := []byte(`{"model":"gpt-6-luna","input":[{"type":"agent_message","author":"/root/sub1","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\n"},{"type":"encrypted_content","encrypted_content":"gAAA_final"}]}]}`)
+	out, changed := withoutRejectedCodexContentForError(finalAns, "The encrypted content for item amsg_0ccc3272 could not be verified.", true)
+	if !changed || strings.Contains(string(out), "gAAA_final") || !strings.Contains(string(out), "This message from /root/sub1 was sealed") {
+		t.Fatalf("expected FINAL_ANSWER sealed agent_message replaced, changed=%v out=%s", changed, string(out))
+	}
+
+	// 2. Unlabeled non-NEW_TASK agent_message with top-level encrypted_content is stripped when error names amsg_*.
+	unlabeled := []byte(`{"model":"gpt-6-luna","input":[{"type":"agent_message","author":"/root/sub2","encrypted_content":"gAAA_top","content":[{"type":"input_text","text":"hello"}]}]}`)
+	out, changed = withoutRejectedCodexContentForError(unlabeled, "The encrypted content for item amsg_0ff1ead7 could not be verified.", true)
+	if !changed || strings.Contains(string(out), "gAAA_top") {
+		t.Fatalf("expected unlabeled amsg_* encrypted_content stripped, changed=%v out=%s", changed, string(out))
+	}
+
+	// 3. Exact item id match strips the refused item (Magpie withoutItem parity).
+	exact := []byte(`{"model":"gpt-6-luna","input":[{"type":"agent_message","id":"amsg_exact_1","author":"/root","content":[{"type":"input_text","text":"Message Type: NEW_TASK\n"},{"type":"encrypted_content","encrypted_content":"gAAA_exact"}]},{"role":"user","content":"hi"}]}`)
+	out, changed = withoutRejectedCodexContentForError(exact, "The encrypted content for item amsg_exact_1 could not be verified.", true)
+	if !changed || strings.Contains(string(out), "amsg_exact_1") || !strings.Contains(string(out), `"hi"`) {
+		t.Fatalf("expected exact amsg_exact_1 item removed, changed=%v out=%s", changed, string(out))
+	}
+}

@@ -331,7 +331,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			w.Header().Set("X-Apiary-No-Retry", "1")
 		}
 		if resp.StatusCode < 400 {
-			if !noRetry && contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content":`)) && rejectedHistoryPrelude(r.Context(), resp) {
+			if !noRetry && contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content"`)) && rejectedHistoryPrelude(r.Context(), resp) {
 				if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
 					resp.Body.Close()
 					body, contentRetries = stripped, contentRetries+1
@@ -371,7 +371,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 				continue
 			}
 		} else if !noRetry && contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
-			if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
+			if stripped, changed := withoutRejectedCodexContentForError(body, failure.Message, protectedCheckpoint); changed {
 				body, contentRetries = stripped, contentRetries+1
 				continue
 			}

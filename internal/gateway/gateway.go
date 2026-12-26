@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -739,7 +740,7 @@ func hashSessionAffinityKey(gatewayKeyID, hint string) string {
 }
 
 func extractClientSessionHint(r *http.Request, body []byte) string {
-	for _, hdr := range []string{"Session-Id", "X-Session-Id", "Conversation-Id"} {
+	for _, hdr := range []string{"Session-Id", "X-Session-Id", "Conversation-Id", "Thread-Id"} {
 		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" && len(v) <= 256 {
 			return v
 		}
@@ -748,8 +749,9 @@ func extractClientSessionHint(r *http.Request, body []byte) string {
 		Metadata struct {
 			UserID string `json:"user_id"`
 		} `json:"metadata"`
-		PromptCacheKey string `json:"prompt_cache_key"`
-		User           string `json:"user"`
+		ClientMetadata map[string]any `json:"client_metadata"`
+		PromptCacheKey string         `json:"prompt_cache_key"`
+		User           string         `json:"user"`
 	}
 	if json.Unmarshal(body, &parsed) != nil {
 		return ""
@@ -779,8 +781,61 @@ func extractClientSessionHint(r *http.Request, body []byte) string {
 	if pck := strings.TrimSpace(parsed.PromptCacheKey); pck != "" && len(pck) <= 256 {
 		return "pck:" + pck
 	}
+	for _, k := range []string{"session_id", "thread_id"} {
+		if v, _ := parsed.ClientMetadata[k].(string); strings.TrimSpace(v) != "" && len(v) <= 256 {
+			return strings.TrimSpace(v)
+		}
+	}
 	if u := strings.TrimSpace(parsed.User); u != "" && len(u) <= 256 {
 		return "user:" + u
+	}
+	return ""
+}
+
+// extractCodexParentThreadHint extracts a MultiAgentV2 subagent's parent thread
+// ID (matching Magpie's leadFirst) so newly spawned subagents route to the same
+// Codex account that sealed their amsg_* task/message payload.
+func extractCodexParentThreadHint(r *http.Request, body []byte) string {
+	if v := strings.TrimSpace(r.Header.Get("X-Codex-Parent-Thread-Id")); v != "" && len(v) <= 256 {
+		return v
+	}
+	extractFromTurnMeta := func(raw any) string {
+		switch v := raw.(type) {
+		case string:
+			v = strings.TrimSpace(v)
+			if v == "" || v[0] != '{' {
+				return ""
+			}
+			var meta struct {
+				ParentThreadID string `json:"parent_thread_id"`
+			}
+			if json.Unmarshal([]byte(v), &meta) == nil {
+				return strings.TrimSpace(meta.ParentThreadID)
+			}
+		case map[string]any:
+			if s, _ := v["parent_thread_id"].(string); strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	if p := extractFromTurnMeta(r.Header.Get("X-Codex-Turn-Metadata")); p != "" && len(p) <= 256 {
+		return p
+	}
+	if len(body) == 0 || !bytes.Contains(body, []byte("parent_thread_id")) {
+		return ""
+	}
+	var parsed struct {
+		ClientMetadata map[string]any `json:"client_metadata"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || parsed.ClientMetadata == nil {
+		return ""
+	}
+	if p, _ := parsed.ClientMetadata["parent_thread_id"].(string); strings.TrimSpace(p) != "" && len(p) <= 256 {
+		return strings.TrimSpace(p)
+	}
+	if p := extractFromTurnMeta(parsed.ClientMetadata["x-codex-turn-metadata"]); p != "" && len(p) <= 256 {
+		return p
 	}
 	return ""
 }
@@ -1149,6 +1204,16 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isToolWakeup && stickyPod == "" && affKey != "" {
 		stickyPod = gw.peekSessionAffinity(keyRec.ID, affKey)
+	}
+	if !isToolWakeup && stickyPod == "" && (!explicitProv || prov == provider.ProviderCodex) {
+		if parentThread := extractCodexParentThreadHint(r, inspectable); parentThread != "" {
+			for _, candidateHint := range []string{parentThread, "pck:" + parentThread} {
+				if pod := gw.peekSessionAffinity(keyRec.ID, hashSessionAffinityKey(keyRec.ID, candidateHint)); pod != "" {
+					stickyPod = pod
+					break
+				}
+			}
+		}
 	}
 
 	seats, err := gw.seatsForModel(r.Context(), meta.Model)
