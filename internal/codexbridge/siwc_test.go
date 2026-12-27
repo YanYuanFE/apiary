@@ -384,6 +384,7 @@ func TestSIWCWorkerHandlerForwardModelsUsageCompact(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		sharedCodexModelsMu.Lock()
+		sharedCodexModelsByAccount = nil
 		sharedCodexModels = nil
 		sharedCodexModelsMu.Unlock()
 	})
@@ -520,5 +521,54 @@ func TestSIWCTransientJWKSAndProactiveRefreshFallback(t *testing.T) {
 	// RevokeSIWC honors OIDC discovery revocation_endpoint.
 	if err := RevokeSIWC(context.Background(), cfg, initial); err != nil {
 		t.Fatalf("RevokeSIWC via discovery: %v", err)
+	}
+}
+
+func TestSharedCodexModelsUnionPreservesPaidModelsAfterFreeRefresh(t *testing.T) {
+	t.Cleanup(func() {
+		sharedCodexModelsMu.Lock()
+		sharedCodexModelsByAccount = nil
+		sharedCodexModels = nil
+		sharedCodexModelsMu.Unlock()
+	})
+
+	recordSharedCodexModelsFor("/opt/apiary/volumes/hv-pro", []provider.ModelOption{
+		{ID: "gpt-6.3-astra", Name: "GPT-6.3 Astra", Family: "gpt", Efforts: []string{"low", "medium", "high"}},
+		{ID: "gpt-6-luna", Name: "GPT-6 Luna", Family: "gpt", Efforts: []string{"low", "medium", "high"}},
+		{ID: "gpt-5.6-terra", Name: "GPT-5.6 Terra", Family: "gpt", Efforts: []string{"low", "high"}},
+	})
+	// Subsequent refresh from a Free account with a 2-model subset must NOT clobber Pro models.
+	recordSharedCodexModelsFor("/opt/apiary/volumes/hv-free", []provider.ModelOption{
+		{ID: "gpt-reserve", Name: "GPT Reserve", Family: "gpt", Efforts: []string{"low"}},
+		{ID: "gpt-6-luna", Name: "GPT-6 Luna", Family: "gpt", Efforts: []string{"low", "xhigh"}},
+	})
+
+	got := SharedCodexModels()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 unioned models, got %d: %+v", len(got), got)
+	}
+	byID := make(map[string]provider.ModelOption, len(got))
+	for _, m := range got {
+		byID[m.ID] = m
+	}
+	for _, id := range []string{"gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-terra", "gpt-reserve"} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("missing expected model %q in union: %+v", id, got)
+		}
+	}
+	// Paid account's longer list anchors ordering (models[0] stays the flagship model),
+	// and duplicate efforts are unioned in rank order.
+	if got[0].ID != "gpt-6.3-astra" {
+		t.Fatalf("expected flagship paid model first, got %+v", got)
+	}
+	wantEfforts := []string{"low", "medium", "high", "xhigh"}
+	if gotEff := byID["gpt-6-luna"].Efforts; len(gotEff) != len(wantEfforts) || gotEff[3] != "xhigh" {
+		t.Fatalf("expected merged sorted efforts %v, got %v", wantEfforts, gotEff)
+	}
+
+	ForgetSharedCodexModels("/opt/apiary/volumes/hv-free")
+	afterForget := SharedCodexModels()
+	if len(afterForget) != 3 {
+		t.Fatalf("expected 3 models after forgetting free account, got %+v", afterForget)
 	}
 }

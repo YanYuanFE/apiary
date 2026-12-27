@@ -38,10 +38,11 @@ const (
 )
 
 var (
-	siwcClientIDRE        = regexp.MustCompile(`^[\w-]{1,200}$`)
-	errSIWCJWKSTransient  = errors.New("siwc jwks fetch temporarily unavailable")
-	sharedCodexModelsMu   sync.RWMutex
-	sharedCodexModels     []provider.ModelOption
+	siwcClientIDRE             = regexp.MustCompile(`^[\w-]{1,200}$`)
+	errSIWCJWKSTransient       = errors.New("siwc jwks fetch temporarily unavailable")
+	sharedCodexModelsMu        sync.RWMutex
+	sharedCodexModelsByAccount map[string][]provider.ModelOption
+	sharedCodexModels          []provider.ModelOption
 )
 
 // SIWCLoginSession holds the in-memory PKCE + state parameters for one pending
@@ -733,24 +734,163 @@ func verifySIWCIDToken(ctx context.Context, cfg Config, idToken, clientID, expec
 
 // ---- SIWC model discovery ---------------------------------------------------
 
-// recordSharedCodexModels caches the latest live Codex model list discovered in this
-// process so SIWC accounts can supplement /v1/models with non-hidden Codex models
-// (matching Magpie's siwcWithCodex).
-func recordSharedCodexModels(models []provider.ModelOption) {
+func cloneModelOptions(models []provider.ModelOption) []provider.ModelOption {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make([]provider.ModelOption, len(models))
+	for i, m := range models {
+		m.Efforts = slices.Clone(m.Efforts)
+		out[i] = m
+	}
+	return out
+}
+
+func codexEffortRank(effort string) int {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none":
+		return 0
+	case "minimal":
+		return 1
+	case "low":
+		return 2
+	case "medium":
+		return 3
+	case "high":
+		return 4
+	case "xhigh":
+		return 5
+	case "max":
+		return 6
+	case "ultra":
+		return 7
+	default:
+		return 99
+	}
+}
+
+// MergeCodexModelLists merges multiple Codex model lists into an order-preserving union
+// (matching Magpie's provider.poolModels): models missing from earlier lists are inserted
+// in relative catalog order, duplicate model efforts are unioned and sorted by rank, and
+// richer metadata (Name, Family, Efforts) is preserved.
+func MergeCodexModelLists(lists ...[]provider.ModelOption) []provider.ModelOption {
+	var out []provider.ModelOption
+	for _, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		if len(out) == 0 {
+			out = cloneModelOptions(list)
+			continue
+		}
+		for _, o := range list {
+			id := strings.TrimSpace(o.ID)
+			if id == "" {
+				continue
+			}
+			o.ID = id
+			idx := slices.IndexFunc(out, func(m provider.ModelOption) bool { return m.ID == id })
+			if idx < 0 {
+				o.Efforts = slices.Clone(o.Efforts)
+				out = append(out, o)
+				continue
+			}
+			if (out[idx].Name == "" || out[idx].Name == out[idx].ID) && o.Name != "" && o.Name != id {
+				out[idx].Name = o.Name
+			}
+			if out[idx].Family == "" && o.Family != "" {
+				out[idx].Family = o.Family
+			}
+			if len(o.Efforts) == 0 {
+				continue
+			}
+			efforts := slices.Clone(out[idx].Efforts)
+			for _, e := range o.Efforts {
+				if e != "" && !slices.Contains(efforts, e) {
+					efforts = append(efforts, e)
+				}
+			}
+			if len(efforts) > len(out[idx].Efforts) {
+				slices.SortStableFunc(efforts, func(a, b string) int {
+					return codexEffortRank(a) - codexEffortRank(b)
+				})
+				out[idx].Efforts = efforts
+			}
+		}
+	}
+	return out
+}
+
+func rebuildSharedCodexModelsLocked() {
+	if len(sharedCodexModelsByAccount) == 0 {
+		sharedCodexModels = nil
+		return
+	}
+	type acctList struct {
+		key    string
+		models []provider.ModelOption
+	}
+	ranked := make([]acctList, 0, len(sharedCodexModelsByAccount))
+	for k, ms := range sharedCodexModelsByAccount {
+		if len(ms) > 0 {
+			ranked = append(ranked, acctList{key: k, models: ms})
+		}
+	}
+	// Anchor ordering with the richest (longest) account catalog first so a paid
+	// Pro/Plus account's flagship model order is never displaced by a Free plan's subset.
+	slices.SortFunc(ranked, func(a, b acctList) int {
+		if len(a.models) != len(b.models) {
+			if len(a.models) > len(b.models) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	lists := make([][]provider.ModelOption, len(ranked))
+	for i, r := range ranked {
+		lists[i] = r.models
+	}
+	sharedCodexModels = MergeCodexModelLists(lists...)
+}
+
+// recordSharedCodexModelsFor records one Codex worker's live model list under its
+// account key and recomputes the multi-account union so a Free account's subset
+// never overwrites models discovered by Plus/Pro/Team accounts.
+func recordSharedCodexModelsFor(accountKey string, models []provider.ModelOption) {
 	if len(models) == 0 {
 		return
 	}
 	sharedCodexModelsMu.Lock()
-	sharedCodexModels = slices.Clone(models)
+	if sharedCodexModelsByAccount == nil {
+		sharedCodexModelsByAccount = make(map[string][]provider.ModelOption)
+	}
+	sharedCodexModelsByAccount[strings.TrimSpace(accountKey)] = cloneModelOptions(models)
+	rebuildSharedCodexModelsLocked()
 	sharedCodexModelsMu.Unlock()
 }
 
-// SharedCodexModels returns a snapshot of the live Codex model list discovered
-// by running Codex workers in this process (empty if no worker has fetched yet).
+// recordSharedCodexModels records a live Codex model list under the default key.
+func recordSharedCodexModels(models []provider.ModelOption) {
+	recordSharedCodexModelsFor("", models)
+}
+
+// ForgetSharedCodexModels removes an account's cached model list from the shared union.
+func ForgetSharedCodexModels(accountKey string) {
+	sharedCodexModelsMu.Lock()
+	if len(sharedCodexModelsByAccount) > 0 {
+		delete(sharedCodexModelsByAccount, strings.TrimSpace(accountKey))
+		rebuildSharedCodexModelsLocked()
+	}
+	sharedCodexModelsMu.Unlock()
+}
+
+// SharedCodexModels returns a snapshot of the union of live Codex model lists
+// discovered across running Codex workers in this process.
 func SharedCodexModels() []provider.ModelOption {
 	sharedCodexModelsMu.RLock()
 	defer sharedCodexModelsMu.RUnlock()
-	return slices.Clone(sharedCodexModels)
+	return cloneModelOptions(sharedCodexModels)
 }
 
 // mergeSIWCWithCodexModels appends models from the live Codex catalog discovered

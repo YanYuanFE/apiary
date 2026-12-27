@@ -1334,6 +1334,11 @@ func main() {
 		}
 		claudeModels, _ := buildModelCatalog(r.Context(), provider.ProviderClaudeCode, "", true, false)
 		codexModels := codexbridge.SharedCodexModels()
+		if accs, err := st.ListHiveAccounts(r.Context(), provider.ProviderCodex); err == nil {
+			if stored := storedCodexModelOptions(accs); len(stored) > 0 {
+				codexModels = codexbridge.MergeCodexModelLists(codexModels, stored)
+			}
+		}
 		if codexModels == nil {
 			codexModels = []provider.ModelOption{}
 		}

@@ -115,23 +115,105 @@ func (q *qualityService) notify() {
 }
 
 func (q *qualityService) liveModels(ctx context.Context, probeWorker bool) []provider.ModelOption {
+	var lists [][]provider.ModelOption
 	if ms := codexbridge.SharedCodexModels(); len(ms) > 0 {
-		return ms
+		lists = append(lists, ms)
 	}
-	if probeWorker && q.running != nil && q.socketPath != nil {
-		if accs, err := q.store.ListHiveAccounts(ctx, provider.ProviderCodex); err == nil {
-			for _, a := range accs {
-				if a.Status != hive.StatusReady || !q.running(a.ID) {
-					continue
+	accs, err := q.store.ListHiveAccounts(ctx, provider.ProviderCodex)
+	if err != nil {
+		return codexbridge.MergeCodexModelLists(lists...)
+	}
+
+	// On cold start before any Codex worker has fetched /models, probe READY running
+	// workers (prioritizing non-free plans first) and merge their live catalogs instead
+	// of stopping at the first worker (which might be a 5-model Free account).
+	if len(lists) == 0 && probeWorker && q.running != nil && q.socketPath != nil {
+		ordered := append([]store.HiveAccount(nil), accs...)
+		slices.SortStableFunc(ordered, func(a, b store.HiveAccount) int {
+			aPlan := strings.ToLower(strings.TrimSpace(extractMetaFromFamilyLimits(a.FamilyLimitsJSON, "meta:plan_type")))
+			bPlan := strings.ToLower(strings.TrimSpace(extractMetaFromFamilyLimits(b.FamilyLimitsJSON, "meta:plan_type")))
+			aFree := aPlan == "free" || aPlan == "free_workspace"
+			bFree := bPlan == "free" || bPlan == "free_workspace"
+			if aFree != bFree {
+				if !aFree {
+					return -1
 				}
-				parsed, status, err := readWorkerModels(ctx, q.socketPath(a.ID), false, 3*time.Second, nil)
-				if err == nil && status == http.StatusOK && len(parsed.Models) > 0 {
-					return parsed.Models
+				return 1
+			}
+			if len(a.AllowedModels) != len(b.AllowedModels) {
+				if len(a.AllowedModels) > len(b.AllowedModels) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		probed := 0
+		for _, a := range ordered {
+			if a.Status != hive.StatusReady || !q.running(a.ID) {
+				continue
+			}
+			parsed, status, perr := readWorkerModels(ctx, q.socketPath(a.ID), false, 3*time.Second, nil)
+			if perr == nil && status == http.StatusOK && len(parsed.Models) > 0 {
+				lists = append(lists, parsed.Models)
+				probed++
+				if probed >= 3 {
+					break
 				}
 			}
 		}
 	}
-	return nil
+
+	// Also union persisted AllowedModels from READY Codex accounts so a server restart
+	// where only a Free account has refreshed /models still surfaces paid-plan models
+	// in the quality probe picker (matching Magpie's multi-account poolModels union).
+	if stored := storedCodexModelOptions(accs); len(stored) > 0 {
+		lists = append(lists, stored)
+	}
+	return codexbridge.MergeCodexModelLists(lists...)
+}
+
+func storedCodexModelOptions(accs []store.HiveAccount) []provider.ModelOption {
+	ordered := append([]store.HiveAccount(nil), accs...)
+	slices.SortStableFunc(ordered, func(a, b store.HiveAccount) int {
+		aPlan := strings.ToLower(strings.TrimSpace(extractMetaFromFamilyLimits(a.FamilyLimitsJSON, "meta:plan_type")))
+		bPlan := strings.ToLower(strings.TrimSpace(extractMetaFromFamilyLimits(b.FamilyLimitsJSON, "meta:plan_type")))
+		aFree := aPlan == "free" || aPlan == "free_workspace"
+		bFree := bPlan == "free" || bPlan == "free_workspace"
+		if aFree != bFree {
+			if !aFree {
+				return -1
+			}
+			return 1
+		}
+		if len(a.AllowedModels) != len(b.AllowedModels) {
+			if len(a.AllowedModels) > len(b.AllowedModels) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	var out []provider.ModelOption
+	seen := make(map[string]bool)
+	for _, a := range ordered {
+		if a.Status != hive.StatusReady || len(a.AllowedModels) == 0 {
+			continue
+		}
+		for _, raw := range a.AllowedModels {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, provider.ModelOption{
+				ID:     id,
+				Name:   id,
+				Family: provider.ModelPool(provider.ProviderCodex, id),
+			})
+		}
+	}
+	return out
 }
 
 func (q *qualityService) snapshot(ctx context.Context, probeModels bool) (qualitySnapshot, error) {

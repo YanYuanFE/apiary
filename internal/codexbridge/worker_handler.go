@@ -205,7 +205,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 		h.basePrompts[k] = v
 	}
 	h.modelsMu.Unlock()
-	recordSharedCodexModels(models)
+	recordSharedCodexModelsFor(strings.TrimSpace(h.cfg.VolumeDir), models)
 	return models, http.StatusOK, nil
 }
 

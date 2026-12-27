@@ -138,3 +138,45 @@ clearCheck:
 		t.Fatalf("expected account quality cleared, got %+v", sums[acc.ID])
 	}
 }
+
+func TestQualityLiveModelsMergesStoredPaidModelsWithLiveFreeModels(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ident1, _ := identity.Generate(1, "UTC", "en_US.UTF-8")
+	ident2, _ := identity.Generate(2, "UTC", "en_US.UTF-8")
+	if err := st.CreateHiveAccount(ctx, store.HiveAccount{
+		ID:            "hv-free-q",
+		Provider:      provider.ProviderCodex,
+		Label:         "Free",
+		Status:        hive.StatusReady,
+		AllowedModels: []string{"gpt-reserve", "gpt-6-luna"},
+	}, ident1, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateHiveAccount(ctx, store.HiveAccount{
+		ID:            "hv-pro-q",
+		Provider:      provider.ProviderCodex,
+		Label:         "Pro",
+		Status:        hive.StatusReady,
+		AllowedModels: []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna"},
+	}, ident2, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &qualityService{ctx: ctx, store: st}
+	got := svc.liveModels(ctx, false)
+	seen := make(map[string]bool, len(got))
+	for _, m := range got {
+		seen[m.ID] = true
+	}
+	for _, want := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna", "gpt-reserve"} {
+		if !seen[want] {
+			t.Fatalf("expected model %q in quality liveModels union, got %+v", want, got)
+		}
+	}
+}
