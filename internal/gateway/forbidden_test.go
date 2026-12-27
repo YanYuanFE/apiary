@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/apiary-dev/apiary/internal/guard"
 	"github.com/apiary-dev/apiary/internal/hive"
@@ -61,6 +63,17 @@ func TestClassifyForbidden(t *testing.T) {
 			name:    "codex deactivated workspace",
 			rawBody: `{"detail":{"code":"deactivated_workspace"}}`,
 			want:    ForbiddenRestricted,
+		},
+		{
+			name:    "agy not eligible code",
+			errCode: "agy_not_eligible",
+			errMsg:  "Eligibility check failed",
+			want:    ForbiddenNotEligible,
+		},
+		{
+			name:    "agy not eligible text",
+			rawBody: `{"error":{"message":"Antigravity is not currently available in your location"}}`,
+			want:    ForbiddenNotEligible,
 		},
 		{
 			name:    "plain cloudflare or waf 403",
@@ -273,5 +286,226 @@ func TestVerify403ClassifiesAndFailsOverToHealthySeat(t *testing.T) {
 	}
 	if gotAcc != "agy-1" || gotClass != ForbiddenVerify {
 		t.Fatalf("expected agy-1 ForbiddenVerify, got acc=%q class=%v", gotAcc, gotClass)
+	}
+}
+
+func Test402DeactivatedWorkspaceClassifiesRestrictedAndAlerts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	_, rawKey, err := st.CreateGatewayKey(ctx, "gk-codex-402", "codex-402", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	seats := []scheduler.Seat{
+		{AccountID: "codex-dead", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 4, Quota5hUsedPct: 1},
+		{AccountID: "codex-ok", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 4, Quota5hUsedPct: 2},
+	}
+
+	var gotClass ForbiddenClass
+	var gotForbiddenAcc, gotAlertAcc, gotAlertCode string
+	gw := &Gateway{
+		Store:    st,
+		Guard:    guard.New(guard.Config{}),
+		Strategy: scheduler.StrategyLeastUsed,
+		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
+			return seats, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			if seat.AccountID == "codex-dead" {
+				if onErr := getErrorCallback(ctx); onErr != nil {
+					onErr("deactivated_workspace", "Workspace deactivated", `{"detail":{"code":"deactivated_workspace"}}`)
+				}
+				return http.StatusPaymentRequired, true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"resp_ok","status":"completed"}`))
+			return http.StatusOK, false
+		},
+		OnUpstreamForbidden: func(ctx context.Context, accountID, model string, class ForbiddenClass) {
+			gotForbiddenAcc = accountID
+			gotClass = class
+		},
+		OnAccountAlert: func(ctx context.Context, accountID, alertCode, alertMessage string) {
+			if alertCode != "" {
+				gotAlertAcc = accountID
+				gotAlertCode = alertCode
+			}
+		},
+	}
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	reqBody, _ := json.Marshal(map[string]any{"model": "gpt-5.4", "input": "hello"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after failover from 402 deactivated_workspace, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotForbiddenAcc != "codex-dead" || gotClass != ForbiddenRestricted {
+		t.Fatalf("expected codex-dead ForbiddenRestricted, got acc=%q class=%v", gotForbiddenAcc, gotClass)
+	}
+	if gotAlertAcc != "codex-dead" || gotAlertCode != "deactivated_workspace" {
+		t.Fatalf("expected alert on codex-dead with deactivated_workspace, got acc=%q code=%q", gotAlertAcc, gotAlertCode)
+	}
+	if !IsAccountDisabled(gotAlertCode, "", "") {
+		t.Fatalf("expected deactivated_workspace to satisfy IsAccountDisabled")
+	}
+}
+
+func Test502ProxyTransportErrorSkipsAccountPenaltyAndCapsFailover(t *testing.T) {
+	if !isProxyTransportError(http.StatusBadGateway, "codex_upstream_error", "codex sidecar connect_error: dial tcp 1.2.3.4:443: i/o timeout", "") {
+		t.Fatal("expected sidecar connect_error 502 to classify as proxy transport error")
+	}
+	if isProxyTransportError(http.StatusBadGateway, "upstream_stream_incomplete", "upstream stream ended before sending a terminal event", "") {
+		t.Fatal("mid-stream incomplete must not classify as pre-send proxy transport error")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	_, rawKey, err := st.CreateGatewayKey(ctx, "gk-502-cap", "502-cap", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	seats := make([]scheduler.Seat, 6)
+	for i := range seats {
+		seats[i] = scheduler.Seat{
+			AccountID:      "codex-" + string(rune('a'+i)),
+			Provider:       provider.ProviderCodex,
+			Status:         hive.StatusReady,
+			MaxActive:      4,
+			Quota5hUsedPct: float64(i + 1),
+		}
+	}
+
+	var tried []string
+	var penalized []string
+	gw := &Gateway{
+		Store:    st,
+		Guard:    guard.New(guard.Config{}),
+		Strategy: scheduler.StrategyLeastUsed,
+		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
+			return seats, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			tried = append(tried, seat.AccountID)
+			if onErr := getErrorCallback(ctx); onErr != nil {
+				onErr("codex_upstream_error", "codex sidecar connect_error: proxyconnect tcp: connection refused", "")
+			}
+			return http.StatusBadGateway, true
+		},
+		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+			penalized = append(penalized, accountID)
+		},
+	}
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	reqBody, _ := json.Marshal(map[string]any{"model": "gpt-5.4", "input": "hello"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatalf("expected HTTP 502 error body when failover cap exhausted, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(tried) != defaultMaxServerErrorFailovers {
+		t.Fatalf("expected 502 failover capped at %d attempts, got %d (%v)", defaultMaxServerErrorFailovers, len(tried), tried)
+	}
+	if len(penalized) != 0 {
+		t.Fatalf("expected proxy connect_error 502 not to penalize accounts, got penalized=%v", penalized)
+	}
+}
+
+func TestNewlyCooledSeatRespectsCooldownProbeInterval(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	_, rawKey, err := st.CreateGatewayKey(ctx, "gk-probe-guard", "probe-guard", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	var cooled bool
+	var calls int
+	gw := &Gateway{
+		Store:                 st,
+		Guard:                 guard.New(guard.Config{}),
+		Strategy:              scheduler.StrategySmart,
+		QueueLimit:            -1,
+		CooldownProbeInterval: 5 * time.Second,
+		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
+			seat := scheduler.Seat{
+				AccountID:      "codex-only",
+				Provider:       provider.ProviderCodex,
+				Status:         hive.StatusReady,
+				MaxActive:      4,
+				Quota5hUsedPct: 1,
+			}
+			if cooled {
+				seat.FamilyCooldowns = map[string]time.Time{
+					provider.ModelPool(provider.ProviderCodex, "gpt-5.4"): time.Now().Add(30 * time.Second),
+				}
+			}
+			return []scheduler.Seat{seat}, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			calls++
+			if onErr := getErrorCallback(ctx); onErr != nil {
+				onErr("server_error", "upstream internal failure", "")
+			}
+			return http.StatusInternalServerError, true
+		},
+		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+			if statusCode == http.StatusInternalServerError {
+				cooled = true
+			}
+		},
+	}
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	send := func() int {
+		reqBody, _ := json.Marshal(map[string]any{"model": "gpt-5.4", "input": "hello"})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+		req.Header.Set("Authorization", "Bearer "+rawKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1st request fails with 500, cooling codex-only and stamping lastCooldownProbe.
+	if code := send(); code != http.StatusInternalServerError && code != http.StatusServiceUnavailable {
+		t.Fatalf("1st request: expected 500/503, got %d", code)
+	}
+	if calls != 1 || !cooled {
+		t.Fatalf("after 1st request: calls=%d cooled=%v", calls, cooled)
+	}
+	// 2nd immediate request must NOT speculatively re-probe codex-only within CooldownProbeInterval.
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Fatalf("2nd immediate request: expected 429 (probe throttled), got %d", code)
+	}
+	if calls != 1 {
+		t.Fatalf("expected codex-only not to be re-probed immediately, got calls=%d", calls)
 	}
 }

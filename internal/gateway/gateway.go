@@ -486,9 +486,10 @@ type Gateway struct {
 	LoadTracker            *PodLoadTracker
 	Traffic                *TrafficMeter
 	QueueLimit             int           // default 64 (< 0 disables bounded wait queue)
-	QueueWait              time.Duration // default 30s
-	CooldownProbeInterval  time.Duration // default 30s (< 0 disables speculative cooldown probing)
-	OverloadPatience       time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
+	QueueWait               time.Duration // default 30s
+	CooldownProbeInterval   time.Duration // default 30s (< 0 disables speculative cooldown probing)
+	MaxServerErrorFailovers int           // default 4 (< 0 disables cap) max 5xx/transport attempts per request
+	OverloadPatience        time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
 	OverloadRetryBase      time.Duration // default 1s (Magpie retryPause)
 	OverloadMaxRounds      int           // default 1 (1 fast pool pass + at most 1 short patience round)
 	OnUpstreamStatus       func(ctx context.Context, accountID, model string, statusCode int)
@@ -1478,6 +1479,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	lastCode := 0
 	var retryHeaders, lastHeaders map[string]string
 	overloadRounds := 0
+	serverErrAttempts := 0
 
 	for {
 		seat := claimedSeat
@@ -1714,6 +1716,13 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				// and undo the earlier account's cooldown instead of walking the whole pool.
 				plainForbiddenAlike = true
 			}
+		} else if statusForPolicy == http.StatusPaymentRequired || statusForPolicy == http.StatusBadRequest {
+			// Match Magpie routing.go (restrictedRefused / claudeAccountOff): vendor account
+			// disablement/restrictions can arrive with HTTP 402 (OpenAI deactivated_workspace)
+			// or HTTP 400 (Anthropic org disabled), not only HTTP 403.
+			if cls := ClassifyForbidden(errCode, errMsg, turnErrRaw); cls != ForbiddenPlain {
+				fClass = cls
+			}
 		}
 
 		carriedWait := provider.ParseRetryAfter(retryHeaders, time.Now())
@@ -1765,7 +1774,14 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = gw.Store.RecordGuardEvent(acctCtx, store.GuardEvent{RequestID: reqID, AccountID: seat.AccountID, GatewayKeyID: keyRec.ID, Model: meta.Model, Layer: "L3", Action: "UPSTREAM_REFUSAL", Rule: rule, LatencyMs: latencyMs})
 		}
-		if !isBusyRetryable && !unreadable && !cancelled && !policyRefused && !isTLSRecordError(statusForPolicy, errMsg, turnErrRaw) {
+		proxyTransportErr := isProxyTransportError(statusForPolicy, errCode, errMsg, turnErrRaw)
+		if !isBusyRetryable && !unreadable && !cancelled && !policyRefused && !proxyTransportErr {
+			if statusForPolicy == http.StatusPaymentRequired || statusForPolicy == http.StatusForbidden ||
+				statusForPolicy == http.StatusTooManyRequests || statusForPolicy >= 500 {
+				// Stamp cooldown probe gate on newly cooled seats so pickCooldownProbeAndAcquire
+				// never immediately re-probes a seat that just entered cooldown (Magpie handOnEvery).
+				gw.noteCooldownProbe(seat.AccountID, provider.ModelPool(reqCtx.Provider, strings.TrimSpace(meta.Model)), time.Now())
+			}
 			if seat.Provider == provider.ProviderCodex && statusForPolicy == http.StatusUnauthorized {
 				// A plain proxy 401 is not a statement about this credential.
 				if rejectedSignIn != "" && gw.OnCodexSignInRejected != nil {
@@ -1777,8 +1793,8 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 						gw.OnUnforbid(acctCtx, prevAccID, meta.Model)
 					}
 				}
-			} else if statusForPolicy == http.StatusForbidden {
-				if fClass == ForbiddenPlain {
+			} else if statusForPolicy == http.StatusForbidden || fClass != ForbiddenPlain {
+				if statusForPolicy == http.StatusForbidden && fClass == ForbiddenPlain {
 					plainForbiddenSeats = append(plainForbiddenSeats, seat.AccountID)
 				}
 				if gw.OnUpstreamForbidden != nil {
@@ -1786,14 +1802,21 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 				} else {
 					reportStatus(acctCtx, seat.AccountID, meta.Model, statusForPolicy)
 				}
-				if gw.OnAccountAlert != nil && (fClass == ForbiddenVerify || fClass == ForbiddenRestricted) {
+				if gw.OnAccountAlert != nil && (fClass == ForbiddenVerify || fClass == ForbiddenRestricted || fClass == ForbiddenNotEligible) {
 					alertCode := errCode
 					if alertCode == "" {
-						if fClass == ForbiddenVerify {
+						switch {
+						case fClass == ForbiddenVerify:
 							alertCode = "agy_verification_required"
-						} else {
+						case fClass == ForbiddenNotEligible:
+							alertCode = "agy_not_eligible"
+						case IsAccountDisabled(errCode, errMsg, turnErrRaw):
+							alertCode = "account_disabled"
+						default:
 							alertCode = "account_restricted"
 						}
+					} else if fClass == ForbiddenRestricted && !IsAccountDisabled(alertCode, errMsg, "") && IsAccountDisabled(errCode, errMsg, turnErrRaw) {
+						alertCode = "account_disabled"
 					}
 					gw.OnAccountAlert(acctCtx, seat.AccountID, alertCode, errMsg)
 				}
@@ -1822,7 +1845,16 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			nextOK   bool
 		)
 		agyUnserved := retryable && seat.Provider == provider.ProviderAgy && errCode == "agy_model_unserved"
-		canFailover := !policyRefused && (code != http.StatusBadRequest || unreadable || agyUnserved) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
+		isServerErr := statusForPolicy >= 500 && statusForPolicy != 529 && !isBusyRetryable
+		if isServerErr {
+			serverErrAttempts++
+		}
+		maxServerFails := gw.MaxServerErrorFailovers
+		if maxServerFails == 0 {
+			maxServerFails = defaultMaxServerErrorFailovers
+		}
+		serverFailBudgetExhausted := maxServerFails > 0 && isServerErr && serverErrAttempts >= maxServerFails
+		canFailover := !policyRefused && !serverFailBudgetExhausted && (code != http.StatusBadRequest || unreadable || agyUnserved || fClass != ForbiddenPlain) && retryable && !plainForbiddenAlike && r.Context().Err() == nil
 		patienceExpired := !patienceDeadline.IsZero() && !time.Now().Before(patienceDeadline)
 		if canFailover && !patienceExpired && (wake == nil || wake.replayable) {
 			if freshSeats, serr := gw.seatsForModel(r.Context(), meta.Model); serr == nil {
@@ -1911,7 +1943,7 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid_request_error", "agy_model_unserved", msg)
 			return
 		}
-		if plainForbiddenAlike {
+		if plainForbiddenAlike || (serverFailBudgetExhausted && retryable) {
 			break
 		}
 		if !canFailover {
@@ -2121,13 +2153,35 @@ func (gw *Gateway) waitForSeatAndAcquire(
 	}
 }
 
-var tlsRecordErrorRE = regexp.MustCompile(`bad record MAC|received record with version|oversized record received`)
+var (
+	tlsRecordErrorRE = regexp.MustCompile(`bad record MAC|received record with version|oversized record received`)
+	// proxyTransportErrorRE matches Magpie routing.go (failProxy: proxyDown, closedUnsentWords):
+	// sidecar/egress proxy connect or pre-send transport failures where nothing reached the vendor,
+	// so failing over must not penalize or cool down a healthy upstream account.
+	proxyTransportErrorRE = regexp.MustCompile(`(?i)\bconnect_error\b|proxyconnect|socks connect|connection refused|no route to host|network is unreachable|connection reset by peer|broken pipe|closed network connection|unexpected eof|tls handshake timeout`)
+)
 
 // isTLSRecordError matches Magpie routing.go (recordWords, #7567): a 502 carrying Go's
 // TLS record decryption errors means an intermediate proxy mangled the stream before the
 // upstream read the request. Fail over to the next candidate without resting the account.
 func isTLSRecordError(status int, errMsg, raw string) bool {
 	return status == http.StatusBadGateway && (tlsRecordErrorRE.MatchString(provider.ErrorWords(errMsg)) || tlsRecordErrorRE.MatchString(provider.ErrorWords(raw)))
+}
+
+// isProxyTransportError extends isTLSRecordError to cover Magpie's failProxy cases:
+// sidecar connect_error / egress proxy dial errors before the upstream answered.
+func isProxyTransportError(status int, errCode, errMsg, raw string) bool {
+	if status != http.StatusBadGateway {
+		return false
+	}
+	if isTLSRecordError(status, errMsg, raw) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(errCode)) {
+	case "upstream_stream_incomplete", "codex_incomplete_stream", "grok_stream_cut", "grok_upstream_read_error":
+		return false
+	}
+	return proxyTransportErrorRE.MatchString(provider.ErrorWords(errMsg)) || proxyTransportErrorRE.MatchString(provider.ErrorWords(raw))
 }
 
 func extractIncomingToolUseIDs(body []byte) []string {
@@ -2305,7 +2359,26 @@ func resolveBareProvider(
 	return preferred
 }
 
-const defaultCooldownProbeInterval = 30 * time.Second
+const (
+	defaultCooldownProbeInterval   = 30 * time.Second
+	defaultMaxServerErrorFailovers = 4
+)
+
+func (gw *Gateway) noteCooldownProbe(accountID, pool string, now time.Time) {
+	if accountID == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := accountID + "|" + pool
+	gw.probeMu.Lock()
+	if gw.lastCooldownProbe == nil {
+		gw.lastCooldownProbe = make(map[string]time.Time)
+	}
+	gw.lastCooldownProbe[key] = now
+	gw.probeMu.Unlock()
+}
 
 func (gw *Gateway) pickCooldownProbeAndAcquire(
 	seats []scheduler.Seat,

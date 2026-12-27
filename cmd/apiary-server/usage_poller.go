@@ -108,25 +108,40 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 		dir := filepath.Join(dataDir, "volumes", a.ID)
 		return workerRejection(a, dir, uResp.Header).expire(rctx, st, cooldownTracker, "usage_poller", `{"reason":"usage_401"}`)
 	}
-	if uResp.StatusCode == http.StatusForbidden {
+	if uResp.StatusCode == http.StatusForbidden || uResp.StatusCode == http.StatusPaymentRequired {
 		var errEnv struct {
 			Error struct {
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
+			Detail struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"detail"`
 		}
 		_ = json.Unmarshal(uBody, &errEnv)
-		cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
-		if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
-			alertCode := strings.TrimSpace(errEnv.Error.Code)
+		errCode := strings.TrimSpace(errEnv.Error.Code)
+		if errCode == "" {
+			errCode = strings.TrimSpace(errEnv.Detail.Code)
+		}
+		errMsg := strings.TrimSpace(errEnv.Error.Message)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(errEnv.Detail.Message)
+		}
+		cls := gateway.ClassifyForbidden(errCode, errMsg, string(uBody))
+		if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted || cls == gateway.ForbiddenNotEligible {
+			alertCode := errCode
 			if alertCode == "" {
-				if cls == gateway.ForbiddenVerify {
+				switch cls {
+				case gateway.ForbiddenVerify:
 					alertCode = "agy_verification_required"
-				} else {
+				case gateway.ForbiddenNotEligible:
+					alertCode = "agy_not_eligible"
+				default:
 					alertCode = "account_restricted"
 				}
 			}
-			alertMsg := strings.TrimSpace(errEnv.Error.Message)
+			alertMsg := errMsg
 			if alertMsg == "" {
 				alertMsg = strings.Join(strings.Fields(string(uBody)), " ")
 				if len(alertMsg) > 512 {
@@ -134,9 +149,12 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 				}
 			}
 			_ = st.SetAccountAlert(rctx, a.ID, alertCode, alertMsg)
-			if cls == gateway.ForbiddenVerify {
+			switch cls {
+			case gateway.ForbiddenVerify:
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:verify", verifyRequiredCooldown)
-			} else {
+			case gateway.ForbiddenNotEligible:
+				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:not_eligible", notEligibleAccountCooldown)
+			default:
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:restricted", restrictedAccountCooldown)
 				if gateway.IsAccountDisabled(alertCode, alertMsg, string(uBody)) {
 					cooldownTracker.ClearAccount(a.ID)

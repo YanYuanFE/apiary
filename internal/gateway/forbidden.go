@@ -24,11 +24,15 @@ const (
 	// Google ToS disabled, Claude org disabled, deactivated_workspace), mapped to a 2h rest
 	// (Magpie restrictedRest) so lifted restrictions or misclassifications recover automatically.
 	ForbiddenRestricted
+	// ForbiddenNotEligible indicates an account is currently ineligible (e.g. Antigravity
+	// eligibility/region check failure), mapped to a 24h rest so it stops waking up every 2h
+	// without permanently pausing the account.
+	ForbiddenNotEligible
 )
 
 var (
-	forbiddenVerifyRe     = regexp.MustCompile(`(?i)verify your account in your browser|verification required|please verify your account`)
-	forbiddenDisabledRe   = regexp.MustCompile(`(?i)` +
+	forbiddenVerifyRe      = regexp.MustCompile(`(?i)verify your account in your browser|verification required|please verify your account`)
+	forbiddenDisabledRe    = regexp.MustCompile(`(?i)` +
 		`this service has been disabled in this account|` +
 		`disabled in this account for violation of terms of service|` +
 		`valid license of this product|` +
@@ -37,7 +41,8 @@ var (
 		`organization has disabled claude subscription access|` +
 		`deactivated_workspace|` +
 		`account has been (?:suspended|banned|disabled)`)
-	forbiddenRestrictedRe = regexp.MustCompile(`(?i)` +
+	forbiddenNotEligibleRe = regexp.MustCompile(`(?i)eligibility check failed|not eligible for antigravity|not currently available in your location`)
+	forbiddenRestrictedRe  = regexp.MustCompile(`(?i)` +
 		`this service has been disabled in this account|` +
 		`disabled in this account for violation of terms of service|` +
 		`valid license of this product|` +
@@ -48,32 +53,35 @@ var (
 		`oauth authentication is currently not allowed for this organization|` +
 		`account can(?:'|` + "\u2019" + `|no)t receive (?:replies|responses) from claude|` +
 		`deactivated_workspace|` +
-		`account has been (?:suspended|banned|disabled)|` +
-		`eligibility check failed|not eligible for antigravity|not currently available in your location`)
+		`account has been (?:suspended|banned|disabled)`)
 )
 
-// IsAccountDisabled reports whether an upstream 403 indicates an explicit account/service
+// IsAccountDisabled reports whether an upstream 4xx indicates an explicit account/service
 // ban or permanent disablement (e.g. Google ToS ban, #3501 license invalid, deactivated workspace,
 // org disabled) that should auto-pause the account rather than keep retrying every 2 hours.
 func IsAccountDisabled(errCode, errMsg, rawBody string) bool {
 	switch strings.ToLower(strings.TrimSpace(errCode)) {
 	case "agy_account_disabled", "agy_license_invalid", "deactivated_workspace",
-		"account_suspended", "account_banned", "account_deactivated", "org_disabled":
+		"account_suspended", "account_banned", "account_deactivated", "account_disabled", "org_disabled":
 		return true
 	}
 	combined := strings.TrimSpace(provider.ErrorWords(errMsg) + " " + provider.ErrorWords(rawBody))
 	return combined != "" && forbiddenDisabledRe.MatchString(combined)
 }
 
-// ClassifyForbidden inspects the error code, message, and raw upstream body of an HTTP 403
-// response to distinguish verification holds, explicit account restrictions, and plain 403s.
+// ClassifyForbidden inspects the error code, message, and raw upstream body of an upstream 4xx
+// response to distinguish verification holds, eligibility holds, explicit account restrictions,
+// and plain 403s.
 func ClassifyForbidden(errCode, errMsg, rawBody string) ForbiddenClass {
 	code := strings.ToLower(strings.TrimSpace(errCode))
 	switch code {
 	case "agy_verification_required":
 		return ForbiddenVerify
-	case "agy_account_disabled", "agy_license_invalid", "agy_not_eligible", "deactivated_workspace",
-		"subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible", "3p_delegated_access_policy_denied":
+	case "agy_not_eligible", "subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible":
+		return ForbiddenNotEligible
+	case "agy_account_disabled", "agy_license_invalid", "deactivated_workspace",
+		"account_suspended", "account_banned", "account_deactivated", "account_disabled", "org_disabled",
+		"3p_delegated_access_policy_denied":
 		return ForbiddenRestricted
 	}
 	combined := strings.TrimSpace(provider.ErrorWords(errMsg) + " " + provider.ErrorWords(rawBody))
@@ -85,6 +93,9 @@ func ClassifyForbidden(errCode, errMsg, rawBody string) ForbiddenClass {
 	}
 	if forbiddenRestrictedRe.MatchString(combined) {
 		return ForbiddenRestricted
+	}
+	if forbiddenNotEligibleRe.MatchString(combined) {
+		return ForbiddenNotEligible
 	}
 	return ForbiddenPlain
 }

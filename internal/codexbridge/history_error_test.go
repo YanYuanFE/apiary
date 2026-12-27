@@ -427,4 +427,118 @@ func TestCodexUnreadableAmsgFallback(t *testing.T) {
 	if !changed || strings.Contains(string(out), "amsg_exact_1") || !strings.Contains(string(out), `"hi"`) {
 		t.Fatalf("expected exact amsg_exact_1 item removed, changed=%v out=%s", changed, string(out))
 	}
+
+	// 4. Named amsg_* with concurrent reasoning strips BOTH in a single retry (Magpie withoutUnreadable order).
+	both := []byte(`{"model":"gpt-6-luna","input":[{"type":"reasoning","encrypted_content":"gAAA_rs"},{"type":"agent_message","author":"/root/sub3","encrypted_content":"gAAA_amsg","content":[{"type":"input_text","text":"hello"}]}]}`)
+	out, changed = withoutRejectedCodexContentForError(both, "The encrypted content for item amsg_1234abcd could not be verified.", true)
+	if !changed || strings.Contains(string(out), "gAAA_rs") || strings.Contains(string(out), "gAAA_amsg") {
+		t.Fatalf("expected both reasoning and amsg_* stripped in one retry, changed=%v out=%s", changed, string(out))
+	}
+
+	// 5. Stripped-ID NEW_TASK agent_message explicitly refused as amsg_* replaces encrypted part while keeping header.
+	newTaskNoID := []byte(`{"model":"gpt-6-luna","input":[{"type":"agent_message","author":"/root","content":[{"type":"input_text","text":"Message Type: NEW_TASK\n"},{"type":"encrypted_content","encrypted_content":"gAAA_task_sealed"}]}]}`)
+	out, changed = withoutRejectedCodexContentForError(newTaskNoID, "The encrypted content for item amsg_99887766 could not be verified.", true)
+	if !changed || strings.Contains(string(out), "gAAA_task_sealed") || !strings.Contains(string(out), "Message Type: NEW_TASK") {
+		t.Fatalf("expected explicitly refused NEW_TASK seal replaced while keeping header, changed=%v out=%s", changed, string(out))
+	}
+}
+
+func TestCodexItemSealAndObjectFunctionOutputStripped(t *testing.T) {
+	body := []byte(`{
+		"model":"gpt-6-luna",
+		"input":[
+			{"type":"compaction","encrypted_content":"owned-checkpoint"},
+			{"type":"web_search_call","action":{"type":"search"},"encrypted_content":"gAAA_ws_seal"},
+			{"type":"function_call","call_id":"call_obj","name":"inspect","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_obj","output":{"type":"encrypted_content","encrypted_content":"gAAA_obj_out"}}
+		]
+	}`)
+	out, changed := withoutRejectedCodexContent(body, true)
+	if !changed {
+		t.Fatalf("expected web_search_call seal and object function_call_output stripped")
+	}
+	got := string(out)
+	if strings.Contains(got, "gAAA_ws_seal") || strings.Contains(got, "gAAA_obj_out") {
+		t.Fatalf("expected foreign seals stripped, got %s", got)
+	}
+	if !strings.Contains(got, "owned-checkpoint") {
+		t.Fatalf("expected protected compaction checkpoint preserved, got %s", got)
+	}
+}
+
+func TestCodexRefusedSealsProactiveCache(t *testing.T) {
+	var attempts atomic.Int32
+	var turn2Body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(426)
+			return
+		}
+		reqBody, _ := io.ReadAll(r.Body)
+		n := attempts.Add(1)
+		if strings.Contains(string(reqBody), "gAAA_foreign_1") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content for item rs_foreign could not be verified."}}`)
+			return
+		}
+		if n >= 3 {
+			turn2Body = reqBody
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	h := socketWorker(t, server)
+	h.basePrompts["gpt-6-luna"] = "base"
+
+	// Turn 1: foreign seal causes 1 internal 400 retry, recovers, and records hash in refusedSeals.
+	turn1 := `{"model":"gpt-6-luna","stream":true,"prompt_cache_key":"conv-1","input":[{"type":"reasoning","encrypted_content":"gAAA_foreign_1"},{"role":"user","content":"turn 1"}]}`
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(turn1))
+	req1.Header.Set("X-Apiary-Gateway-Key-Id", "gk-test")
+	w1 := httptest.NewRecorder()
+	h.handleResponses(w1, req1)
+	if w1.Code != http.StatusOK || attempts.Load() != 2 {
+		t.Fatalf("turn 1: status=%d attempts=%d body=%s", w1.Code, attempts.Load(), w1.Body.String())
+	}
+
+	// Turn 2: same conversation resends gAAA_foreign_1 plus a new seal gAAA_local_2.
+	// refusedSeals proactively strips gAAA_foreign_1 before sending, keeping gAAA_local_2 intact -> 0 retries!
+	turn2 := `{"model":"gpt-6-luna","stream":true,"prompt_cache_key":"conv-1","input":[{"type":"reasoning","encrypted_content":"gAAA_foreign_1"},{"type":"reasoning","encrypted_content":"gAAA_local_2"},{"role":"user","content":"turn 2"}]}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(turn2))
+	req2.Header.Set("X-Apiary-Gateway-Key-Id", "gk-test")
+	w2 := httptest.NewRecorder()
+	h.handleResponses(w2, req2)
+	if w2.Code != http.StatusOK || attempts.Load() != 3 {
+		t.Fatalf("turn 2 expected 1 upstream attempt (total 3), got status=%d attempts=%d body=%s", w2.Code, attempts.Load(), w2.Body.String())
+	}
+	if strings.Contains(string(turn2Body), "gAAA_foreign_1") {
+		t.Fatalf("expected foreign seal proactively stripped on turn 2, got %s", string(turn2Body))
+	}
+	if !strings.Contains(string(turn2Body), "gAAA_local_2") {
+		t.Fatalf("expected new local seal preserved on turn 2, got %s", string(turn2Body))
+	}
+
+	// Thread-level fallback (no prompt_cache_key): different turn_id on same thread_id must still hit cache.
+	if got := sealScopeKey("acc-1", "gk-test", "", ""); got != "" {
+		t.Fatalf("expected empty scope when both cacheKey and threadID are empty, got %q", got)
+	}
+	t1Thread := `{"model":"gpt-6-luna","stream":true,"input":[{"type":"reasoning","encrypted_content":"gAAA_foreign_1"},{"role":"user","content":"thread turn 1"}]}`
+	reqT1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(t1Thread))
+	reqT1.Header.Set("X-Apiary-Gateway-Key-Id", "gk-test")
+	reqT1.Header.Set("X-Codex-Turn-Metadata", `{"thread_id":"thr-1","turn_id":"turn-a"}`)
+	wT1 := httptest.NewRecorder()
+	h.handleResponses(wT1, reqT1)
+	if wT1.Code != http.StatusOK || attempts.Load() != 5 {
+		t.Fatalf("thread turn 1 expected 2 upstream attempts (total 5), got status=%d attempts=%d body=%s", wT1.Code, attempts.Load(), wT1.Body.String())
+	}
+	t2Thread := `{"model":"gpt-6-luna","stream":true,"input":[{"type":"reasoning","encrypted_content":"gAAA_foreign_1"},{"role":"user","content":"thread turn 2"}]}`
+	reqT2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(t2Thread))
+	reqT2.Header.Set("X-Apiary-Gateway-Key-Id", "gk-test")
+	reqT2.Header.Set("X-Codex-Turn-Metadata", `{"thread_id":"thr-1","turn_id":"turn-b"}`)
+	wT2 := httptest.NewRecorder()
+	h.handleResponses(wT2, reqT2)
+	if wT2.Code != http.StatusOK || attempts.Load() != 6 {
+		t.Fatalf("thread turn 2 expected 1 upstream attempt via thread_id cache hit (total 6), got status=%d attempts=%d body=%s", wT2.Code, attempts.Load(), wT2.Body.String())
+	}
 }

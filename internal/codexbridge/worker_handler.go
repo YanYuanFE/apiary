@@ -36,6 +36,8 @@ type WorkerHandler struct {
 	turnStateMu     sync.Mutex
 	turnStates      codexTurnCache // (gateway key, thread + turn) -> state
 	knownTurnStates codexTurnCache // (gateway key, state) -> last seen
+
+	refusedSeals refusedSealCache // per-(account, conversation) refused encrypted_content hashes
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -291,6 +293,7 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		cacheKey = strings.TrimSpace(r.Header.Get("Session-Id"))
 	}
 	turnKey := extractCodexTurnKey(r.Header, prepared.turn.Thread, prepared.turn.Turn)
+	threadID := extractCodexThreadID(r.Header, prepared.turn.Thread)
 	incomingTurnState := prepared.turnState
 	if incomingTurnState == "" {
 		incomingTurnState = strings.TrimSpace(r.Header.Get("X-Codex-Turn-State"))
@@ -301,16 +304,34 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 		client.Set(liteHeader, "true")
 	}
 	protectedCheckpoint := r.Header.Get("X-Apiary-Checkpoint") == "1"
+	gwKeyID := strings.TrimSpace(r.Header.Get("X-Apiary-Gateway-Key-Id"))
 	var agentMsgRetried bool
 	var schemaFormatRetried bool
+	var preStrippedSeals bool
 	// At most one retry without stale reasoning, then one without a
 	// foreign compaction if that too was explicitly refused.
 	contentRetries := 0
 	for {
 		c, err := h.tm.credentials(r.Context(), false, nil)
+		sealScope := ""
+		if err == nil {
+			accountID := ""
+			if c != nil {
+				accountID = strings.TrimSpace(c.AccountID)
+			}
+			sealScope = sealScopeKey(accountID, gwKeyID, cacheKey, threadID)
+			if !preStrippedSeals && sealScope != "" && hasEncryptedBytes(body) {
+				preStrippedSeals = true
+				if remembered := h.refusedSeals.lookup(sealScope, time.Now()); len(remembered) > 0 {
+					if stripped, changed := withoutRememberedCodexSeals(body, remembered); changed {
+						body = stripped
+					}
+				}
+			}
+		}
 		var resp *http.Response
 		if err == nil {
-			resp, err = h.doUpstream(r.Context(), r.Header.Get("X-Apiary-Gateway-Key-Id"), body, cacheKey, turnKey, incomingTurnState, client, c)
+			resp, err = h.doUpstream(r.Context(), gwKeyID, body, cacheKey, turnKey, incomingTurnState, client, c)
 		}
 		if err != nil {
 			if errors.Is(err, ErrAuthExpired) {
@@ -331,8 +352,13 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			w.Header().Set("X-Apiary-No-Retry", "1")
 		}
 		if resp.StatusCode < 400 {
-			if !noRetry && contentRetries < 2 && bytes.Contains(body, []byte(`"encrypted_content"`)) && rejectedHistoryPrelude(r.Context(), resp) {
+			if !noRetry && contentRetries < 2 && hasEncryptedBytes(body) && rejectedHistoryPrelude(r.Context(), resp) {
 				if stripped, changed := withoutRejectedCodexContent(body, protectedCheckpoint); changed {
+					if sealScope != "" {
+						if removed := diffRemovedSealHashes(body, stripped); len(removed) > 0 {
+							h.refusedSeals.remember(sealScope, removed, time.Now())
+						}
+					}
 					resp.Body.Close()
 					body, contentRetries = stripped, contentRetries+1
 					continue
@@ -372,6 +398,11 @@ func (h *WorkerHandler) sendPreparedResponses(w http.ResponseWriter, r *http.Req
 			}
 		} else if !noRetry && contentRetries < 2 && !progress.started && provider.RejectedHistory(failure) {
 			if stripped, changed := withoutRejectedCodexContentForError(body, failure.Message, protectedCheckpoint); changed {
+				if sealScope != "" {
+					if removed := diffRemovedSealHashes(body, stripped); len(removed) > 0 {
+						h.refusedSeals.remember(sealScope, removed, time.Now())
+					}
+				}
 				body, contentRetries = stripped, contentRetries+1
 				continue
 			}

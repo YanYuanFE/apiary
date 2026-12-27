@@ -214,7 +214,7 @@ func stripEncryptedContentParts(parts []any) ([]any, bool) {
 			keptParts = append(keptParts, pr)
 			continue
 		}
-		if pt, _ := pm["type"].(string); pt == "encrypted_content" {
+		if pt, _ := pm["type"].(string); pt == "encrypted_content" || pt == "encrypted_function_output" {
 			changed = true
 			continue
 		}
@@ -222,16 +222,60 @@ func stripEncryptedContentParts(parts []any) ([]any, bool) {
 			delete(pm, "encrypted_content")
 			changed = true
 		}
+		if _, hasEncOut := pm["encrypted_output"]; hasEncOut {
+			delete(pm, "encrypted_output")
+			changed = true
+		}
+		if nested, ok := pm["content"].([]any); ok {
+			if keptNested, nestedChanged := stripEncryptedContentParts(nested); nestedChanged {
+				pm["content"] = keptNested
+				changed = true
+			}
+		}
 		keptParts = append(keptParts, pm)
 	}
 	return keptParts, changed
 }
 
-// withoutEncryptedFunctionOutput strips encrypted_content parts from a
-// function_call_output or custom_tool_call_output item's output array while
-// preserving readable text/image parts and leaving compaction items untouched.
-func withoutEncryptedFunctionOutput(raw []byte) ([]byte, bool) {
+// withoutItemSeal matches Magpie's affinity.go withoutItemSeal: strips top-level
+// encrypted_content from any non-seal-carrier item (message, function_call,
+// web_search_call, mcp_call, etc.) while keeping every other field intact.
+func withoutItemSeal(raw []byte) ([]byte, bool) {
 	if !bytes.Contains(raw, []byte("encrypted_content")) {
+		return nil, false
+	}
+	var item map[string]json.RawMessage
+	if json.Unmarshal(raw, &item) != nil {
+		return nil, false
+	}
+	var typ string
+	_ = json.Unmarshal(item["type"], &typ)
+	switch typ {
+	case "reasoning", "compaction", "compaction_summary", "context_compaction", "agent_message":
+		return nil, false
+	}
+	rawEnc, ok := item["encrypted_content"]
+	if !ok {
+		return nil, false
+	}
+	var enc string
+	if json.Unmarshal(rawEnc, &enc) != nil || enc == "" {
+		return nil, false
+	}
+	delete(item, "encrypted_content")
+	out, err := json.Marshal(item)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// withoutEncryptedFunctionOutput strips encrypted_content / encrypted_output parts
+// from a function_call_output, custom_tool_call_output, or local_shell_call_output
+// item (supporting both array and object output forms) while preserving readable
+// text/image parts and leaving compaction items untouched.
+func withoutEncryptedFunctionOutput(raw []byte) ([]byte, bool) {
+	if !hasEncryptedBytes(raw) {
 		return nil, false
 	}
 	var item map[string]json.RawMessage
@@ -250,18 +294,53 @@ func withoutEncryptedFunctionOutput(raw []byte) ([]byte, bool) {
 		delete(item, "encrypted_content")
 		changed = true
 	}
-	if rawOut, ok := item["output"]; ok && len(rawOut) > 0 {
-		var parts []any
+	if _, hasTopEncOut := item["encrypted_output"]; hasTopEncOut {
+		delete(item, "encrypted_output")
+		changed = true
+	}
+	if rawOut, ok := item["output"]; ok && len(rawOut) > 0 && hasEncryptedBytes(rawOut) {
+		var parsed any
 		dec := json.NewDecoder(bytes.NewReader(rawOut))
 		dec.UseNumber()
-		if dec.Decode(&parts) == nil {
-			if kept, partsChanged := stripEncryptedContentParts(parts); partsChanged {
-				if len(kept) == 0 {
-					item["output"] = json.RawMessage(`""`)
-				} else if b, err := json.Marshal(kept); err == nil {
-					item["output"] = b
+		if dec.Decode(&parsed) == nil {
+			switch outVal := parsed.(type) {
+			case []any:
+				if kept, partsChanged := stripEncryptedContentParts(outVal); partsChanged {
+					if len(kept) == 0 {
+						item["output"] = json.RawMessage(`""`)
+					} else if b, err := json.Marshal(kept); err == nil {
+						item["output"] = b
+					}
+					changed = true
 				}
-				changed = true
+			case map[string]any:
+				pt, _ := outVal["type"].(string)
+				if pt == "encrypted_content" || pt == "encrypted_function_output" {
+					item["output"] = json.RawMessage(`""`)
+					changed = true
+				} else {
+					objChanged := false
+					if _, hasEnc := outVal["encrypted_content"]; hasEnc {
+						delete(outVal, "encrypted_content")
+						objChanged = true
+					}
+					if _, hasEncOut := outVal["encrypted_output"]; hasEncOut {
+						delete(outVal, "encrypted_output")
+						objChanged = true
+					}
+					if nested, ok := outVal["content"].([]any); ok {
+						if keptNested, nestedChanged := stripEncryptedContentParts(nested); nestedChanged {
+							outVal["content"] = keptNested
+							objChanged = true
+						}
+					}
+					if objChanged {
+						if b, err := json.Marshal(outVal); err == nil {
+							item["output"] = b
+							changed = true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -276,14 +355,13 @@ func withoutEncryptedFunctionOutput(raw []byte) ([]byte, bool) {
 }
 
 // withoutSealedAgentMessage replaces encrypted_content parts inside an
-// agent_message item when it carries "Message Type: MESSAGE" or "Message Type: FINAL_ANSWER"
-// (or when allowNonTask is true for any agent_message not marked NEW_TASK),
+// agent_message item when it carries "Message Type: MESSAGE" or "Message Type: FINAL_ANSWER",
 // leaving NEW_TASK items untouched, matching Magpie #7830.
 func withoutSealedAgentMessage(raw []byte) ([]byte, bool) {
-	return withoutSealedAgentMessageMode(raw, false)
+	return withoutSealedAgentMessageMode(raw, false, false)
 }
 
-func withoutSealedAgentMessageMode(raw []byte, allowNonTask bool) ([]byte, bool) {
+func withoutSealedAgentMessageMode(raw []byte, allowNonTask, allowNewTask bool) ([]byte, bool) {
 	var item map[string]json.RawMessage
 	if json.Unmarshal(raw, &item) != nil {
 		return nil, false
@@ -321,7 +399,8 @@ func withoutSealedAgentMessageMode(raw []byte, allowNonTask bool) ([]byte, bool)
 			}
 		}
 	}
-	if !hasSealed || (!isMessage && !(allowNonTask && !isNewTask)) {
+	allowed := isMessage || (allowNonTask && !isNewTask) || (allowNewTask && isNewTask)
+	if !hasSealed || !allowed {
 		return nil, false
 	}
 	if hasTopEnc {
@@ -329,10 +408,7 @@ func withoutSealedAgentMessageMode(raw []byte, allowNonTask bool) ([]byte, bool)
 	}
 	var author string
 	_ = json.Unmarshal(item["author"], &author)
-	if author == "" {
-		author = "another agent"
-	}
-	note := "[This message from " + author + " was sealed by the server that answered that agent, and only that server can open it, so it was left out here. An agent's final result still reaches the agent that spawned it as text.]"
+	note := sealedAgentMessageNote(author)
 	if len(parts) > 0 {
 		for i, p := range parts {
 			if c, _ := p["encrypted_content"].(string); p["type"] == "encrypted_content" && c != "" {
@@ -372,7 +448,7 @@ func withoutNamedUnreadableItem(body []byte, itemID string) ([]byte, bool) {
 		if json.Unmarshal(raw, &it) == nil && it.ID == itemID {
 			found = true
 			if it.Type == "agent_message" {
-				if rewritten, ok := withoutSealedAgentMessageMode(raw, true); ok {
+				if rewritten, ok := withoutSealedAgentMessageMode(raw, true, false); ok {
 					kept = append(kept, rewritten)
 					continue
 				}
@@ -389,48 +465,69 @@ func withoutNamedUnreadableItem(body []byte, itemID string) ([]byte, bool) {
 	return out, err == nil
 }
 
-// withoutRejectedCodexContentForError aligns with Magpie's withoutUnreadable:
-// first runs standard foreign-history stripping (reasoning, MESSAGE/FINAL_ANSWER
-// agent_message seals, and encrypted function_call_output parts); if nothing
-// changed and the error names a specific unreadable item ID (such as amsg_*),
-// strips that item by ID or strips non-NEW_TASK sealed agent_message payloads.
-func withoutRejectedCodexContentForError(body []byte, errMsg string, protectedCheckpoint bool) ([]byte, bool) {
-	if out, ok := withoutRejectedCodexContent(body, protectedCheckpoint); ok {
-		return out, true
+func withoutSealedAgentMessagesInBody(body []byte, allowNonTask, allowNewTask bool) ([]byte, bool) {
+	var m map[string]json.RawMessage
+	var items []json.RawMessage
+	if json.Unmarshal(body, &m) != nil || json.Unmarshal(m["input"], &items) != nil {
+		return nil, false
 	}
+	kept := make([]json.RawMessage, 0, len(items))
+	changed := false
+	for _, raw := range items {
+		if rewritten, ok := withoutSealedAgentMessageMode(raw, allowNonTask, allowNewTask); ok {
+			raw = rewritten
+			changed = true
+		}
+		kept = append(kept, raw)
+	}
+	if !changed {
+		return nil, false
+	}
+	m["input"], _ = json.Marshal(kept)
+	out, err := json.Marshal(m)
+	return out, err == nil
+}
+
+// withoutRejectedCodexContentForError aligns with Magpie's withoutUnreadable:
+// when the error names a specific unreadable item ID (such as amsg_*), strip
+// that item first (or strip sealed agent_message payloads when OpenAI's server-side
+// amsg_* ID is not echoed in the request), and also sweep sibling foreign seals
+// (reasoning, encrypted function outputs, non-compaction item seals) in the same
+// retry so contentRetries is never exhausted before reaching the refused item.
+func withoutRejectedCodexContentForError(body []byte, errMsg string, protectedCheckpoint bool) ([]byte, bool) {
 	if sub := unreadableItemRE.FindStringSubmatch(errMsg); sub != nil {
 		itemID := sub[1]
+		var cur []byte
+		namedChanged := false
 		if out, ok := withoutNamedUnreadableItem(body, itemID); ok {
-			return out, true
-		}
-		if strings.HasPrefix(strings.ToLower(itemID), "amsg_") {
-			var m map[string]json.RawMessage
-			var items []json.RawMessage
-			if json.Unmarshal(body, &m) == nil && json.Unmarshal(m["input"], &items) == nil {
-				kept := make([]json.RawMessage, 0, len(items))
-				changed := false
-				for _, raw := range items {
-					if rewritten, ok := withoutSealedAgentMessageMode(raw, true); ok {
-						raw = rewritten
-						changed = true
-					}
-					kept = append(kept, raw)
-				}
-				if changed {
-					m["input"], _ = json.Marshal(kept)
-					out, err := json.Marshal(m)
-					return out, err == nil
-				}
+			cur, namedChanged = out, true
+		} else if strings.HasPrefix(strings.ToLower(itemID), "amsg_") {
+			if out, ok := withoutSealedAgentMessagesInBody(body, true, false); ok {
+				cur, namedChanged = out, true
+			} else if out, ok := withoutSealedAgentMessagesInBody(body, true, true); ok {
+				// OpenAI explicitly refused an amsg_* item and the only remaining
+				// sealed agent_message is a NEW_TASK whose ID was stripped; replace
+				// its encrypted payload with the explanatory note so the retry can succeed.
+				cur, namedChanged = out, true
 			}
 		}
+		if namedChanged {
+			// Also sweep sibling foreign seals in the same retry while keeping
+			// any protected checkpoint intact.
+			if swept, ok := withoutRejectedCodexContent(cur, true); ok {
+				cur = swept
+			}
+			return cur, true
+		}
 	}
-	return nil, false
+	return withoutRejectedCodexContent(body, protectedCheckpoint)
 }
 
 // Remove foreign reasoning, sealed agent_message MESSAGE/FINAL_ANSWER items,
-// and encrypted function_call_output parts first. A compaction may be the only
+// encrypted function_call_output parts, and top-level encrypted_content on
+// non-compaction items (Magpie withoutSeals). A compaction may be the only
 // copy of earlier turns, and may still be readable by this account; NEW_TASK
-// agent_message items stay untouched.
+// agent_message items stay untouched unless explicitly refused by ID.
 func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte, bool) {
 	// Only unrecognized foreign compactions can be removed. A known
 	// writer's refusal must reach the caller even when all else is text.
@@ -440,11 +537,7 @@ func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte,
 		}
 		return stripAllEncryptedContentFromBody(body)
 	}
-	if !bytes.Contains(body, []byte(`"reasoning"`)) &&
-		!bytes.Contains(body, []byte(`"agent_message"`)) &&
-		!bytes.Contains(body, []byte(`"function_call_output"`)) &&
-		!bytes.Contains(body, []byte(`"custom_tool_call_output"`)) &&
-		!bytes.Contains(body, []byte(`"local_shell_call_output"`)) {
+	if !bytes.Contains(body, []byte(`"reasoning"`)) && !hasEncryptedBytes(body) {
 		return dropForeign()
 	}
 	var m map[string]json.RawMessage
@@ -468,6 +561,13 @@ func withoutRejectedCodexContent(body []byte, protectedCheckpoint bool) ([]byte,
 				}
 			case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
 				if rewritten, ok := withoutEncryptedFunctionOutput(raw); ok {
+					raw = rewritten
+					changed = true
+				}
+			case "compaction", "compaction_summary", "context_compaction":
+				// Preserved in pass 1; handled by dropForeign when !protectedCheckpoint.
+			default:
+				if rewritten, ok := withoutItemSeal(raw); ok {
 					raw = rewritten
 					changed = true
 				}

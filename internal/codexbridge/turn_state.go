@@ -75,6 +75,19 @@ func CallKind(h http.Header, body []byte) string {
 	return strings.TrimSpace(meta.Source)
 }
 
+func extractCodexThreadID(hdr http.Header, thread string) string {
+	if thread = strings.TrimSpace(thread); thread != "" {
+		return thread
+	}
+	if raw := hdr.Get("X-Codex-Turn-Metadata"); raw != "" {
+		var m codexTurnMetadata
+		if json.Unmarshal([]byte(raw), &m) == nil {
+			return strings.TrimSpace(m.Thread)
+		}
+	}
+	return ""
+}
+
 // A thread spans many turns. Never use its prompt cache key alone to
 // associate a new turn with the last state returned by the upstream.
 func extractCodexTurnKey(hdr http.Header, thread, turn string) string {

@@ -1092,9 +1092,22 @@ func main() {
 			}
 		},
 		OnUpstreamStatusDetail: func(ctx context.Context, accountID, model string, statusCode int, errCode string, retryAfter time.Duration) {
+			var (
+				accLoaded bool
+				cachedAcc *store.HiveAccount
+			)
+			resolveAccount := func() *store.HiveAccount {
+				if !accLoaded {
+					accLoaded = true
+					if acc, err := st.GetHiveAccount(ctx, accountID); err == nil {
+						cachedAcc = acc
+					}
+				}
+				return cachedAcc
+			}
 			resolvePool := func() string {
 				pool := provider.ModelFamily(model)
-				if acc, err := st.GetHiveAccount(ctx, accountID); err == nil && acc != nil {
+				if acc := resolveAccount(); acc != nil {
 					pool = accountModelPool(*acc, model)
 				}
 				return pool
@@ -1150,7 +1163,15 @@ func main() {
 				}
 			default:
 				pool := resolvePool()
-				if dur, ok := cooldownTracker.RecordFailureWithWait(accountID, pool, statusCode, retryAfter, time.Now()); ok {
+				waitHint := retryAfter
+				if statusCode == http.StatusPaymentRequired {
+					if acc := resolveAccount(); acc != nil && acc.Provider == provider.ProviderCodex {
+						if waitHint < codexCreditExhaustedCooldown {
+							waitHint = codexCreditExhaustedCooldown
+						}
+					}
+				}
+				if dur, ok := cooldownTracker.RecordFailureWithWait(accountID, pool, statusCode, waitHint, time.Now()); ok {
 					// Record 402 Payment Required and explicit quota-exhausted 429s under quota:<pool>
 					// so they populate Seat.ExhaustedPools and are NOT speculatively probed every 30s.
 					key := pool
@@ -1177,6 +1198,11 @@ func main() {
 				// Magpie verifyRest (30m): account-wide non-probeable hold under hold:verify so
 				// usage_poller/mergeAgyWindows never wipes it and it never gets hammered every 30s.
 				_ = st.RecordFamilyCooldown(ctx, accountID, "hold:verify", verifyRequiredCooldown)
+				eventBus.Broadcast("refresh")
+			case gateway.ForbiddenNotEligible:
+				// Ineligible account (e.g. agy_not_eligible / location check): hold 24h without
+				// auto-pausing so it stops waking up every 2h while still recovering if eligibility changes.
+				_ = st.RecordFamilyCooldown(ctx, accountID, "hold:not_eligible", notEligibleAccountCooldown)
 				eventBus.Broadcast("refresh")
 			case gateway.ForbiddenRestricted:
 				// Magpie restrictedRest (2h): account-wide non-probeable hold under hold:restricted
@@ -1942,29 +1968,50 @@ func main() {
 			if uResp.StatusCode != http.StatusOK {
 				if uResp.StatusCode == http.StatusUnauthorized && workerRejection(*acc, volDir, uResp.Header).expire(r.Context(), st, cooldownTracker, "usage_probe", `{"reason":"usage_401"}`) {
 					eventBus.Broadcast("refresh")
-				} else if uResp.StatusCode == http.StatusForbidden {
+				} else if uResp.StatusCode == http.StatusForbidden || uResp.StatusCode == http.StatusPaymentRequired {
 					var errEnv struct {
 						Error struct {
 							Code    string `json:"code"`
 							Message string `json:"message"`
 						} `json:"error"`
+						Detail struct {
+							Code    string `json:"code"`
+							Message string `json:"message"`
+						} `json:"detail"`
 					}
 					_ = json.Unmarshal(uBody, &errEnv)
-					cls := gateway.ClassifyForbidden(errEnv.Error.Code, errEnv.Error.Message, string(uBody))
-					if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
-						alertCode := strings.TrimSpace(errEnv.Error.Code)
+					errCode := strings.TrimSpace(errEnv.Error.Code)
+					if errCode == "" {
+						errCode = strings.TrimSpace(errEnv.Detail.Code)
+					}
+					errMsg := strings.TrimSpace(errEnv.Error.Message)
+					if errMsg == "" {
+						errMsg = strings.TrimSpace(errEnv.Detail.Message)
+					}
+					cls := gateway.ClassifyForbidden(errCode, errMsg, string(uBody))
+					if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted || cls == gateway.ForbiddenNotEligible {
+						alertCode := errCode
 						if alertCode == "" {
-							if cls == gateway.ForbiddenVerify {
+							switch cls {
+							case gateway.ForbiddenVerify:
 								alertCode = "agy_verification_required"
-							} else {
+							case gateway.ForbiddenNotEligible:
+								alertCode = "agy_not_eligible"
+							default:
 								alertCode = "account_restricted"
 							}
 						}
-						_ = st.SetAccountAlert(r.Context(), accountID, alertCode, errEnv.Error.Message)
-						if cls == gateway.ForbiddenVerify {
+						_ = st.SetAccountAlert(r.Context(), accountID, alertCode, errMsg)
+						switch cls {
+						case gateway.ForbiddenVerify:
 							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:verify", verifyRequiredCooldown)
-						} else {
+						case gateway.ForbiddenNotEligible:
+							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:not_eligible", notEligibleAccountCooldown)
+						default:
 							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:restricted", restrictedAccountCooldown)
+							if gateway.IsAccountDisabled(alertCode, errMsg, string(uBody)) {
+								pauseAccountAsync(r.Context(), accountID, alertCode, "auto-paused: "+alertCode)
+							}
 						}
 						eventBus.Broadcast("refresh")
 					}

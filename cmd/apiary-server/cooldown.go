@@ -12,10 +12,12 @@ const (
 	overloadCooldownDuration  = 30 * time.Second
 	rateLimitBase             = time.Minute
 	rateLimitRestMost         = 30 * time.Minute
-	quotaExhaustedCooldown    = 15 * time.Minute
-	creditExhaustedCooldown   = 30 * time.Minute
-	verifyRequiredCooldown    = 30 * time.Minute
-	restrictedAccountCooldown = 2 * time.Hour
+	quotaExhaustedCooldown       = 15 * time.Minute
+	creditExhaustedCooldown      = 30 * time.Minute
+	codexCreditExhaustedCooldown = 5 * time.Hour // Magpie chatgptCreditRest
+	verifyRequiredCooldown       = 30 * time.Minute
+	restrictedAccountCooldown    = 2 * time.Hour
+	notEligibleAccountCooldown   = 24 * time.Hour
 	errorCooldownBase         = 30 * time.Second
 	errorCooldownMax          = 5 * time.Minute
 	backoffForgetAfter        = 30 * time.Minute
@@ -140,12 +142,17 @@ func (t *accountCooldownTracker) RecordFailureWithWait(accountID, pool string, s
 
 	switch statusCode {
 	case http.StatusPaymentRequired:
-		// Out-of-credit / exhausted usage balance (e.g. Grok 402): rest 30m (Magpie creditRest)
-		// so healthy sibling accounts take traffic immediately.
-		until := now.Add(creditExhaustedCooldown)
+		// Out-of-credit / exhausted usage balance: rest 30m by default (Magpie creditRest),
+		// or honor a longer provider-specific rest hint (e.g. Magpie chatgptCreditRest = 5h)
+		// capped at 24h so healthy sibling accounts take traffic immediately.
+		dur := creditExhaustedCooldown
+		if retryAfter > dur {
+			dur = min(retryAfter, notEligibleAccountCooldown)
+		}
+		until := now.Add(dur)
 		if e == nil {
 			t.entries[key] = &cooldownEntry{kind: cooldownKindCredit, until: until, updated: now}
-			return creditExhaustedCooldown, true
+			return dur, true
 		}
 		e.kind = cooldownKindCredit
 		e.failures = 0

@@ -79,10 +79,15 @@ func TestAccountCooldownTrackerMagpieBackoff(t *testing.T) {
 		t.Fatalf("post-success 502: got %v, want 30s", dur)
 	}
 
-	// 4. 402 Payment Required (e.g. Grok exhausted balance) rests for 30m.
+	// 4. 402 Payment Required (e.g. Grok exhausted balance) rests for 30m by default,
+	//    and honors Codex's 5h chatgptCreditRest hint when supplied.
 	dur, ok = tr.RecordFailure("acc-grok", "default", http.StatusPaymentRequired, cur)
 	if !ok || dur != 30*time.Minute {
 		t.Fatalf("402 payment required: got dur=%v ok=%v, want 30m", dur, ok)
+	}
+	dur, ok = tr.RecordFailureWithWait("acc-codex", "codex", http.StatusPaymentRequired, codexCreditExhaustedCooldown, cur)
+	if !ok || dur != 5*time.Hour {
+		t.Fatalf("codex 402 payment required: got dur=%v ok=%v, want 5h", dur, ok)
 	}
 
 	// 5. Plain 403 uses exponential backoff (never permanent ban) and UndoFailure reverts it cleanly.
