@@ -68,10 +68,12 @@ func main() {
 			volumeDir = envOr("CODEX_HOME", filepath.Join(homeDir, ".codex"))
 		}
 		handler = codexbridge.NewWorkerHandler(codexbridge.Config{
-			VolumeDir:    volumeDir,
-			IssuerURL:    os.Getenv("APIARY_CODEX_ISSUER"),
-			CodexBaseURL: os.Getenv("APIARY_CODEX_BASE_URL"),
-			ClientKind:   os.Getenv("APIARY_CODEX_CLIENT"),
+			AccountID:      os.Getenv("APIARY_ACCOUNT_ID"),
+			InstallationID: envOr("APIARY_INSTALLATION_ID", os.Getenv("container_uuid")),
+			VolumeDir:      volumeDir,
+			IssuerURL:      os.Getenv("APIARY_CODEX_ISSUER"),
+			CodexBaseURL:   os.Getenv("APIARY_CODEX_BASE_URL"),
+			ClientKind:     os.Getenv("APIARY_CODEX_CLIENT"),
 		})
 	case provider.ProviderGrok:
 		if volumeDir == "" {

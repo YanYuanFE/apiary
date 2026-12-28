@@ -21,12 +21,13 @@ import (
 )
 
 type localWorkerSpec struct {
-	AccountID  string
-	Provider   provider.ProviderName
-	VolumeDir  string
-	SockPath   string
-	ProxyURL   string
-	RuntimeBin string
+	AccountID      string
+	InstallationID string
+	Provider       provider.ProviderName
+	VolumeDir      string
+	SockPath       string
+	ProxyURL       string
+	RuntimeBin     string
 }
 
 type localWorkerRunner interface {
@@ -118,11 +119,13 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			return fmt.Errorf("invalid proxy url for codex worker: %w", err)
 		}
 		handler = codexbridge.NewWorkerHandler(codexbridge.Config{
-			VolumeDir:    spec.VolumeDir,
-			IssuerURL:    os.Getenv("APIARY_CODEX_ISSUER"),
-			CodexBaseURL: os.Getenv("APIARY_CODEX_BASE_URL"),
-			ClientKind:   os.Getenv("APIARY_CODEX_CLIENT"),
-			HTTPClient:   codexCli,
+			AccountID:      spec.AccountID,
+			InstallationID: spec.InstallationID,
+			VolumeDir:      spec.VolumeDir,
+			IssuerURL:      os.Getenv("APIARY_CODEX_ISSUER"),
+			CodexBaseURL:   os.Getenv("APIARY_CODEX_BASE_URL"),
+			ClientKind:     os.Getenv("APIARY_CODEX_CLIENT"),
+			HTTPClient:     codexCli,
 		})
 	case provider.ProviderGrok:
 		httpCli, err := buildProxyHTTPClient(spec.ProxyURL)

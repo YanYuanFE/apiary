@@ -605,6 +605,9 @@ func (r Runner) Execute(ctx context.Context, p Profile) Result {
 		(audioResp.errCode != "" && strings.Contains(lowerAudioErr, "audio"))
 
 	switch {
+	case audioResp.errCode == "" && audioResp.reply != "" && isAudioRefusalReply(audioResp.reply):
+		res.AudioStatus = VerdictDegraded
+		audioChk.Status = VerdictDegraded
 	case audioResp.errCode == "" && audioResp.reply != "":
 		res.AudioStatus = VerdictOK
 		if audioResp.topP == nil || isNormalTopP(audioResp.topP) {
@@ -693,4 +696,20 @@ func (r Runner) Execute(ctx context.Context, p Profile) Result {
 	res.ElapsedMs = time.Since(totalStart).Milliseconds()
 	res.Finished = time.Now().UTC()
 	return res
+}
+
+// audioRefusalReplyRe detects degraded Codex models that return HTTP 200 to an
+// input_audio probe while answering that they cannot hear/access/see the audio.
+var audioRefusalReplyRe = regexp.MustCompile(`(?i)(?:` +
+	`(?:can'?t|cannot|unable\s+to|don'?t|do\s+not|didn'?t|did\s+not|haven'?t|have\s+not|not\s+able\s+to)\s+(?:(?:directly|actually|currently)\s+)?(?:have\s+access\s+to|(?:access|hear|listen(?:\s+to)?|play|process|see|receive|received|read|open|analyze)(?:\s+or\s+(?:access|hear|listen(?:\s+to)?|play|process|see|receive|received|read|open|analyze))?)\s+(?:the\s+|this\s+|that\s+|any\s+|an\s+|your\s+)?(?:audio|sound|clip|recording|wav)` +
+	`|no\s+audio(?:\s+(?:file|clip|input|recording|attachment))?\s+(?:(?:was\s+|is\s+)?(?:provided|attached|included|present|received|available|sent|uploaded)|in\s+(?:this|the|your)\s+message)` +
+	`|(?:audio|sound)(?:\s+(?:file|clip|input|recording))?\s+(?:was\s+not|isn'?t|is\s+not|cannot\s+be|can'?t\s+be)\s+(?:provided|attached|included|accessible|heard|played|processed|received|sent)` +
+	`|(?:无法|不能|没办法)(?:访问|听|听到|听见|播放|处理|读取|解析|查看).{0,8}(?:音频|声音|录音)` +
+	`|(?:听不到|听不见|看不到|收不到).{0,8}(?:音频|声音|录音)` +
+	`|(?:没有|未)(?:看到|收到|提供|附带).{0,8}(?:音频|声音|录音)` +
+	`)`)
+
+func isAudioRefusalReply(reply string) bool {
+	normalized := strings.ReplaceAll(strings.TrimSpace(reply), "\u2019", "'")
+	return audioRefusalReplyRe.MatchString(normalized)
 }

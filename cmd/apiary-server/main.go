@@ -412,13 +412,25 @@ func main() {
 			case provider.ProviderAgy:
 				hostBin = resolveHostToolBin("agy", acc.RuntimeVersion, "APIARY_AGY_BIN")
 			}
+			var installationID string
+			if acc.Provider == provider.ProviderCodex {
+				id, ierr := st.GetLatestHiveIdentity(ctx, accountID)
+				if ierr != nil {
+					if !errors.Is(ierr, sql.ErrNoRows) {
+						return "", "", "", errors.New("读取实例身份失败: " + ierr.Error())
+					}
+				} else if id != nil {
+					installationID = strings.TrimSpace(id.ContainerUUID)
+				}
+			}
 			if err := localWorkers.Start(localWorkerSpec{
-				AccountID:  accountID,
-				Provider:   acc.Provider,
-				VolumeDir:  volDir,
-				SockPath:   workerSock,
-				ProxyURL:   proxyURL,
-				RuntimeBin: hostBin,
+				AccountID:      accountID,
+				InstallationID: installationID,
+				Provider:       acc.Provider,
+				VolumeDir:      volDir,
+				SockPath:       workerSock,
+				ProxyURL:       proxyURL,
+				RuntimeBin:     hostBin,
 			}); err != nil {
 				return "", "", "", err
 			}
@@ -2717,7 +2729,18 @@ func main() {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + cerr.Error()})
 						return
 					}
-					cfg := codexbridge.Config{VolumeDir: volDir, HTTPClient: codexAuthCli}
+					var authInstallID string
+					if curID, ierr := st.GetLatestHiveIdentity(r.Context(), accountID); ierr == nil && curID != nil {
+						authInstallID = strings.TrimSpace(curID.ContainerUUID)
+					}
+					cfg := codexbridge.Config{
+						AccountID:      accountID,
+						InstallationID: authInstallID,
+						VolumeDir:      volDir,
+						IssuerURL:      os.Getenv("APIARY_CODEX_ISSUER"),
+						ClientKind:     os.Getenv("APIARY_CODEX_CLIENT"),
+						HTTPClient:     codexAuthCli,
+					}
 					ch, err := codexbridge.StartDeviceAuth(r.Context(), cfg)
 					if err != nil {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -3102,7 +3125,17 @@ func main() {
 							writeJSON(w, http.StatusBadGateway, map[string]any{"error": "出口代理地址无效: " + cerr.Error()})
 							return
 						}
-						refreshed, rerr := codexbridge.RefreshCredentials(r.Context(), codexbridge.Config{HTTPClient: codexAuthCli}, creds)
+						var importInstallID string
+						if curID, ierr := st.GetLatestHiveIdentity(r.Context(), accountID); ierr == nil && curID != nil {
+							importInstallID = strings.TrimSpace(curID.ContainerUUID)
+						}
+						refreshed, rerr := codexbridge.RefreshCredentials(r.Context(), codexbridge.Config{
+							AccountID:      accountID,
+							InstallationID: importInstallID,
+							IssuerURL:      os.Getenv("APIARY_CODEX_ISSUER"),
+							ClientKind:     os.Getenv("APIARY_CODEX_CLIENT"),
+							HTTPClient:     codexAuthCli,
+						}, creds)
 						codexAuthCli.CloseIdleConnections()
 						if rerr != nil {
 							writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Refresh Token 无效或换票失败: " + rerr.Error()})

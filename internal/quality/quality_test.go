@@ -282,6 +282,65 @@ func TestRunnerExecuteStopsOnUpstreamRateLimit(t *testing.T) {
 	}
 }
 
+func TestRunnerExecuteAudioRefusalReplyMarksDegraded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body["input"])
+		if strings.Contains(string(raw), `"input_audio"`) {
+			writeSSECompleted(w, ptrFloat(1.0), ptrFloat(1.0), "I can't access or hear the audio file here.", 42, 12, false)
+			return
+		}
+		writeSSECompleted(w, ptrFloat(1.0), ptrFloat(1.0), "OK.", 15, 4, false)
+	}))
+	defer srv.Close()
+
+	res := Runner{Client: newTestClient(srv)}.Execute(context.Background(), Profile{Model: "gpt-6.3-astra", Effort: "low"})
+	if res.Verdict != VerdictDegraded || res.AudioStatus != VerdictDegraded || res.TopPStatus != VerdictOK {
+		t.Fatalf("audio refusal reply must mark AudioStatus & Verdict degraded: %+v", res)
+	}
+	if len(res.Checks) != 2 || res.Checks[1].Passed || res.Checks[1].Status != VerdictDegraded {
+		t.Fatalf("unexpected audio check: %+v", res.Checks)
+	}
+}
+
+func TestIsAudioRefusalReply(t *testing.T) {
+	refusals := []string{
+		"I can't access or hear the audio file here.",
+		"I can\u2019t hear this audio.",
+		"I cannot access this audio clip.",
+		"I don\u2019t have access to the audio.",
+		"I didn't receive any audio.",
+		"I can't directly hear the audio.",
+		"I cannot listen to or process the audio clip.",
+		"I don't see any audio file attached.",
+		"No audio file was provided.",
+		"There is no audio in your message.",
+		"The audio cannot be played or heard.",
+		"我无法访问这段音频文件。",
+		"我听不见这段音频。",
+		"无法解析这个音频。",
+		"没有收到任何音频文件。",
+	}
+	for _, s := range refusals {
+		if !isAudioRefusalReply(s) {
+			t.Errorf("expected refusal match for %q", s)
+		}
+	}
+	normal := []string{
+		"A short electronic beep.",
+		"I hear a brief 440Hz tone.",
+		"Silence.",
+		"A short high-pitched sound.",
+		"A clean tone with no audio distortion.",
+	}
+	for _, s := range normal {
+		if isAudioRefusalReply(s) {
+			t.Errorf("unexpected refusal match for normal description %q", s)
+		}
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

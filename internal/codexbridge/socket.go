@@ -148,7 +148,8 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	key := socketKey(socketDigest([]any{
 		req.URL.String(), scope, header.Get("Session-Id"), header.Get("Chatgpt-Account-Id"),
 		header.Get("Authorization"), header.Get("version"), header.Get("X-OpenAI-Subagent"),
-		header.Get("X-Codex-Parent-Thread-Id"), obj,
+		header.Get("X-Codex-Parent-Thread-Id"), header.Get("X-Codex-Window-Id"),
+		header.Get("X-Codex-Beta-Features"), obj,
 	}))
 	if ts := header.Get("X-Codex-Turn-State"); ts != "" {
 		if meta == nil {

@@ -191,6 +191,8 @@ type DeviceCodeChallenge struct {
 
 // Config configures a Codex worker or auth client.
 type Config struct {
+	AccountID      string
+	InstallationID string
 	VolumeDir      string
 	IssuerURL      string
 	CodexBaseURL   string
@@ -286,7 +288,7 @@ func StartDeviceAuth(ctx context.Context, cfg Config) (*DeviceCodeChallenge, err
 	if err != nil {
 		return nil, err
 	}
-	ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+	ApplyClientHeadersForAccount(req.Header, cfg.CodexVersion, cfg.ClientKind, cfg.identitySeed())
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := cfg.HTTPClient.Do(req)
@@ -366,7 +368,7 @@ func PollDeviceAuth(ctx context.Context, cfg Config, ch *DeviceCodeChallenge) (*
 		if err != nil {
 			return nil, err
 		}
-		ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+		ApplyClientHeadersForAccount(req.Header, cfg.CodexVersion, cfg.ClientKind, cfg.identitySeed())
 		req.Header.Set("Content-Type", "application/json")
 
 		resp, err := cfg.HTTPClient.Do(req)
@@ -420,7 +422,7 @@ func exchangeAuthCode(ctx context.Context, cfg Config, code, verifier, redirectU
 	if err != nil {
 		return nil, err
 	}
-	ApplyClientHeaders(req.Header, cfg.CodexVersion, cfg.ClientKind)
+	ApplyClientHeadersForAccount(req.Header, cfg.CodexVersion, cfg.ClientKind, cfg.identitySeed())
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := cfg.HTTPClient.Do(req)
@@ -718,7 +720,7 @@ func (tm *TokenManager) refreshLocked(ctx context.Context, cur *Credentials, for
 	if err != nil {
 		return nil, err
 	}
-	ApplyClientHeaders(req.Header, tm.cfg.CodexVersion, tm.cfg.ClientKind)
+	ApplyClientHeadersForAccount(req.Header, tm.cfg.CodexVersion, tm.cfg.ClientKind, tm.cfg.identitySeed())
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := tm.cfg.HTTPClient.Do(req)

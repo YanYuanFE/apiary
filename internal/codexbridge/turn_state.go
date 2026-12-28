@@ -14,10 +14,17 @@ const (
 	liteMetadata             = "ws_request_header_x_openai_internal_codex_responses_lite"
 )
 
-// CopyTurnHeaders forwards only request metadata. Account credentials and
-// validated turn state are supplied separately by the worker.
+// CopyTurnHeaders forwards only request metadata. Account credentials,
+// installation identity, and validated turn state are supplied separately by
+// the worker.
 func CopyTurnHeaders(dst, src http.Header) {
-	for _, name := range []string{"X-Codex-Turn-Metadata", "X-OpenAI-Subagent", "X-Codex-Parent-Thread-Id"} {
+	for _, name := range []string{
+		"X-Codex-Turn-Metadata",
+		"X-OpenAI-Subagent",
+		"X-Codex-Parent-Thread-Id",
+		"X-Codex-Window-Id",
+		"X-Codex-Beta-Features",
+	} {
 		if value := strings.TrimSpace(src.Get(name)); value != "" {
 			dst.Set(name, value)
 		}

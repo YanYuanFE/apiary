@@ -147,9 +147,9 @@ func (tm *TokenManager) fetchAccountJSON(ctx context.Context, cfg Config, url st
 				req.Header.Set("chatgpt-account-id", c.AccountID)
 			}
 			if includeOriginator {
-				ApplyClientHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+				ApplyClientHeadersForAccount(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind, cfg.identitySeed())
 			} else {
-				ApplyAccountHeaders(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind)
+				ApplyAccountHeadersForAccount(req.Header, cfg.effectiveCodexVersion(), cfg.ClientKind, cfg.identitySeed())
 			}
 		}
 		res, err := get(cfg.HTTPClient, req)

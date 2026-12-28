@@ -857,7 +857,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	req.Header.Set("version", ver)
 	CopyTurnHeaders(req.Header, client)
 	req.Header.Set("x-client-request-id", uuid.NewString())
-	ApplyClientHeaders(req.Header, ver, h.cfg.ClientKind)
+	ApplyClientHeadersForAccount(req.Header, ver, h.cfg.ClientKind, h.cfg.identitySeed())
 	if hint := codexRoutingHint(body); hint != "" {
 		req.Header.Set("x-codex-routing-hint", hint)
 	}
@@ -866,6 +866,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
 	}
+	body, _ = h.applyCodexAccountIdentity(req, body, cacheKey)
 	if ts := h.loadTurnState(scope, turnKey, incomingTurnState); ts != "" {
 		req.Header.Set("x-codex-turn-state", ts)
 	}
