@@ -953,34 +953,50 @@ func (s *Store) RecordAccountCooldown(ctx context.Context, accountID string, dur
 // agy_verification_required or agy_license_invalid) in family_limits_json so admin UIs
 // and downstream platforms (e.g. SubRouter) can surface it to the account owner.
 func (s *Store) SetAccountAlert(ctx context.Context, accountID, alertCode, alertMessage string) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	_, err := s.SetAccountAlertChanged(ctx, accountID, alertCode, alertMessage)
+	return err
+}
 
-	var raw string
-	if err := tx.QueryRowContext(ctx, `SELECT family_limits_json FROM hive_accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
-		return err
-	}
-	limits := make(map[string]string)
-	_ = json.Unmarshal([]byte(raw), &limits)
-
+// SetAccountAlertChanged updates meta:alert_code/meta:alert_message and reports whether the
+// stored value actually changed. A fast readDB check avoids acquiring a write transaction on
+// every healthy 2xx turn when no alert is present.
+func (s *Store) SetAccountAlertChanged(ctx context.Context, accountID, alertCode, alertMessage string) (bool, error) {
 	code := strings.TrimSpace(alertCode)
 	msg := strings.TrimSpace(alertMessage)
 	if len(msg) > 600 {
 		msg = msg[:600]
 	}
+
+	var cachedRaw string
+	if err := s.readDB.QueryRowContext(ctx, `SELECT family_limits_json FROM hive_accounts WHERE id = ?`, accountID).Scan(&cachedRaw); err == nil {
+		if !accountAlertNeedsWrite(cachedRaw, code, msg) {
+			return false, nil
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT family_limits_json FROM hive_accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
+		return false, err
+	}
+	limits := make(map[string]string)
+	_ = json.Unmarshal([]byte(raw), &limits)
+
 	if code == "" {
 		if limits["meta:alert_code"] == "" && limits["meta:alert_message"] == "" {
-			return nil
+			return false, nil
 		}
 		delete(limits, "meta:alert_code")
 		delete(limits, "meta:alert_message")
 	} else {
 		if limits["meta:alert_code"] == code && limits["meta:alert_message"] == msg {
-			return nil
+			return false, nil
 		}
 		limits["meta:alert_code"] = code
 		limits["meta:alert_message"] = msg
@@ -991,9 +1007,26 @@ func (s *Store) SetAccountAlert(ctx context.Context, accountID, alertCode, alert
 		`UPDATE hive_accounts SET family_limits_json = ?, updated_at = ? WHERE id = ?`,
 		string(encoded), now, accountID,
 	); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func accountAlertNeedsWrite(raw, code, msg string) bool {
+	if raw == "" || raw == "{}" {
+		return code != ""
+	}
+	limits := make(map[string]string)
+	if json.Unmarshal([]byte(raw), &limits) != nil {
+		return true
+	}
+	if code == "" {
+		return limits["meta:alert_code"] != "" || limits["meta:alert_message"] != ""
+	}
+	return limits["meta:alert_code"] != code || limits["meta:alert_message"] != msg
 }
 
 // ClearFamilyCooldown removes the cooldown entry for a single model family (and clears any

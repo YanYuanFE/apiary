@@ -180,3 +180,68 @@ func TestQualityLiveModelsMergesStoredPaidModelsWithLiveFreeModels(t *testing.T)
 		}
 	}
 }
+
+func TestThrottledSSEHubCoalescesBursts(t *testing.T) {
+	hub := newThrottledSSEHub(80 * time.Millisecond)
+	ch := hub.Subscribe()
+	defer hub.Unsubscribe(ch)
+
+	// Burst 10 broadcasts within the 80ms window: 1st delivers immediately, remaining 9 coalesce into 1 trailing event.
+	for i := 0; i < 10; i++ {
+		hub.Broadcast("refresh")
+	}
+	select {
+	case ev := <-ch:
+		if ev != "refresh" {
+			t.Fatalf("expected refresh, got %q", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing initial broadcast")
+	}
+	// Trailing coalesced event arrives after interval.
+	select {
+	case ev := <-ch:
+		if ev != "refresh" {
+			t.Fatalf("expected trailing refresh, got %q", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing trailing coalesced broadcast")
+	}
+	// No extra duplicate events queued.
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected extra broadcast %q", extra)
+	case <-time.After(120 * time.Millisecond):
+	}
+}
+
+func TestSetAccountAlertChangedSkipsNoOp(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "alert.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ident, _ := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err := st.CreateHiveAccount(ctx, store.HiveAccount{ID: "hv-alert", Provider: provider.ProviderCodex, Status: hive.StatusReady}, ident, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing already-empty alert is a no-op (changed == false).
+	if changed, err := st.SetAccountAlertChanged(ctx, "hv-alert", "", ""); err != nil || changed {
+		t.Fatalf("clear empty alert: changed=%v err=%v", changed, err)
+	}
+	// Setting a new alert reports changed == true; setting same alert again is a no-op.
+	if changed, err := st.SetAccountAlertChanged(ctx, "hv-alert", "deactivated_workspace", "workspace deactivated"); err != nil || !changed {
+		t.Fatalf("set alert: changed=%v err=%v", changed, err)
+	}
+	if changed, err := st.SetAccountAlertChanged(ctx, "hv-alert", "deactivated_workspace", "workspace deactivated"); err != nil || changed {
+		t.Fatalf("repeat same alert: changed=%v err=%v", changed, err)
+	}
+	// Clearing existing alert reports changed == true, then false on repeat.
+	if changed, err := st.SetAccountAlertChanged(ctx, "hv-alert", "", ""); err != nil || !changed {
+		t.Fatalf("clear existing alert: changed=%v err=%v", changed, err)
+	}
+	if changed, err := st.SetAccountAlertChanged(ctx, "hv-alert", "", ""); err != nil || changed {
+		t.Fatalf("repeat clear alert: changed=%v err=%v", changed, err)
+	}
+}

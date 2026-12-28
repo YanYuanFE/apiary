@@ -503,7 +503,7 @@ func main() {
 	}
 
 	trafficMeter := gateway.NewTrafficMeter()
-	eventBus := newSSEHub()
+	eventBus := newThrottledSSEHub(2 * time.Second)
 
 	// Reconcile both containerized (claude_code) AND in-process (codex/grok/agy) workers.
 	reconcileHives := func(parentCtx context.Context) {
@@ -1230,7 +1230,7 @@ func main() {
 			}
 		},
 		OnAccountAlert: func(ctx context.Context, accountID, alertCode, alertMessage string) {
-			if err := st.SetAccountAlert(ctx, accountID, alertCode, alertMessage); err == nil {
+			if changed, err := st.SetAccountAlertChanged(ctx, accountID, alertCode, alertMessage); err == nil && changed {
 				eventBus.Broadcast("refresh")
 			}
 			// Auto-pause permanently banned/disabled accounts (e.g. Google ToS violation,
@@ -4169,12 +4169,26 @@ func waitForWorkerUnixClientWithWait(ctx context.Context, workerSock string, req
 }
 
 type sseHub struct {
-	mu   sync.Mutex
-	subs map[chan string]struct{}
+	mu          sync.Mutex
+	subs        map[chan string]struct{}
+	minInterval time.Duration
+	lastSent    map[string]time.Time
+	pending     map[string]*time.Timer
 }
 
 func newSSEHub() *sseHub {
 	return &sseHub{subs: make(map[chan string]struct{})}
+}
+
+// newThrottledSSEHub coalesces burst broadcasts of the same event name so high-QPS
+// inference traffic never floods connected admin browsers with per-request SSE refreshes.
+func newThrottledSSEHub(minInterval time.Duration) *sseHub {
+	return &sseHub{
+		subs:        make(map[chan string]struct{}),
+		minInterval: minInterval,
+		lastSent:    make(map[string]time.Time),
+		pending:     make(map[string]*time.Timer),
+	}
 }
 
 func (h *sseHub) Subscribe() chan string {
@@ -4188,18 +4202,60 @@ func (h *sseHub) Subscribe() chan string {
 func (h *sseHub) Unsubscribe(ch chan string) {
 	h.mu.Lock()
 	delete(h.subs, ch)
+	if len(h.subs) == 0 {
+		for ev, t := range h.pending {
+			t.Stop()
+			delete(h.pending, ev)
+		}
+	}
 	h.mu.Unlock()
 }
 
-func (h *sseHub) Broadcast(event string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *sseHub) deliverLocked(event string) {
 	for ch := range h.subs {
 		select {
 		case ch <- event:
 		default:
 		}
 	}
+}
+
+func (h *sseHub) Broadcast(event string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subs) == 0 {
+		return
+	}
+	if h.minInterval <= 0 {
+		h.deliverLocked(event)
+		return
+	}
+	now := time.Now()
+	if last, ok := h.lastSent[event]; !ok || now.Sub(last) >= h.minInterval {
+		if t := h.pending[event]; t != nil {
+			t.Stop()
+			delete(h.pending, event)
+		}
+		h.lastSent[event] = now
+		h.deliverLocked(event)
+		return
+	}
+	if h.pending[event] != nil {
+		return
+	}
+	wait := h.minInterval - now.Sub(h.lastSent[event])
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	h.pending[event] = time.AfterFunc(wait, func() {
+		h.mu.Lock()
+		delete(h.pending, event)
+		if len(h.subs) > 0 {
+			h.lastSent[event] = time.Now()
+			h.deliverLocked(event)
+		}
+		h.mu.Unlock()
+	})
 }
 
 func closeCanceledConn(next http.Handler) http.Handler {

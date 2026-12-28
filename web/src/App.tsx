@@ -623,6 +623,14 @@ export function App() {
   const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
   const [refreshingAllUsage, setRefreshingAllUsage] = useState(false);
   const refreshSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+  const hotInFlightRef = useRef(false);
+  const hotQueuedRef = useRef(false);
+  const consecutiveBgFailRef = useRef(0);
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  const loadedSectionRef = useRef<Section | null>(null);
   const [authTargetId, setAuthTargetId] = useState<string | null>(null);
   const [authTargetProviderOverride, setAuthTargetProviderOverride] = useState<string | null>(null);
   const [authTab, setAuthTab] = useState<"oauth" | "import">("oauth");
@@ -695,9 +703,14 @@ export function App() {
     hives,
     modelCatalog?.models?.codex,
   );
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (opts?: { silent?: boolean }) => {
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshInFlightRef.current = true;
     const seq = ++refreshSeqRef.current;
-    setRefreshing(true);
+    if (!opts?.silent) setRefreshing(true);
     try {
       const [ovRes, hvRes, egRes, gkRes, geRes, gcRes, rtRes, sysRes, mcRes] = await Promise.all([
         fetch("/api/v1/overview"),
@@ -717,9 +730,10 @@ export function App() {
         return;
       }
       const failed = allRes.find((r) => !r.ok);
-      if (failed) {
+      if (failed && !opts?.silent) {
         toast.error(`控制面接口返回 HTTP ${failed.status}，已保留上次加载的数据。`);
       }
+      consecutiveBgFailRef.current = 0;
       if (ovRes.ok) setOverview((await ovRes.json()) as OverviewData);
       if (hvRes.ok) setHives(((await hvRes.json()) as { items?: HiveAccount[] }).items ?? []);
       if (egRes.ok) setEgressNodes(((await egRes.json()) as { items?: EgressNode[] }).items ?? []);
@@ -731,11 +745,19 @@ export function App() {
       if (mcRes.ok) setModelCatalog((await mcRes.json()) as ModelCatalogData);
     } catch {
       if (seq === refreshSeqRef.current) {
-        toast.error("无法连接控制面接口，请检查 apiary-server 运行状态。");
+        if (!opts?.silent) {
+          toast.error("无法连接控制面接口，请检查 apiary-server 运行状态。");
+        }
       }
     } finally {
+      refreshInFlightRef.current = false;
+      hotQueuedRef.current = false;
       if (seq === refreshSeqRef.current) {
         setRefreshing(false);
+      }
+      if (refreshQueuedRef.current) {
+        refreshQueuedRef.current = false;
+        void refreshAll({ silent: true });
       }
     }
   }, []);
@@ -761,48 +783,121 @@ export function App() {
     };
   }, []);
 
-  const refreshOverviewFast = useCallback(async () => {
+  // Lightweight hot-data refresh for SSE notifications, tab switches, and background polling:
+  // fetches only overview + hives plus the active section's own endpoint instead of fanning out
+  // all 9 endpoints on every inference quota/alert tick.
+  const refreshHot = useCallback(async (targetSection?: Section) => {
+    if (document.hidden) return;
+    if (hotInFlightRef.current || refreshInFlightRef.current) {
+      hotQueuedRef.current = true;
+      return;
+    }
+    hotInFlightRef.current = true;
+    const activeSec = targetSection ?? sectionRef.current;
     try {
-      const [ovRes, hvRes] = await Promise.all([fetch("/api/v1/overview"), fetch("/api/v1/hives")]);
-      if (ovRes.status === 401 || hvRes.status === 401) {
+      const reqs: Promise<Response>[] = [fetch("/api/v1/overview"), fetch("/api/v1/hives")];
+      let extraKind: "egress" | "gateway" | "guard" | "runtimes" | "system" | null = null;
+      if (activeSec === "egress") {
+        extraKind = "egress";
+        reqs.push(fetch("/api/v1/egress/nodes"));
+      } else if (activeSec === "gateway") {
+        extraKind = "gateway";
+        reqs.push(fetch("/api/v1/gateway-keys"));
+      } else if (activeSec === "guard") {
+        extraKind = "guard";
+        reqs.push(fetch("/api/v1/guard/events"));
+      } else if (activeSec === "runtimes") {
+        extraKind = "runtimes";
+        reqs.push(fetch("/api/v1/runtimes"));
+      } else if (activeSec === "system") {
+        extraKind = "system";
+        reqs.push(fetch("/api/v1/system"));
+      }
+      const [ovRes, hvRes, extraRes] = await Promise.all(reqs);
+      if (ovRes.status === 401 || hvRes.status === 401 || extraRes?.status === 401) {
         setSessionState("locked");
         return;
       }
+      consecutiveBgFailRef.current = 0;
       if (ovRes.ok) setOverview((await ovRes.json()) as OverviewData);
       if (hvRes.ok) setHives(((await hvRes.json()) as { items?: HiveAccount[] }).items ?? []);
+      if (extraRes && extraRes.ok) {
+        if (extraKind === "egress") {
+          setEgressNodes(((await extraRes.json()) as { items?: EgressNode[] }).items ?? []);
+        } else if (extraKind === "gateway") {
+          setGatewayKeys(((await extraRes.json()) as { items?: GatewayKey[] }).items ?? []);
+        } else if (extraKind === "guard") {
+          setGuardEvents(((await extraRes.json()) as { items?: GuardEvent[] }).items ?? []);
+        } else if (extraKind === "runtimes") {
+          setRuntimes((await extraRes.json()) as RuntimesData);
+        } else if (extraKind === "system") {
+          setSystemStatus((await extraRes.json()) as SystemStatusData);
+        }
+      }
     } catch {
-      // ignore transient fast-poll error
+      consecutiveBgFailRef.current += 1;
+      if (consecutiveBgFailRef.current === 3) {
+        toast.error("控制面连接持续异常，请检查 apiary-server 运行状态。");
+      }
+    } finally {
+      hotInFlightRef.current = false;
+      if (hotQueuedRef.current) {
+        hotQueuedRef.current = false;
+        if (!document.hidden) {
+          void refreshHot();
+        }
+      }
     }
   }, []);
 
+  // Initial full load + persistent SSE subscription (independent of tab switches).
   useEffect(() => {
-    if (sessionState !== "unlocked") return;
+    if (sessionState !== "unlocked") {
+      loadedSectionRef.current = null;
+      return;
+    }
+    loadedSectionRef.current = sectionRef.current;
     void refreshAll();
     let sseDebounce: number | undefined;
     const es = new EventSource("/api/v1/events");
     es.addEventListener("ready", () => setSseConnected(true));
     es.addEventListener("refresh", () => {
-      if (sseDebounce !== undefined) window.clearTimeout(sseDebounce);
+      if (document.hidden) return;
+      if (sseDebounce !== undefined) return;
       sseDebounce = window.setTimeout(() => {
         sseDebounce = undefined;
-        void refreshAll();
-      }, 350);
+        void refreshHot();
+      }, 2000);
     });
     es.onerror = () => setSseConnected(false);
-    const intervalMs = section === "overview" ? 5000 : 20000;
-    const poll = window.setInterval(() => {
-      if (section === "overview") {
-        void refreshOverviewFast();
-      } else {
-        void refreshAll();
+    const onVisible = () => {
+      if (!document.hidden) {
+        void refreshHot();
       }
-    }, intervalMs);
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       es.close();
       if (sseDebounce !== undefined) window.clearTimeout(sseDebounce);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [sessionState, refreshAll, refreshHot]);
+
+  // Lightweight per-section background poll + single refresh on tab change.
+  useEffect(() => {
+    if (sessionState !== "unlocked") return;
+    if (loadedSectionRef.current !== section) {
+      loadedSectionRef.current = section;
+      void refreshHot(section);
+    }
+    const intervalMs = section === "overview" ? 10000 : 30000;
+    const poll = window.setInterval(() => {
+      void refreshHot(section);
+    }, intervalMs);
+    return () => {
       window.clearInterval(poll);
     };
-  }, [sessionState, section, refreshAll, refreshOverviewFast]);
+  }, [sessionState, section, refreshHot]);
 
   async function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -999,8 +1094,8 @@ export function App() {
         authTargetHive?.provider === "grok");
     if (!createWaiting && !standaloneWaiting) return;
     const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 2000);
+      void refreshHot("hives");
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [
     hiveDialogOpen,
@@ -1013,7 +1108,7 @@ export function App() {
     authDialogDone,
     authTargetProviderOverride,
     authTargetHive?.provider,
-    refreshAll,
+    refreshHot,
   ]);
 
   function resolveCreateAllowedModels(): { models: string[]; error?: string } {
