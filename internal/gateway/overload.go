@@ -16,8 +16,13 @@ type overloadRun struct {
 	step        int
 }
 
-const overloadForget = 30 * time.Minute
-const overloadCap = 10 * time.Minute
+const (
+	overloadForget     = 30 * time.Minute
+	overloadCap        = 10 * time.Minute
+	proxyBackoffBase   = 15 * time.Second
+	proxyBackoffCap    = 2 * time.Minute
+	proxyBackoffForget = 10 * time.Minute
+)
 
 func overloadScope(s scheduler.Seat, model string) overloadKey {
 	return overloadKey{s.AccountID, strings.TrimSpace(model)}
@@ -63,10 +68,55 @@ func (gw *Gateway) noteOverload(s scheduler.Seat, model string, now time.Time, w
 	return run.until
 }
 
+// noteProxyBackoff applies a short in-memory exponential backoff (15s -> 30s -> 60s -> 120s)
+// for an account whose egress proxy failed before upstream answered, preventing dead proxies
+// from being selected first on every incoming request without mutating DB account state.
+func (gw *Gateway) noteProxyBackoff(accountID string, now time.Time) time.Time {
+	if accountID == "" {
+		return time.Time{}
+	}
+	gw.overloadMu.Lock()
+	defer gw.overloadMu.Unlock()
+	if gw.proxyBackoffs == nil {
+		gw.proxyBackoffs = make(map[string]overloadRun)
+	}
+	run := gw.proxyBackoffs[accountID]
+	if now.Sub(run.last) >= proxyBackoffForget {
+		run = overloadRun{}
+	}
+	if now.Before(run.until) {
+		run.last = now
+		gw.proxyBackoffs[accountID] = run
+		return run.until
+	}
+	run.step = min(run.step+1, 4)
+	base := gw.ProxyBackoffBase
+	if base <= 0 {
+		base = proxyBackoffBase
+	}
+	dur := min(base<<max(0, run.step-1), proxyBackoffCap)
+	run.until = now.Add(dur)
+	run.last = now
+	gw.proxyBackoffs[accountID] = run
+	return run.until
+}
+
+// ClearProxyBackoff immediately clears any in-memory proxy transport backoff for accountID
+// (e.g. when its egress node is updated or the account is rotated/purged).
+func (gw *Gateway) ClearProxyBackoff(accountID string) {
+	if gw == nil || accountID == "" {
+		return
+	}
+	gw.overloadMu.Lock()
+	delete(gw.proxyBackoffs, accountID)
+	gw.overloadMu.Unlock()
+}
+
 func (gw *Gateway) servedModel(s scheduler.Seat, model string) {
 	gw.overloadMu.Lock()
 	defer gw.overloadMu.Unlock()
 	delete(gw.overloads, overloadScope(s, model))
+	delete(gw.proxyBackoffs, s.AccountID)
 }
 
 func (gw *Gateway) seatsForModel(ctx context.Context, model string) ([]scheduler.Seat, error) {
@@ -76,7 +126,7 @@ func (gw *Gateway) seatsForModel(ctx context.Context, model string) ([]scheduler
 	}
 	gw.overloadMu.Lock()
 	defer gw.overloadMu.Unlock()
-	if len(gw.overloads) == 0 {
+	if len(gw.overloads) == 0 && len(gw.proxyBackoffs) == 0 {
 		return seats, nil
 	}
 	now := time.Now()
@@ -85,9 +135,17 @@ func (gw *Gateway) seatsForModel(ctx context.Context, model string) ([]scheduler
 			delete(gw.overloads, k)
 		}
 	}
+	for acc, run := range gw.proxyBackoffs {
+		if now.Sub(run.last) >= proxyBackoffForget {
+			delete(gw.proxyBackoffs, acc)
+		}
+	}
 	out := slices.Clone(seats)
 	for i, s := range out {
-		if until := gw.overloads[overloadScope(s, model)].until; until.After(s.OverloadUntil) {
+		if until := gw.overloads[overloadScope(s, model)].until; until.After(out[i].OverloadUntil) {
+			out[i].OverloadUntil = until
+		}
+		if until := gw.proxyBackoffs[s.AccountID].until; until.After(out[i].OverloadUntil) {
 			out[i].OverloadUntil = until
 		}
 	}

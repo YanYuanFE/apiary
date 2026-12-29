@@ -2679,6 +2679,7 @@ func main() {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 					return
 				}
+				gw.ClearProxyBackoff(accountID)
 				restarted := false
 				var switchErr error
 				if req.EgressNodeID == "" {

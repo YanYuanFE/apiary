@@ -526,3 +526,115 @@ func TestNewlyCooledSeatRespectsCooldownProbeInterval(t *testing.T) {
 		t.Fatalf("expected codex-only not to be re-probed immediately, got calls=%d", calls)
 	}
 }
+
+func Test502ProxyTransportBackoffSkipsDeadProxyAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "apiary.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	_, rawKey, err := st.CreateGatewayKey(ctx, "gk-proxy-backoff", "proxy-backoff", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	var calls []string
+	var penalized []string
+	gw := &Gateway{
+		Store:            st,
+		Guard:            guard.New(guard.Config{}),
+		Strategy:         scheduler.StrategySmart,
+		QueueLimit:       -1,
+		ProxyBackoffBase: 5 * time.Second,
+		SeatsFunc: func(context.Context) ([]scheduler.Seat, error) {
+			return []scheduler.Seat{
+				// acc-dead has lower quota usage so scheduler always prefers it unless backed off.
+				{AccountID: "acc-dead", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 4, Quota5hUsedPct: 0},
+				{AccountID: "acc-ok", Provider: provider.ProviderCodex, Status: hive.StatusReady, MaxActive: 4, Quota5hUsedPct: 50},
+			}, nil
+		},
+		Forward: func(ctx context.Context, seat scheduler.Seat, r *http.Request, body []byte, w http.ResponseWriter) (int, bool) {
+			calls = append(calls, seat.AccountID)
+			if seat.AccountID == "acc-dead" {
+				if onErr := getErrorCallback(ctx); onErr != nil {
+					onErr("codex_upstream_error", "codex sidecar connect_error: error sending request for url", "")
+				}
+				return http.StatusBadGateway, true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"resp_ok","object":"response","status":"completed","output":[]}`))
+			return http.StatusOK, false
+		},
+		OnUpstreamStatus: func(ctx context.Context, accountID, model string, statusCode int) {
+			if statusCode >= 400 {
+				penalized = append(penalized, accountID)
+			}
+		},
+	}
+	mux := http.NewServeMux()
+	gw.Register(mux)
+
+	send := func() int {
+		reqBody, _ := json.Marshal(map[string]any{"model": "gpt-5.4", "input": "hello"})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+		req.Header.Set("Authorization", "Bearer "+rawKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Request 1 hits acc-dead (502 connect_error) and fails over to acc-ok (200) without DB penalty.
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("request 1 status = %d, want 200", code)
+	}
+	if len(calls) != 2 || calls[0] != "acc-dead" || calls[1] != "acc-ok" {
+		t.Fatalf("request 1 calls = %v, want [acc-dead acc-ok]", calls)
+	}
+	if len(penalized) != 0 {
+		t.Fatalf("proxy transport error must not penalize DB account state, got %v", penalized)
+	}
+
+	// Request 2 skips acc-dead immediately and goes straight to acc-ok.
+	calls = nil
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("request 2 status = %d, want 200", code)
+	}
+	if len(calls) != 1 || calls[0] != "acc-ok" {
+		t.Fatalf("request 2 must skip backed-off acc-dead, got calls=%v", calls)
+	}
+
+	// Verify exponential escalation (15s -> 30s -> 60s -> 120s cap) and ClearProxyBackoff reset.
+	gw2 := &Gateway{}
+	now := time.Now()
+	u1 := gw2.noteProxyBackoff("acc-x", now)
+	if d := u1.Sub(now); d != 15*time.Second {
+		t.Fatalf("step 1 = %v, want 15s", d)
+	}
+	// Concurrent failure inside active backoff window does not escalate.
+	if uSame := gw2.noteProxyBackoff("acc-x", now.Add(time.Second)); !uSame.Equal(u1) {
+		t.Fatalf("concurrent failure must not escalate: got %v want %v", uSame, u1)
+	}
+	u2 := gw2.noteProxyBackoff("acc-x", u1)
+	if d := u2.Sub(u1); d != 30*time.Second {
+		t.Fatalf("step 2 = %v, want 30s", d)
+	}
+	u3 := gw2.noteProxyBackoff("acc-x", u2)
+	if d := u3.Sub(u2); d != 60*time.Second {
+		t.Fatalf("step 3 = %v, want 60s", d)
+	}
+	u4 := gw2.noteProxyBackoff("acc-x", u3)
+	if d := u4.Sub(u3); d != 120*time.Second {
+		t.Fatalf("step 4 = %v, want 120s cap", d)
+	}
+	u5 := gw2.noteProxyBackoff("acc-x", u4)
+	if d := u5.Sub(u4); d != 120*time.Second {
+		t.Fatalf("step 5 = %v, want 120s cap", d)
+	}
+	gw2.ClearProxyBackoff("acc-x")
+	uReset := gw2.noteProxyBackoff("acc-x", u5)
+	if d := uReset.Sub(u5); d != 15*time.Second {
+		t.Fatalf("after ClearProxyBackoff = %v, want 15s", d)
+	}
+}

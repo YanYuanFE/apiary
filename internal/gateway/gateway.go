@@ -488,6 +488,7 @@ type Gateway struct {
 	QueueLimit             int           // default 64 (< 0 disables bounded wait queue)
 	QueueWait               time.Duration // default 30s
 	CooldownProbeInterval   time.Duration // default 30s (< 0 disables speculative cooldown probing)
+	ProxyBackoffBase        time.Duration // default 15s (in-memory backoff per account on 502 proxy transport errors; capped at 2m)
 	MaxServerErrorFailovers int           // default 4 (< 0 disables cap) max 5xx/transport attempts per request
 	OverloadPatience        time.Duration // default 10s (bounded to avoid multiplying with upstream SubRouter retries; < 0 disables patience retries)
 	OverloadRetryBase      time.Duration // default 1s (Magpie retryPause)
@@ -514,6 +515,7 @@ type Gateway struct {
 	largeBodyBytes    atomic.Int64
 	overloadMu        sync.Mutex
 	overloads         map[overloadKey]overloadRun
+	proxyBackoffs     map[string]overloadRun // accountID -> short in-memory backoff on 502 proxy transport errors
 	probeMu           sync.Mutex
 	lastCooldownProbe map[string]time.Time // accountID|pool -> last speculative cooldown probe timestamp
 }
@@ -725,6 +727,7 @@ func (gw *Gateway) PurgeAccount(accountID string) {
 		}
 	}
 	gw.parkedMu.Unlock()
+	gw.ClearProxyBackoff(accountID)
 	gw.tracker().PurgeAccount(accountID)
 	if gw.OnPurgeAccount != nil {
 		gw.OnPurgeAccount(accountID)
@@ -1775,6 +1778,11 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			_ = gw.Store.RecordGuardEvent(acctCtx, store.GuardEvent{RequestID: reqID, AccountID: seat.AccountID, GatewayKeyID: keyRec.ID, Model: meta.Model, Layer: "L3", Action: "UPSTREAM_REFUSAL", Rule: rule, LatencyMs: latencyMs})
 		}
 		proxyTransportErr := isProxyTransportError(statusForPolicy, errCode, errMsg, turnErrRaw)
+		if proxyTransportErr && r.Context().Err() == nil {
+			// Apply a short in-memory transport backoff (15s..2m) so a dead egress proxy is not
+			// hammered on every request while keeping DB status/quota/alerts untouched.
+			gw.noteProxyBackoff(seat.AccountID, time.Now())
+		}
 		if !isBusyRetryable && !unreadable && !cancelled && !policyRefused && !proxyTransportErr {
 			if statusForPolicy == http.StatusPaymentRequired || statusForPolicy == http.StatusForbidden ||
 				statusForPolicy == http.StatusTooManyRequests || statusForPolicy >= 500 {
