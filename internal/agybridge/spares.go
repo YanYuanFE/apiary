@@ -304,6 +304,10 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 		}
 	}
 
+	// Ensure per-account XDG dirs, machine-id, and installation_id exist BEFORE
+	// prepareIsolatedTurnHome scans HomeDir to build symlinks.
+	_, _ = EnsureDeviceIdentity(h.cfg.HomeDir, h.cfg.Identity)
+
 	// Only isolate HOME for tool turns (matching Magpie sessionHome); tool-free turns
 	// run directly under the account's stable HOME so appDataDir does not churn every turn.
 	turnHome := h.cfg.HomeDir
@@ -334,9 +338,9 @@ func (h *WorkerHandler) launchAgyTerminal(agyModel, convID, preferWorkDir string
 	}
 
 	logsBefore := snapshotAgyLogs(h.cfg.HomeDir)
-	cmd := exec.CommandContext(context.Background(), h.cfg.AgyBin, args...)
+	cmd := agyCommand(context.Background(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.Identity, args...)
 	cmd.Dir = workDir
-	env := AgyEnv(turnHome, os.Environ())
+	env := AgyEnvWithIdentity(turnHome, os.Environ(), h.cfg.Identity)
 	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
 		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 	}

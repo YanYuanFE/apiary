@@ -23,6 +23,7 @@ import (
 type localWorkerSpec struct {
 	AccountID      string
 	InstallationID string
+	AgyIdentity    agybridge.DeviceIdentity
 	Provider       provider.ProviderName
 	VolumeDir      string
 	SockPath       string
@@ -149,6 +150,7 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			AgyBin:    spec.RuntimeBin,
 			HomeDir:   spec.VolumeDir,
 			ProxyURL:  spec.ProxyURL,
+			Identity:  spec.AgyIdentity,
 			MaxActive: 20,
 			MaxParked: 8,
 		})

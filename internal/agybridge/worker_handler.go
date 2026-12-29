@@ -33,6 +33,7 @@ type Config struct {
 	AgyBin                                    string // path to official `agy` binary (>= 1.5.19)
 	HomeDir                                   string // per-account isolated agy HOME
 	ProxyURL                                  string // optional HTTP/SOCKS5 proxy URL when running in-process on host
+	Identity                                  DeviceIdentity
 	MaxActive                                 int
 	MaxParked                                 int
 	StartWait                                 time.Duration
@@ -104,6 +105,9 @@ type agyEffortRoute struct {
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
 	cfg.normalize()
+	if _, err := EnsureDeviceIdentity(cfg.HomeDir, cfg.Identity); err != nil {
+		// Logged best-effort; per-exec agyCommand retries before launch.
+	}
 	h := &WorkerHandler{
 		cfg:    cfg,
 		sem:    make(chan struct{}, cfg.MaxActive),
@@ -525,12 +529,12 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	mctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	env := AgyEnv(h.cfg.HomeDir, os.Environ())
+	env := AgyEnvWithIdentity(h.cfg.HomeDir, os.Environ(), h.cfg.Identity)
 	if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
 		env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 	}
 	runModels := func(args ...string) (string, string, error) {
-		cmd := exec.CommandContext(mctx, h.cfg.AgyBin, args...)
+		cmd := agyCommand(mctx, h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.Identity, args...)
 		cmd.Env = env
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -551,7 +555,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 	if err != nil || len(rawModels) == 0 {
 		if refusal != nil {
 			if refusal.ErrCode == "agy_not_eligible" {
-				rawModels, probedTier, probedTierName = probeAcpSession(ctx, h.cfg.AgyBin, env, 15*time.Second)
+				rawModels, probedTier, probedTierName = probeAcpSessionWithIdentity(ctx, h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.Identity, env, 15*time.Second)
 				acpProbed = true
 			} else {
 				rawModels = nil
@@ -571,7 +575,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh bool) ([]p
 		}
 	}
 	if !acpProbed {
-		_, probedTier, probedTierName = probeAcpSession(ctx, h.cfg.AgyBin, env, 10*time.Second)
+		_, probedTier, probedTierName = probeAcpSessionWithIdentity(ctx, h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.Identity, env, 10*time.Second)
 	}
 	models, routes := foldAgyModels(rawModels)
 	rawIDs := make(map[string]bool, len(rawModels))
@@ -711,7 +715,7 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	rep, err := FetchUsageWithProxy(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.ProxyURL)
+	rep, err := FetchUsageWithIdentity(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.ProxyURL, h.cfg.Identity)
 	if err != nil {
 		var refusal *UsageRefusalError
 		if errors.As(err, &refusal) {
@@ -740,11 +744,11 @@ func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	h.modelsMu.Unlock()
 	if shouldProbe && strings.TrimSpace(h.cfg.AgyBin) != "" {
-		env := AgyEnv(h.cfg.HomeDir, os.Environ())
+		env := AgyEnvWithIdentity(h.cfg.HomeDir, os.Environ(), h.cfg.Identity)
 		if p := strings.TrimSpace(h.cfg.ProxyURL); p != "" {
 			env = append(env, "HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p, "http_proxy="+p, "https_proxy="+p, "all_proxy="+p)
 		}
-		_, probedTier, probedTierName := probeAcpSession(r.Context(), h.cfg.AgyBin, env, 8*time.Second)
+		_, probedTier, probedTierName := probeAcpSessionWithIdentity(r.Context(), h.cfg.AgyBin, h.cfg.HomeDir, h.cfg.Identity, env, 8*time.Second)
 		if probedTier != "" {
 			tier, tierName = probedTier, probedTierName
 			h.modelsMu.Lock()

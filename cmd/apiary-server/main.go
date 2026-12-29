@@ -224,6 +224,36 @@ func main() {
 		return strings.TrimSpace(acc.EgressNodeID) != "" || !provider.RequiresEgressProxy(acc.Provider)
 	}
 
+	resolveAgyDeviceIdentity := func(ctx context.Context, acc store.HiveAccount) (agybridge.DeviceIdentity, error) {
+		id, err := st.GetLatestHiveIdentity(ctx, acc.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return agybridge.DeviceIdentity{}, nil
+			}
+			return agybridge.DeviceIdentity{}, errors.New("读取实例身份失败: " + err.Error())
+		}
+		if id == nil {
+			return agybridge.DeviceIdentity{}, nil
+		}
+		out := agybridge.DeviceIdentity{
+			Hostname:      strings.TrimSpace(id.Hostname),
+			ContainerUUID: strings.TrimSpace(id.ContainerUUID),
+			Timezone:      strings.TrimSpace(id.Timezone),
+			Lang:          strings.TrimSpace(id.Lang),
+		}
+		if strings.TrimSpace(acc.EgressNodeID) != "" {
+			if egNode, nerr := st.GetEgressNode(ctx, acc.EgressNodeID); nerr == nil && egNode != nil {
+				if tz := strings.TrimSpace(egNode.Timezone); tz != "" {
+					out.Timezone = tz
+				}
+				if lang := strings.TrimSpace(egNode.Lang); lang != "" {
+					out.Lang = lang
+				}
+			}
+		}
+		return out, nil
+	}
+
 	ensureHiveNetworkLocked := func(ctx context.Context, acc *store.HiveAccount) (*identity.Identity, *netstack.HiveNetworkStatus, error) {
 		if acc.EgressNodeID == "" && provider.RequiresEgressProxy(acc.Provider) {
 			return nil, nil, errors.New("请先为该实例绑定出口代理节点")
@@ -413,7 +443,9 @@ func main() {
 				hostBin = resolveHostToolBin("agy", acc.RuntimeVersion, "APIARY_AGY_BIN")
 			}
 			var installationID string
-			if acc.Provider == provider.ProviderCodex {
+			var agyIdentity agybridge.DeviceIdentity
+			switch acc.Provider {
+			case provider.ProviderCodex:
 				id, ierr := st.GetLatestHiveIdentity(ctx, accountID)
 				if ierr != nil {
 					if !errors.Is(ierr, sql.ErrNoRows) {
@@ -422,10 +454,17 @@ func main() {
 				} else if id != nil {
 					installationID = strings.TrimSpace(id.ContainerUUID)
 				}
+			case provider.ProviderAgy:
+				resolvedID, ierr := resolveAgyDeviceIdentity(ctx, *acc)
+				if ierr != nil {
+					return "", "", "", ierr
+				}
+				agyIdentity = resolvedID
 			}
 			if err := localWorkers.Start(localWorkerSpec{
 				AccountID:      accountID,
 				InstallationID: installationID,
+				AgyIdentity:    agyIdentity,
 				Provider:       acc.Provider,
 				VolumeDir:      volDir,
 				SockPath:       workerSock,
@@ -860,7 +899,12 @@ func main() {
 				}
 				proxyURL = resolved
 			}
-			changed, derr := agybridge.DisableAccountTelemetry(tCtx, agyBin, volDir, proxyURL)
+			agyDevID, idErr := resolveAgyDeviceIdentity(tCtx, acc)
+			if idErr != nil {
+				log.Printf("agy telemetry auto-disable skipped for %s: resolve identity: %v", acc.ID, idErr)
+				return
+			}
+			changed, derr := agybridge.DisableAccountTelemetryWithIdentity(tCtx, agyBin, volDir, proxyURL, agyDevID)
 			if derr != nil {
 				log.Printf("agy telemetry auto-disable failed for %s: %v", acc.ID, derr)
 				return
@@ -2907,8 +2951,13 @@ func main() {
 							ps.Cancel()
 						}
 					}
+					agyDevID, idErr := resolveAgyDeviceIdentity(r.Context(), *acc)
+					if idErr != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": idErr.Error()})
+						return
+					}
 					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
-					sess, err := agybridge.StartLogin(loginCtx, agyBin, volDir, proxyURL)
+					sess, err := agybridge.StartLoginWithIdentity(loginCtx, agyBin, volDir, proxyURL, agyDevID)
 					if err != nil {
 						loginCancel()
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -3065,6 +3114,7 @@ func main() {
 				if !installAgyCredential(w, r.Context(), *accObj, raw) {
 					return
 				}
+				sess.PromoteConfig(resolveVolumeDir(*accObj))
 				_ = st.SetAccountAlert(r.Context(), accountID, "", "")
 				markHiveAuthReadyLocked(r.Context(), accountID, "cli-login", `{"provider":"agy"}`)
 				eventBus.Broadcast("refresh")
@@ -3293,6 +3343,11 @@ func main() {
 				if prev, ok := siwcLoginSessions.LoadAndDelete(accountID); ok {
 					if ps, ok := prev.(*siwcPendingSession); ok {
 						ps.cancel()
+					}
+				}
+				if prev, ok := agyLoginSessions.LoadAndDelete(accountID); ok {
+					if ps, ok := prev.(*agybridge.LoginSession); ok {
+						ps.Cancel()
 					}
 				}
 				gw.PurgeAccount(accountID)

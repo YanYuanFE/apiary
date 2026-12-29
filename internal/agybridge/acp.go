@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -172,6 +171,10 @@ func acpModels(ctx context.Context, bin string, env []string) []provider.ModelOp
 // probeAcpSession launches a short-lived `agy acp` session to extract both offered models
 // and _meta.antigravity.tier ({id, name}), matching Magpie agy-tui 0.1.82 probeAcpSession.
 func probeAcpSession(ctx context.Context, bin string, env []string, timeout time.Duration) ([]provider.ModelOption, string, string) {
+	return probeAcpSessionWithIdentity(ctx, bin, "", DeviceIdentity{}, env, timeout)
+}
+
+func probeAcpSessionWithIdentity(ctx context.Context, bin, baseHomeDir string, id DeviceIdentity, env []string, timeout time.Duration) ([]provider.ModelOption, string, string) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -182,7 +185,7 @@ func probeAcpSession(ctx context.Context, bin string, env []string, timeout time
 		return nil, "", ""
 	}
 	defer os.RemoveAll(dir)
-	cmd := exec.CommandContext(ctx, bin, "acp", "--disable-telemetry")
+	cmd := agyCommand(ctx, bin, baseHomeDir, id, "acp", "--disable-telemetry")
 	cmd.Dir = dir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()

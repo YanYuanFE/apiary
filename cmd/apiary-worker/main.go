@@ -89,8 +89,14 @@ func main() {
 			volumeDir = filepath.Join(homeDir, ".agy-home")
 		}
 		handler = agybridge.NewWorkerHandler(agybridge.Config{
-			AgyBin:    os.Getenv("APIARY_AGY_BIN"),
-			HomeDir:   volumeDir,
+			AgyBin:  os.Getenv("APIARY_AGY_BIN"),
+			HomeDir: volumeDir,
+			Identity: agybridge.DeviceIdentity{
+				Hostname:      os.Getenv("APIARY_HOSTNAME"),
+				ContainerUUID: envOr("APIARY_INSTALLATION_ID", os.Getenv("container_uuid")),
+				Timezone:      os.Getenv("TZ"),
+				Lang:          os.Getenv("LANG"),
+			},
 			MaxActive: maxActive,
 		})
 	default:

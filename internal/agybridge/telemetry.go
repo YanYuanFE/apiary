@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -31,6 +30,10 @@ var (
 // It returns changed=true when the setting was toggled off, and changed=false, err=nil
 // when telemetry is already off or the option is absent (e.g. managed Workspace accounts).
 func DisableAccountTelemetry(ctx context.Context, agyBin, homeDir, proxyURL string) (bool, error) {
+	return DisableAccountTelemetryWithIdentity(ctx, agyBin, homeDir, proxyURL, DeviceIdentity{})
+}
+
+func DisableAccountTelemetryWithIdentity(ctx context.Context, agyBin, homeDir, proxyURL string, id DeviceIdentity) (bool, error) {
 	agyBin = strings.TrimSpace(agyBin)
 	homeDir = strings.TrimSpace(homeDir)
 	if agyBin == "" {
@@ -57,9 +60,9 @@ func DisableAccountTelemetry(ctx context.Context, agyBin, homeDir, proxyURL stri
 	})
 	logsBefore := snapshotAgyLogs(homeDir)
 
-	cmd := exec.CommandContext(context.Background(), agyBin, "--settings", string(settingsBytes))
+	cmd := agyCommand(context.Background(), agyBin, homeDir, id, "--settings", string(settingsBytes))
 	cmd.Dir = workDir
-	env := AgyEnv(homeDir, os.Environ())
+	env := AgyEnvWithIdentity(homeDir, os.Environ(), id)
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		env = append(env,
 			"HTTP_PROXY="+p, "HTTPS_PROXY="+p, "ALL_PROXY="+p,

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -37,6 +36,12 @@ func (e *UsageRefusalError) Error() string { return e.Message }
 
 // FetchUsageWithProxy is FetchUsage with an optional HTTP/SOCKS5 proxy URL applied to the agy subprocess.
 func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) (*provider.UsageReport, error) {
+	return FetchUsageWithIdentity(ctx, agyBin, homeDir, proxyURL, DeviceIdentity{})
+}
+
+// FetchUsageWithIdentity is FetchUsageWithProxy bound to the account's persistent
+// DeviceIdentity (bwrap machine-id/hostname + XDG/TZ/LANG).
+func FetchUsageWithIdentity(ctx context.Context, agyBin, homeDir, proxyURL string, id DeviceIdentity) (*provider.UsageReport, error) {
 	if strings.TrimSpace(agyBin) == "" {
 		return nil, errors.New("agy binary not configured")
 	}
@@ -54,11 +59,14 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 		_ = os.WriteFile(filepath.Join(tmpDir, name), []byte("#!/bin/sh\nexit 1\n"), 0o700)
 	}
 
+	// Ensure installation_id & XDG dirs exist before usageOnlyDir symlinks them.
+	_, _ = EnsureDeviceIdentity(homeDir, id)
+
 	logsBefore := snapshotAgyLogs(homeDir)
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	env := AgyEnv(homeDir, os.Environ())
+	env := AgyEnvWithIdentity(homeDir, os.Environ(), id)
 	env = append(env,
 		"PATH="+tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"BROWSER="+filepath.Join(tmpDir, "open"),
@@ -70,7 +78,7 @@ func FetchUsageWithProxy(ctx context.Context, agyBin, homeDir, proxyURL string) 
 	run := func(args ...string) error {
 		stdout.Reset()
 		stderr.Reset()
-		cmd := exec.CommandContext(runCtx, agyBin, args...)
+		cmd := agyCommand(runCtx, agyBin, homeDir, id, args...)
 		cmd.Dir = tmpDir
 		cmd.Env = env
 		cmd.Stdout = &stdout

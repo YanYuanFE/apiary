@@ -291,7 +291,7 @@ func prepareIsolatedTurnHome(baseHomeDir, workDir, serverURL string, tools []agy
 	if strings.TrimSpace(baseHomeDir) != "" {
 		if entries, err := os.ReadDir(baseHomeDir); err == nil {
 			for _, e := range entries {
-				if e.Name() == ".gemini" {
+				if e.Name() == ".gemini" || strings.HasPrefix(e.Name(), ".apiary-") {
 					continue
 				}
 				src := filepath.Join(baseHomeDir, e.Name())

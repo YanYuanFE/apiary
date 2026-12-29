@@ -59,17 +59,41 @@ var (
 // AgyEnv builds the isolated environment for running agy under an account's dedicated home.
 // Force file storage even on agy versions that prefer the OS keyring over SSH.
 func AgyEnv(homeDir string, baseEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+7)
+	return AgyEnvWithIdentity(homeDir, baseEnv, DeviceIdentity{})
+}
+
+// AgyEnvWithIdentity builds the isolated environment for running agy under
+// homeDir, locking XDG base directories inside homeDir and applying per-account
+// timezone, locale, and hostname when present in id.
+func AgyEnvWithIdentity(homeDir string, baseEnv []string, id DeviceIdentity) []string {
+	homeDir = absHomePath(homeDir)
+	out := make([]string, 0, len(baseEnv)+14)
 	hasCompactOverride := false
+	tz := strings.TrimSpace(id.Timezone)
+	lang := strings.TrimSpace(id.Lang)
+	hostname := strings.TrimSpace(id.Hostname)
 	for _, kv := range baseEnv {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(strings.ToUpper(k), "MAGPIE_") {
+		upper := strings.ToUpper(k)
+		if strings.HasPrefix(upper, "MAGPIE_") {
 			continue
 		}
-		upper := strings.ToUpper(k)
-		switch upper {
-		case "HOME", "SSH_CONNECTION", "TERM", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE":
+		if lang != "" && (upper == "LANG" || upper == "LANGUAGE" || strings.HasPrefix(upper, "LC_")) {
 			continue
+		}
+		switch upper {
+		case "HOME", "SSH_CONNECTION", "TERM",
+			"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+			"AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE":
+			continue
+		case "TZ":
+			if tz != "" {
+				continue
+			}
+		case "HOSTNAME":
+			if hostname != "" {
+				continue
+			}
 		case "AGY_CLI_AUTO_COMPACT_OVERRIDE":
 			hasCompactOverride = true
 		}
@@ -77,11 +101,24 @@ func AgyEnv(homeDir string, baseEnv []string) []string {
 	}
 	out = append(out,
 		"HOME="+homeDir,
+		"XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(homeDir, ".local", "share"),
+		"XDG_CACHE_HOME="+filepath.Join(homeDir, ".cache"),
+		"XDG_STATE_HOME="+filepath.Join(homeDir, ".local", "state"),
 		"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0",
 		"TERM=xterm-256color",
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 	)
+	if tz != "" {
+		out = append(out, "TZ="+tz)
+	}
+	if lang != "" {
+		out = append(out, "LANG="+lang)
+	}
+	if hostname != "" {
+		out = append(out, "HOSTNAME="+hostname)
+	}
 	// Default AGY_CLI_AUTO_COMPACT_OVERRIDE=100% so agy doesn't auto-compact early
 	// behind 1M clients (256K on Claude 5.5, 512K on Gemini 4), while preserving
 	// any caller-provided value including "" (agy-tui 0.1.98).
@@ -449,25 +486,43 @@ type LoginSession struct {
 // StartLogin spawns `agy acp --login` in homeDir (routed through proxyURL when non-empty) and returns
 // the Google OAuth URL plus a session whose SubmitCode feeds the code into stdin.
 func StartLogin(ctx context.Context, agyBin, homeDir, proxyURL string) (*LoginSession, error) {
+	return StartLoginWithIdentity(ctx, agyBin, homeDir, proxyURL, DeviceIdentity{})
+}
+
+// StartLoginWithIdentity is like StartLogin and binds the login subprocess to
+// the account's persistent DeviceIdentity (bwrap machine-id/hostname + XDG/TZ/LANG).
+func StartLoginWithIdentity(ctx context.Context, agyBin, homeDir, proxyURL string, id DeviceIdentity) (*LoginSession, error) {
 	if strings.TrimSpace(agyBin) == "" {
 		return nil, errors.New("agy binary not configured")
 	}
-	if err := os.MkdirAll(homeDir, 0700); err != nil {
+	baseHome := absHomePath(homeDir)
+	if err := os.MkdirAll(baseHome, 0700); err != nil {
 		return nil, err
 	}
-	homeDir, err := os.MkdirTemp(homeDir, ".apiary-login-*")
+	if _, err := EnsureDeviceIdentity(baseHome, id); err != nil {
+		return nil, fmt.Errorf("prepare agy device identity: %w", err)
+	}
+	loginHome, err := os.MkdirTemp(baseHome, ".apiary-login-*")
 	if err != nil {
 		return nil, err
 	}
 	keep := false
 	defer func() {
 		if !keep {
-			_ = os.RemoveAll(homeDir)
+			_ = os.RemoveAll(loginHome)
 		}
 	}()
-	cmd := exec.CommandContext(ctx, agyBin, "acp", "--disable-telemetry", "--login")
+	// Carry the account's persistent installation_id into the temporary login HOME so
+	// `agy acp --login` uses the same installation_id as post-login runtime traffic.
+	baseInstallPath := filepath.Join(baseHome, ".gemini", "antigravity-cli", "installation_id")
+	if rawInst, rerr := os.ReadFile(baseInstallPath); rerr == nil && len(bytes.TrimSpace(rawInst)) > 0 {
+		loginInstallPath := filepath.Join(loginHome, ".gemini", "antigravity-cli", "installation_id")
+		_ = writeFileIfAbsentAtomic(loginInstallPath, rawInst, 0o600)
+	}
+	homeDir = loginHome
+	cmd := agyCommand(ctx, agyBin, baseHome, id, "acp", "--disable-telemetry", "--login")
 	cmd.Dir = os.TempDir()
-	env := AgyEnv(homeDir, os.Environ())
+	env := AgyEnvWithIdentity(homeDir, os.Environ(), id)
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		env = append(env,
 			"HTTP_PROXY="+p,
@@ -579,6 +634,34 @@ func (s *LoginSession) SubmitCode(ctx context.Context, code string) error {
 	case <-ctx.Done():
 		_ = s.cmd.Process.Kill()
 		return ctx.Err()
+	}
+}
+
+// PromoteConfig copies non-token config files written under $XDG_CONFIG_HOME/antigravity
+// during OAuth login (such as credential-user-scope) into destHome after login succeeds
+// and passes duplicate-account validation.
+func (s *LoginSession) PromoteConfig(destHome string) {
+	if s == nil || strings.TrimSpace(s.homeDir) == "" || strings.TrimSpace(destHome) == "" {
+		return
+	}
+	srcDir := filepath.Join(s.homeDir, ".config", "antigravity")
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return
+	}
+	dstDir := filepath.Join(absHomePath(destHome), ".config", "antigravity")
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if rerr != nil || len(data) == 0 {
+			continue
+		}
+		_ = writePrivateFile(filepath.Join(dstDir, e.Name()), data)
 	}
 }
 
