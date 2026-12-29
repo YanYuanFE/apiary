@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/apiary-dev/apiary/internal/provider"
+	"github.com/google/uuid"
 )
 
 var (
@@ -29,8 +30,10 @@ var (
 // WorkerHandler serves /v1/responses, /_internal/usage, /_internal/models, and /healthz
 // inside a Grok Hive Pod.
 type WorkerHandler struct {
-	cfg  Config
-	auth *AuthManager
+	cfg     Config
+	auth    *AuthManager
+	agentMu sync.Mutex
+	agentID string
 
 	modelsMu      sync.Mutex
 	modelsFetched time.Time
@@ -43,9 +46,21 @@ type WorkerHandler struct {
 func NewWorkerHandler(cfg Config) *WorkerHandler {
 	cfg.normalize()
 	return &WorkerHandler{
-		cfg:  cfg,
-		auth: NewAuthManager(cfg),
+		cfg:     cfg,
+		auth:    NewAuthManager(cfg),
+		agentID: EnsureAgentID(cfg.VolumeDir, cfg.AccountID, cfg.InstallationID),
 	}
+}
+
+// resolvedAgentID returns the account's cached agent_id, lazily re-checking
+// disk if the worker started before an on-disk agent_id was created.
+func (h *WorkerHandler) resolvedAgentID() string {
+	h.agentMu.Lock()
+	defer h.agentMu.Unlock()
+	if h.agentID == "" {
+		h.agentID = EnsureAgentID(h.cfg.VolumeDir, h.cfg.AccountID, h.cfg.InstallationID)
+	}
+	return h.agentID
 }
 
 func (h *WorkerHandler) Register(mux *http.ServeMux) {
@@ -508,11 +523,22 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 		shaped = rewriteGrokModelInBody(shaped, base)
 	}
 
+	rawConvID := strings.TrimSpace(meta.PromptCacheKey)
+	if rawConvID == "" {
+		rawConvID = strings.TrimSpace(r.Header.Get("Session-Id"))
+	}
+	agentID := h.resolvedAgentID()
+	convID := scopeGrokConvID(agentID, rawConvID)
+	sendBody := shaped
+	if agentID != "" && convID != "" && strings.TrimSpace(meta.PromptCacheKey) != "" {
+		sendBody = rewriteGrokPromptCacheKey(shaped, convID)
+	}
+
 	// P1 #1: Pre-first-byte cutRetry (up to 3 attempts on transport/EOF cuts, sharing at most one 401 renewal).
 	const maxCutAttempts = 3
 	renewedOnce := false
 	for attempt := 0; attempt < maxCutAttempts; attempt++ {
-		resp, cred, isAuthErr, renewTransient, uerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, nil, nil)
+		resp, cred, isAuthErr, renewTransient, uerr := h.doUpstream(r.Context(), sendBody, convID, modelOverride, ctxWindow, r.Header, nil, nil)
 		if uerr != nil {
 			if isAuthErr || errors.Is(uerr, ErrAuthExpired) {
 				writeErr(w, http.StatusUnauthorized, "authentication_error", "grok_auth_expired", uerr.Error())
@@ -539,7 +565,7 @@ func (h *WorkerHandler) handleResponses(w http.ResponseWriter, r *http.Request) 
 			}
 			if !renewedOnce && !noRetry && w.Header().Get("X-Apiary-No-Retry") != "1" {
 				renewedOnce = true
-				retryResp, _, retryAuthErr, retryRenewTransient, rerr := h.doUpstream(r.Context(), shaped, meta.PromptCacheKey, modelOverride, ctxWindow, r.Header, cred, errBody)
+				retryResp, _, retryAuthErr, retryRenewTransient, rerr := h.doUpstream(r.Context(), sendBody, convID, modelOverride, ctxWindow, r.Header, cred, errBody)
 				if rerr != nil {
 					if retryAuthErr || retryRenewTransient {
 						writeRenewalFailure(w, rerr)
@@ -702,13 +728,18 @@ func (h *WorkerHandler) applyHeaders(ctx context.Context, hdr http.Header, key, 
 		osName = "macos"
 	}
 	ver := h.auth.ClientVersion(ctx)
+	agentID := h.resolvedAgentID()
 	hdr.Set("Authorization", "Bearer "+key)
 	hdr.Set("x-xai-token-auth", "xai-grok-cli")
 	hdr.Set("x-grok-client-version", ver)
 	hdr.Set("x-grok-client-identifier", "grok-shell")
 	hdr.Set("x-grok-client-mode", "headless")
 	hdr.Set("User-Agent", fmt.Sprintf("grok-shell/%s (%s; %s)", ver, osName, arch))
+	if agentID != "" {
+		hdr.Set("x-grok-agent-id", agentID)
+	}
 	if isResponses {
+		hdr.Set("x-grok-req-id", uuid.NewString())
 		if incomingHdr == nil || strings.TrimSpace(incomingHdr.Get("x-grok-doom-loop-check")) == "" {
 			hdr.Set("x-grok-doom-loop-check", "1024")
 		} else {
@@ -726,8 +757,11 @@ func (h *WorkerHandler) applyHeaders(ctx context.Context, hdr http.Header, key, 
 	if ctxWindow != "" {
 		hdr.Set("x-grok-context-window", ctxWindow)
 	}
-	if strings.TrimSpace(convID) != "" {
-		hdr.Set("x-grok-conv-id", strings.TrimSpace(convID))
+	if conv := strings.TrimSpace(convID); conv != "" {
+		hdr.Set("x-grok-conv-id", conv)
+		if agentID != "" && isResponses {
+			hdr.Set("x-grok-session-id", conv)
+		}
 	}
 }
 

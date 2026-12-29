@@ -499,7 +499,8 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 		if convert {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
-				if strings.HasPrefix(lk, "x-apiary-") || lk == "content-type" || lk == "content-length" ||
+				if strings.HasPrefix(lk, "x-apiary-") || strings.HasPrefix(lk, "x-grok-") ||
+					lk == "content-type" || lk == "content-length" ||
 					lk == "x-codex-turn-state" || lk == "x-openai-codex-luna-reserve" ||
 					lk == "x-codex-installation-id" || lk == "x-codex-turn-metadata" {
 					continue
@@ -520,9 +521,10 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 		}
 
 		for k, vals := range resp.Header {
-			// Strip internal X-Apiary-* and account-bound Codex routing headers before writing to external callers.
+			// Strip internal X-Apiary-* and account-bound Codex/Grok routing headers before writing to external callers.
 			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-apiary-") || lk == "x-codex-turn-state" || lk == "x-openai-codex-luna-reserve" ||
+			if strings.HasPrefix(lk, "x-apiary-") || strings.HasPrefix(lk, "x-grok-") ||
+				lk == "x-codex-turn-state" || lk == "x-openai-codex-luna-reserve" ||
 				lk == "x-codex-installation-id" || lk == "x-codex-turn-metadata" {
 				continue
 			}

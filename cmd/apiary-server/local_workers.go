@@ -134,11 +134,13 @@ func (m *localWorkerManager) Start(spec localWorkerSpec) error {
 			return fmt.Errorf("invalid proxy url for local worker: %w", err)
 		}
 		handler = grokbridge.NewWorkerHandler(grokbridge.Config{
-			VolumeDir:  spec.VolumeDir,
-			GrokBin:    spec.RuntimeBin,
-			BaseURL:    os.Getenv("APIARY_GROK_BASE_URL"),
-			ProxyURL:   spec.ProxyURL,
-			HTTPClient: httpCli,
+			AccountID:      spec.AccountID,
+			InstallationID: spec.InstallationID,
+			VolumeDir:      spec.VolumeDir,
+			GrokBin:        spec.RuntimeBin,
+			BaseURL:        os.Getenv("APIARY_GROK_BASE_URL"),
+			ProxyURL:       spec.ProxyURL,
+			HTTPClient:     httpCli,
 		})
 	case provider.ProviderAgy:
 		if strings.TrimSpace(spec.RuntimeBin) == "" {

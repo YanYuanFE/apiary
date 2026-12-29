@@ -156,6 +156,7 @@ func main() {
 	var accountOpLocks sync.Map
 	var agyLoginSessions sync.Map     // accountID -> *agybridge.LoginSession
 	var agyTelemetryCancels sync.Map  // accountID -> context.CancelFunc
+	var grokLoginCancels sync.Map     // accountID -> context.CancelFunc
 	type siwcPendingSession struct {
 		session   *codexbridge.SIWCLoginSession
 		createdAt string
@@ -445,7 +446,7 @@ func main() {
 			var installationID string
 			var agyIdentity agybridge.DeviceIdentity
 			switch acc.Provider {
-			case provider.ProviderCodex:
+			case provider.ProviderCodex, provider.ProviderGrok:
 				id, ierr := st.GetLatestHiveIdentity(ctx, accountID)
 				if ierr != nil {
 					if !errors.Is(ierr, sql.ErrNoRows) {
@@ -2887,15 +2888,35 @@ func main() {
 						_, _ = runtimeMgr.SetActiveTool("grok", ver)
 						grokBin = binPath
 					}
+					var grokInstallID string
+					if curID, ierr := st.GetLatestHiveIdentity(r.Context(), accountID); ierr == nil && curID != nil {
+						grokInstallID = strings.TrimSpace(curID.ContainerUUID)
+					} else if ierr != nil && !errors.Is(ierr, sql.ErrNoRows) {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "读取实例身份失败: " + ierr.Error()})
+						return
+					}
+					if prev, ok := grokLoginCancels.LoadAndDelete(accountID); ok {
+						if prevCancel, ok := prev.(context.CancelFunc); ok {
+							prevCancel()
+						}
+					}
 					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
-					authURL, waitFn, err := grokbridge.StartCLILogin(loginCtx, grokBin, volDir, proxyURL)
+					authURL, waitFn, err := grokbridge.StartCLILoginWithIdentity(loginCtx, grokBin, volDir, proxyURL, accountID, grokInstallID)
 					if err != nil {
 						loginCancel()
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 						return
 					}
+					if prev, loaded := grokLoginCancels.Swap(accountID, loginCancel); loaded {
+						if prevCancel, ok := prev.(context.CancelFunc); ok {
+							prevCancel()
+						}
+					}
 					go func() {
-						defer loginCancel()
+						defer func() {
+							grokLoginCancels.CompareAndDelete(accountID, loginCancel)
+							loginCancel()
+						}()
 						cred, werr := waitFn()
 						if werr != nil {
 							log.Printf("grok login %s failed: %v", accountID, werr)
@@ -3349,6 +3370,11 @@ func main() {
 				if prev, ok := agyLoginSessions.LoadAndDelete(accountID); ok {
 					if ps, ok := prev.(*agybridge.LoginSession); ok {
 						ps.Cancel()
+					}
+				}
+				if prev, ok := grokLoginCancels.LoadAndDelete(accountID); ok {
+					if prevCancel, ok := prev.(context.CancelFunc); ok {
+						prevCancel()
 					}
 				}
 				gw.PurgeAccount(accountID)

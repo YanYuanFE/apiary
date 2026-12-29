@@ -80,9 +80,11 @@ func main() {
 			volumeDir = envOr("GROK_HOME", filepath.Join(homeDir, ".grok"))
 		}
 		handler = grokbridge.NewWorkerHandler(grokbridge.Config{
-			VolumeDir: volumeDir,
-			GrokBin:   os.Getenv("APIARY_GROK_BIN"),
-			BaseURL:   os.Getenv("APIARY_GROK_BASE_URL"),
+			AccountID:      os.Getenv("APIARY_ACCOUNT_ID"),
+			InstallationID: envOr("APIARY_INSTALLATION_ID", os.Getenv("container_uuid")),
+			VolumeDir:      volumeDir,
+			GrokBin:        os.Getenv("APIARY_GROK_BIN"),
+			BaseURL:        os.Getenv("APIARY_GROK_BASE_URL"),
 		})
 	case provider.ProviderAgy:
 		if volumeDir == "" {

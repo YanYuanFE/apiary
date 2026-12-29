@@ -62,12 +62,14 @@ type Credential struct {
 
 // Config configures a Grok worker or installer.
 type Config struct {
-	VolumeDir     string // per-account GROK_HOME
-	GrokBin       string // path to native grok 1.x binary
-	BaseURL       string
-	ClientVersion string
-	ProxyURL      string
-	HTTPClient    *http.Client
+	AccountID      string
+	InstallationID string
+	VolumeDir      string // per-account GROK_HOME
+	GrokBin        string // path to native grok 1.x binary
+	BaseURL        string
+	ClientVersion  string
+	ProxyURL       string
+	HTTPClient     *http.Client
 }
 
 func (c *Config) normalize() {
@@ -133,24 +135,44 @@ func ReadCredential(grokHome string) (*Credential, error) {
 	return nil, lastErr
 }
 
-// cleanGrokEnv strips GROK_AUTH_* / GROK_HOME variables that would redirect `grok 1.0.62+`
-// away from our isolated per-account GROK_HOME (matching Magpie).
+// cleanGrokEnv strips GROK_AUTH_* / GROK_AGENT_ID / GROK_HOME / HOME / XDG_* variables that
+// would redirect `grok 1.0.62+` away from our isolated per-account GROK_HOME (matching Magpie).
 func cleanGrokEnv(base []string, grokHome, proxyURL string, extra ...string) []string {
+	grokHome = absGrokPath(grokHome)
 	drop := map[string]bool{
-		"GROK_HOME":                         true,
-		"GROK_AUTH_PATH":                    true,
-		"GROK_AUTH_PROVIDER_COMMAND":        true,
-		"GROK_AUTH_EXPIRED":                 true,
-		"GROK_AUTH_EARLY_INVALIDATION_SECS": true,
+		"HOME":             true,
+		"XDG_CONFIG_HOME":  true,
+		"XDG_DATA_HOME":    true,
+		"XDG_CACHE_HOME":   true,
+		"XDG_STATE_HOME":   true,
+		"XDG_RUNTIME_DIR":  true,
+		"GROK_HOME":        true,
+		"GROK_AGENT_ID":    true,
+		"GROK_SESSION_ID":  true,
+		"GROK_CONFIG":      true,
+		"GROK_CONFIG_PATH": true,
+		"XAI_API_KEY":      true,
 	}
-	out := make([]string, 0, len(base)+len(extra)+8)
+	out := make([]string, 0, len(base)+len(extra)+14)
 	for _, kv := range base {
-		if eq := strings.IndexByte(kv, '='); eq > 0 && drop[kv[:eq]] {
-			continue
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			upper := strings.ToUpper(kv[:eq])
+			if drop[upper] || strings.HasPrefix(upper, "GROK_AUTH_") {
+				continue
+			}
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "GROK_HOME="+grokHome)
+	if grokHome != "" {
+		out = append(out,
+			"GROK_HOME="+grokHome,
+			"HOME="+grokHome,
+			"XDG_CONFIG_HOME="+filepath.Join(grokHome, ".config"),
+			"XDG_DATA_HOME="+filepath.Join(grokHome, ".local", "share"),
+			"XDG_CACHE_HOME="+filepath.Join(grokHome, ".cache"),
+			"XDG_STATE_HOME="+filepath.Join(grokHome, ".local", "state"),
+		)
+	}
 	if p := strings.TrimSpace(proxyURL); p != "" {
 		out = append(out,
 			"HTTP_PROXY="+p,
@@ -447,6 +469,10 @@ func (m *AuthManager) credential(ctx context.Context, forceRenew bool, rejectedK
 	// Never hard-kill `grok models` on short caller cancel while it may be mid-refresh-token rotation:
 	// run on a detached 60s safety timeout and commit all terminalAuth/backoff/lastGood state under m.mu
 	// BEFORE clearing renewInFlight and waking waiters.
+	// Ensure the account's persistent agent_id exists on disk before spawning `grok models`
+	// so the CLI does not synthesize a host-derived UUIDv5 that diverges from HTTP requests.
+	EnsureAgentID(m.cfg.VolumeDir, m.cfg.AccountID, m.cfg.InstallationID)
+
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), renewSubprocessMax)
 	cmd := exec.CommandContext(bgCtx, m.cfg.GrokBin, "models")
 	cmd.Env = cleanGrokEnv(os.Environ(), m.cfg.VolumeDir, m.cfg.ProxyURL, extraEnv...)
@@ -541,17 +567,25 @@ func (m *AuthManager) recordRenewFailureLocked() {
 // StartCLILogin launches `grok login --device-auth` inside an isolated GROK_HOME (routed through proxyURL
 // when non-empty) and extracts the OAuth/device URL.
 func StartCLILogin(ctx context.Context, grokBin, grokHome, proxyURL string) (authURL string, waitFn func() (*Credential, error), err error) {
+	return StartCLILoginWithIdentity(ctx, grokBin, grokHome, proxyURL, "", "")
+}
+
+// StartCLILoginWithIdentity is StartCLILogin with per-account agent_id seeding
+// so the login flow shares the exact same persistent agent_id as runtime traffic.
+func StartCLILoginWithIdentity(ctx context.Context, grokBin, grokHome, proxyURL, accountID, installationID string) (authURL string, waitFn func() (*Credential, error), err error) {
 	if strings.TrimSpace(grokBin) == "" {
 		return "", nil, errors.New("grok binary not configured")
 	}
 	if IsUnifiedBuild(grokBin) {
 		return "", nil, errors.New("staged grok binary is unified agent-host build which cannot write xAI auth.json; stage native grok 1.x")
 	}
+	grokHome = absGrokPath(grokHome)
 	_, statErr := os.Stat(grokHome)
 	createdHome := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(grokHome, 0o700); err != nil {
 		return "", nil, err
 	}
+	EnsureAgentID(grokHome, accountID, installationID)
 	cleanupCreatedHome := func() {
 		if !createdHome {
 			return
