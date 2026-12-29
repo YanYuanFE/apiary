@@ -105,7 +105,7 @@ func (p ProxySpec) URI() string {
 		Scheme: scheme,
 		Host:   net.JoinHostPort(p.Server, strconv.Itoa(p.Port)),
 	}
-	if p.Username != "" {
+	if p.Username != "" || p.Password != "" {
 		if p.Password != "" {
 			u.User = url.UserPassword(p.Username, p.Password)
 		} else {

@@ -3382,6 +3382,82 @@ func main() {
 	mux.HandleFunc("/api/v1/egress/nodes/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/egress/nodes/")
 		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		loadEgressNode := func(nodeID string) (*store.EgressNode, bool) {
+			if !isValidResourceID(nodeID) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid egress node id"})
+				return nil, false
+			}
+			node, err := st.GetEgressNode(r.Context(), nodeID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeJSON(w, http.StatusNotFound, map[string]any{"error": "egress node not found"})
+					return nil, false
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return nil, false
+			}
+			return node, true
+		}
+		if len(parts) == 1 && parts[0] != "" && r.Method == http.MethodGet {
+			node, ok := loadEgressNode(parts[0])
+			if !ok {
+				return
+			}
+			resp := map[string]any{
+				"id":            node.ID,
+				"name":          node.Name,
+				"protocol":      node.Protocol,
+				"mode":          "uri",
+				"last_ip":       node.LastIP,
+				"country":       node.Country,
+				"timezone":      node.Timezone,
+				"lang":          node.Lang,
+				"latency_ms":    node.LatencyMs,
+				"status":        node.Status,
+				"last_probe_at": node.LastProbeAt,
+			}
+			if plain, oerr := box.Open(node.EncryptedConfig); oerr == nil {
+				var spec egress.ProxySpec
+				if json.Unmarshal(plain, &spec) == nil {
+					mode, _, _ := spec.EditableConfig()
+					resp["mode"] = mode
+					resp["server"] = spec.Server
+					resp["port"] = spec.Port
+					resp["username"] = spec.Username
+					resp["has_auth"] = spec.Username != "" || spec.Password != ""
+					resp["masked_uri"] = spec.MaskedURI()
+				}
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if len(parts) == 2 && parts[1] == "reveal" && r.Method == http.MethodPost {
+			node, ok := loadEgressNode(parts[0])
+			if !ok {
+				return
+			}
+			plain, err := box.Open(node.EncryptedConfig)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to decrypt egress config"})
+				return
+			}
+			var spec egress.ProxySpec
+			if err := json.Unmarshal(plain, &spec); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to parse egress config"})
+				return
+			}
+			mode, proxyURI, proxyYAML := spec.EditableConfig()
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":         node.ID,
+				"protocol":   node.Protocol,
+				"mode":       mode,
+				"proxy_uri":  proxyURI,
+				"proxy_yaml": proxyYAML,
+				"masked_uri": spec.MaskedURI(),
+			})
+			return
+		}
 		if len(parts) == 1 && parts[0] != "" && r.Method == http.MethodDelete {
 			nodeID := parts[0]
 			if !isValidResourceID(nodeID) {
