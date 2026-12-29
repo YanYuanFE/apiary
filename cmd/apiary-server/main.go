@@ -545,6 +545,18 @@ func main() {
 					}
 				}
 			}
+			if a.Status == hive.StatusReady {
+				alertCode := extractMetaFromFamilyLimits(a.FamilyLimitsJSON, "meta:alert_code")
+				alertMsg := extractMetaFromFamilyLimits(a.FamilyLimitsJSON, "meta:alert_message")
+				if alertCode != "" && gateway.ShouldAutoPauseForbidden(alertCode, alertMsg, "") && hasActiveRestrictionHold(a.FamilyLimitsJSON, time.Now()) {
+					cooldownTracker.ClearAccount(a.ID)
+					detail, _ := json.Marshal(map[string]string{"reason": alertCode})
+					if terr := st.TransitionHiveStatus(ctx, a.ID, hive.StatusPaused, "reconcile", string(detail)); terr == nil {
+						a.Status = hive.StatusPaused
+						restoredAny = true
+					}
+				}
+			}
 			if a.Status == hive.StatusPaused && running[a.ID] {
 				unlock := lockAccountOp(a.ID)
 				cur, err := st.GetHiveAccount(ctx, a.ID)
@@ -1245,10 +1257,10 @@ func main() {
 			if changed, err := st.SetAccountAlertChanged(ctx, accountID, alertCode, alertMessage); err == nil && changed {
 				eventBus.Broadcast("refresh")
 			}
-			// Auto-pause permanently banned/disabled accounts (e.g. Google ToS violation,
-			// #3501 license invalid, deactivated workspace, org disabled) so they stop waking
-			// up every 2h to hammer the vendor from the same egress IP.
-			if alertCode != "" && gateway.IsAccountDisabled(alertCode, alertMessage, "") {
+			// Auto-pause permanently disabled or ineligible accounts (e.g. Google ToS violation,
+			// #3501 license invalid, deactivated workspace, agy_not_eligible location/account check)
+			// so the UI does not keep displaying them as enabled and workers stop retrying them.
+			if alertCode != "" && gateway.ShouldAutoPauseForbidden(alertCode, alertMessage, "") {
 				pauseAccountAsync(ctx, accountID, alertCode, "auto-paused: "+alertCode)
 				eventBus.Broadcast("refresh")
 			}
@@ -2024,9 +2036,10 @@ func main() {
 							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:verify", verifyRequiredCooldown)
 						case gateway.ForbiddenNotEligible:
 							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:not_eligible", notEligibleAccountCooldown)
+							pauseAccountAsync(r.Context(), accountID, alertCode, "auto-paused: "+alertCode)
 						default:
 							_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:restricted", restrictedAccountCooldown)
-							if gateway.IsAccountDisabled(alertCode, errMsg, string(uBody)) {
+							if gateway.ShouldAutoPauseForbidden(alertCode, errMsg, string(uBody)) {
 								pauseAccountAsync(r.Context(), accountID, alertCode, "auto-paused: "+alertCode)
 							}
 						}
@@ -2321,16 +2334,31 @@ func main() {
 			}
 			if status == http.StatusForbidden {
 				cls := gateway.ClassifyForbidden(parsed.ErrorCode, parsed.Error, "")
-				if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted {
+				if cls == gateway.ForbiddenVerify || cls == gateway.ForbiddenRestricted || cls == gateway.ForbiddenNotEligible {
 					alertCode := strings.TrimSpace(parsed.ErrorCode)
 					if alertCode == "" {
-						if cls == gateway.ForbiddenVerify {
+						switch cls {
+						case gateway.ForbiddenVerify:
 							alertCode = "agy_verification_required"
-						} else {
+						case gateway.ForbiddenNotEligible:
+							alertCode = "agy_not_eligible"
+						default:
 							alertCode = "account_restricted"
 						}
 					}
 					_ = st.SetAccountAlert(r.Context(), accountID, alertCode, parsed.Error)
+					switch cls {
+					case gateway.ForbiddenVerify:
+						_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:verify", verifyRequiredCooldown)
+					case gateway.ForbiddenNotEligible:
+						_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:not_eligible", notEligibleAccountCooldown)
+						pauseAccountAsync(r.Context(), accountID, alertCode, "auto-paused: "+alertCode)
+					default:
+						_ = st.RecordFamilyCooldown(r.Context(), accountID, "hold:restricted", restrictedAccountCooldown)
+						if gateway.ShouldAutoPauseForbidden(alertCode, parsed.Error, "") {
+							pauseAccountAsync(r.Context(), accountID, alertCode, "auto-paused: "+alertCode)
+						}
+					}
 					eventBus.Broadcast("refresh")
 				}
 				writeJSON(w, http.StatusForbidden, map[string]any{
@@ -2447,7 +2475,7 @@ func main() {
 							cooldownTracker.ClearAccount(accountID)
 							_, _ = st.ClearFamilyCooldown(r.Context(), accountID, provider.ModelPool(acc.Provider, ""))
 							_ = st.UpdateHiveQuotaSnapshot(r.Context(), accountID, 0, acc.Quota7dUsedPct, "", acc.Reset7dAt)
-						} else if gateway.IsAccountDisabled(prevAlert, prevMsg, "") {
+						} else if gateway.ShouldAutoPauseForbidden(prevAlert, prevMsg, "") {
 							cooldownTracker.ClearAccount(accountID)
 							_ = st.ClearAccountCooldown(r.Context(), accountID)
 						}

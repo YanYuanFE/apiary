@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Toaster, toast } from "sonner";
 import {
   Activity,
+  AlertCircle,
   BarChart3,
   Box,
   Check,
@@ -119,6 +121,8 @@ interface HiveAccount {
   parked_requests?: number;
   auth_mode?: string;
   plan_type?: string;
+  alert_code?: string;
+  alert_message?: string;
 }
 
 interface ModelOption {
@@ -582,6 +586,126 @@ function statusVariant(status: string): "success" | "warning" | "danger" | "neut
   }
 }
 
+function alertLabel(code?: string): string {
+  switch ((code ?? "").trim().toLowerCase()) {
+    case "agy_not_eligible":
+      return "账号或地区无资格";
+    case "agy_account_disabled":
+      return "账号已封禁";
+    case "agy_license_invalid":
+      return "授权许可无效";
+    case "agy_verification_required":
+      return "需要人工验证";
+    case "deactivated_workspace":
+      return "工作区已停用";
+    case "subscription_sharing_user_not_eligible":
+    case "subscription_sharing_v2_user_not_eligible":
+      return "账号无共享资格";
+    case "grok_free_usage_exhausted":
+      return "免费额度已耗尽";
+    case "duplicate_account":
+      return "重复接入账号";
+    case "account_busy":
+      return "活跃请求占用中";
+    case "account_restricted":
+      return "账号受限";
+    default:
+      return "上游异常";
+  }
+}
+
+function AccountAlertIcon({
+  code,
+  message,
+  paused,
+}: {
+  code?: string;
+  message?: string;
+  paused?: boolean;
+}) {
+  const triggerRef = useRef<HTMLSpanElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; above: boolean } | null>(null);
+  const hasAlert = Boolean((code ?? "").trim() || (message ?? "").trim());
+  if (!hasAlert) return null;
+
+  const isWarn = (code ?? "").trim().toLowerCase() === "agy_verification_required";
+  const title = alertLabel(code);
+  const detail = (message ?? "").trim() || title;
+
+  const show = () => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = 320;
+    const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - width - 12));
+    const above = window.innerHeight - rect.bottom < 180 && rect.top > 180;
+    setPos({
+      left,
+      top: above ? rect.top - 8 : rect.bottom + 8,
+      above,
+    });
+  };
+
+  return (
+    <>
+      <span
+        ref={triggerRef}
+        tabIndex={0}
+        role="button"
+        aria-label={`${title}: ${detail}`}
+        onMouseEnter={show}
+        onMouseLeave={() => setPos(null)}
+        onFocus={show}
+        onBlur={() => setPos(null)}
+        className={`inline-flex h-5 w-5 shrink-0 cursor-help items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
+          isWarn
+            ? "text-amber-600 hover:bg-amber-50"
+            : "text-red-600 hover:bg-red-50"
+        }`}
+      >
+        <AlertCircle className="h-3.5 w-3.5" />
+      </span>
+      {pos &&
+        createPortal(
+          <div
+            role="tooltip"
+            style={{
+              left: pos.left,
+              top: pos.top,
+              transform: pos.above ? "translateY(-100%)" : undefined,
+            }}
+            className="pointer-events-none fixed z-50 w-80 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 text-left shadow-lg"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                  isWarn ? "text-amber-700" : "text-red-700"
+                }`}
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                {title}
+              </span>
+              {code && (
+                <span className="truncate rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                  {code}
+                </span>
+              )}
+            </div>
+            <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--foreground)]">
+              {detail}
+            </p>
+            {paused && (
+              <p className="mt-1.5 border-t border-[var(--border)] pt-1.5 text-[11px] text-[var(--muted-foreground)]">
+                已自动暂停；修复原因或切换出口代理后可重新开启
+              </p>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
 export function App() {
   const [section, setSection] = useState<Section>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -1014,6 +1138,9 @@ export function App() {
         const list = Array.isArray(data.models) ? data.models : [];
         const src = data.source ?? (list.length > 0 ? "live" : "fallback");
         const errText = data.error ?? "";
+        if (res.status === 403) {
+          void refreshHot();
+        }
         if (target === "create") {
           setCreateLiveModels(list);
           setCreateModelsSource(src);
@@ -1039,7 +1166,7 @@ export function App() {
         }
       }
     },
-    [],
+    [refreshHot],
   );
 
   const draftHive = useMemo<HiveAccount | null>(() => {
@@ -3625,7 +3752,14 @@ export function App() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col items-start gap-1 whitespace-nowrap">
-                          <Badge variant={statusVariant(h.status)}>{statusLabel(h.status)}</Badge>
+                          <div className="inline-flex items-center gap-1">
+                            <Badge variant={statusVariant(h.status)}>{statusLabel(h.status)}</Badge>
+                            <AccountAlertIcon
+                              code={h.alert_code}
+                              message={h.alert_message}
+                              paused={h.status === "PAUSED"}
+                            />
+                          </div>
                           {h.container_running ? (
                             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-emerald-700">
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />

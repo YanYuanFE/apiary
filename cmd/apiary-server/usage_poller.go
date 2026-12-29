@@ -154,9 +154,12 @@ func refreshWorkerUsageWithSocket(rctx context.Context, dataDir, sockPath string
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:verify", verifyRequiredCooldown)
 			case gateway.ForbiddenNotEligible:
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:not_eligible", notEligibleAccountCooldown)
+				cooldownTracker.ClearAccount(a.ID)
+				detail, _ := json.Marshal(map[string]string{"reason": alertCode})
+				_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusPaused, "usage_poller", string(detail))
 			default:
 				_ = st.RecordFamilyCooldown(rctx, a.ID, "hold:restricted", restrictedAccountCooldown)
-				if gateway.IsAccountDisabled(alertCode, alertMsg, string(uBody)) {
+				if gateway.ShouldAutoPauseForbidden(alertCode, alertMsg, string(uBody)) {
 					cooldownTracker.ClearAccount(a.ID)
 					detail, _ := json.Marshal(map[string]string{"reason": alertCode})
 					_ = st.TransitionHiveStatus(rctx, a.ID, hive.StatusPaused, "usage_poller", string(detail))

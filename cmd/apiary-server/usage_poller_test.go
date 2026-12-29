@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -146,5 +149,63 @@ func TestWorkerSignInVerdictRequiresCurrentCredential(t *testing.T) {
 	}
 	if got, err := st.GetHiveAccount(ctx, a.ID); err != nil || got.Status != hive.StatusAuthExpired {
 		t.Fatal(got, err)
+	}
+}
+
+func TestRefreshWorkerUsageAutoPausesAgyNotEligible(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, err := identity.Generate(1, "UTC", "en_US.UTF-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := store.HiveAccount{ID: "agy-ineligible", Provider: provider.ProviderAgy, Status: hive.StatusReady}
+	if err := st.CreateHiveAccount(ctx, a, id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "agy-u-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "w.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"error":{"code":"agy_not_eligible","message":"Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location."}}`)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	updated := refreshWorkerUsageWithSocket(ctx, dir, sockPath, st, newAccountCooldownTracker(), a)
+	if !updated {
+		t.Fatal("expected updated=true on 403 agy_not_eligible")
+	}
+	got, err := st.GetHiveAccount(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != hive.StatusPaused {
+		t.Fatalf("status = %s, want PAUSED", got.Status)
+	}
+	if code := extractMetaFromFamilyLimits(got.FamilyLimitsJSON, "meta:alert_code"); code != "agy_not_eligible" {
+		t.Fatalf("alert_code = %q, want agy_not_eligible", code)
+	}
+	if msg := extractMetaFromFamilyLimits(got.FamilyLimitsJSON, "meta:alert_message"); !strings.Contains(msg, "not currently available in your location") {
+		t.Fatalf("unexpected alert_message = %q", msg)
 	}
 }

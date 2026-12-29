@@ -69,6 +69,16 @@ func IsAccountDisabled(errCode, errMsg, rawBody string) bool {
 	return combined != "" && forbiddenDisabledRe.MatchString(combined)
 }
 
+// ShouldAutoPauseForbidden reports whether an upstream 4xx restriction should
+// automatically pause the account (permanent disablement OR account/location
+// ineligibility such as agy_not_eligible / subscription_sharing_user_not_eligible),
+// so it stops displaying as enabled and stops waking up background workers until
+// the operator resolves the cause (e.g. switches egress proxy) and re-enables it.
+func ShouldAutoPauseForbidden(errCode, errMsg, rawBody string) bool {
+	return IsAccountDisabled(errCode, errMsg, rawBody) ||
+		ClassifyForbidden(errCode, errMsg, rawBody) == ForbiddenNotEligible
+}
+
 // ClassifyForbidden inspects the error code, message, and raw upstream body of an upstream 4xx
 // response to distinguish verification holds, eligibility holds, explicit account restrictions,
 // and plain 403s.

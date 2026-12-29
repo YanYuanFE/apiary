@@ -120,6 +120,23 @@ func TestClassifyForbidden(t *testing.T) {
 	if !IsAccountDisabled("account_restricted", "This service has been disabled in this account for violation of Terms of Service.", "") {
 		t.Fatal("account_restricted with ToS ban message must trigger auto-pause")
 	}
+
+	// ShouldAutoPauseForbidden covers both permanent disablement and ineligibility (location/account).
+	if !ShouldAutoPauseForbidden("agy_not_eligible", "Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.", "") {
+		t.Fatal("agy_not_eligible must trigger auto-pause")
+	}
+	if !ShouldAutoPauseForbidden("subscription_sharing_user_not_eligible", "The ChatGPT user is not eligible for subscription sharing.", "") {
+		t.Fatal("subscription_sharing_user_not_eligible must trigger auto-pause")
+	}
+	if !ShouldAutoPauseForbidden("agy_account_disabled", "", "") {
+		t.Fatal("agy_account_disabled must trigger auto-pause")
+	}
+	if ShouldAutoPauseForbidden("agy_verification_required", "Please verify your account in your browser", "") {
+		t.Fatal("agy_verification_required must not auto-pause")
+	}
+	if ShouldAutoPauseForbidden("Forbidden", "Access denied", "") {
+		t.Fatal("plain 403 must not auto-pause")
+	}
 }
 
 func TestParseUpstreamErrorBody(t *testing.T) {
