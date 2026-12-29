@@ -154,9 +154,9 @@ func main() {
 	// Per-account operation mutex shared across pod start/stop, netd recovery, egress switch, and credential updates
 	// so ~/.claude volumes and container lifecycles are always accessed with strict mutual exclusion.
 	var accountOpLocks sync.Map
-	var agyLoginSessions sync.Map     // accountID -> *agybridge.LoginSession
-	var agyTelemetryCancels sync.Map  // accountID -> context.CancelFunc
-	var grokLoginCancels sync.Map     // accountID -> context.CancelFunc
+	var agyLoginSessions sync.Map // accountID -> *agybridge.LoginSession
+	var agyTelemetryCancels cancelRegistry
+	var grokLoginCancels cancelRegistry
 	type siwcPendingSession struct {
 		session   *codexbridge.SIWCLoginSession
 		createdAt string
@@ -865,11 +865,7 @@ func main() {
 		return nil
 	}
 	cancelAgyTelemetry := func(accountID string) {
-		if prev, ok := agyTelemetryCancels.LoadAndDelete(accountID); ok {
-			if prevCancel, ok := prev.(context.CancelFunc); ok {
-				prevCancel()
-			}
-		}
+		agyTelemetryCancels.Cancel(accountID)
 	}
 
 	// Best-effort cloud telemetry opt-out after installing a new Agy credential.
@@ -881,14 +877,10 @@ func main() {
 			return
 		}
 		tCtx, cancel := context.WithTimeout(bgCtx, 45*time.Second)
-		if prev, loaded := agyTelemetryCancels.Swap(acc.ID, cancel); loaded {
-			if prevCancel, ok := prev.(context.CancelFunc); ok {
-				prevCancel()
-			}
-		}
+		handle := agyTelemetryCancels.Replace(acc.ID, cancel)
 		go func() {
 			defer func() {
-				agyTelemetryCancels.CompareAndDelete(acc.ID, cancel)
+				agyTelemetryCancels.Release(acc.ID, handle)
 				cancel()
 			}()
 			var proxyURL string
@@ -2895,11 +2887,7 @@ func main() {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": "读取实例身份失败: " + ierr.Error()})
 						return
 					}
-					if prev, ok := grokLoginCancels.LoadAndDelete(accountID); ok {
-						if prevCancel, ok := prev.(context.CancelFunc); ok {
-							prevCancel()
-						}
-					}
+					grokLoginCancels.Cancel(accountID)
 					loginCtx, loginCancel := context.WithTimeout(bgCtx, 15*time.Minute)
 					authURL, waitFn, err := grokbridge.StartCLILoginWithIdentity(loginCtx, grokBin, volDir, proxyURL, accountID, grokInstallID)
 					if err != nil {
@@ -2907,14 +2895,10 @@ func main() {
 						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 						return
 					}
-					if prev, loaded := grokLoginCancels.Swap(accountID, loginCancel); loaded {
-						if prevCancel, ok := prev.(context.CancelFunc); ok {
-							prevCancel()
-						}
-					}
+					loginHandle := grokLoginCancels.Replace(accountID, loginCancel)
 					go func() {
 						defer func() {
-							grokLoginCancels.CompareAndDelete(accountID, loginCancel)
+							grokLoginCancels.Release(accountID, loginHandle)
 							loginCancel()
 						}()
 						cred, werr := waitFn()
@@ -3372,11 +3356,7 @@ func main() {
 						ps.Cancel()
 					}
 				}
-				if prev, ok := grokLoginCancels.LoadAndDelete(accountID); ok {
-					if prevCancel, ok := prev.(context.CancelFunc); ok {
-						prevCancel()
-					}
-				}
+				grokLoginCancels.Cancel(accountID)
 				gw.PurgeAccount(accountID)
 				if resetSIWCCreds != nil && resetSIWCClient != nil {
 					go func(creds *codexbridge.Credentials, cli *http.Client) {

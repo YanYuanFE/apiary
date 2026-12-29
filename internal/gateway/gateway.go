@@ -796,6 +796,52 @@ func extractClientSessionHint(r *http.Request, body []byte) string {
 	return ""
 }
 
+func extractTurnMetaField(raw any, field string) string {
+	switch v := raw.(type) {
+	case string:
+		v = strings.TrimSpace(v)
+		if v == "" || v[0] != '{' {
+			return ""
+		}
+		var meta map[string]any
+		if json.Unmarshal([]byte(v), &meta) == nil {
+			if s, _ := meta[field].(string); strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	case map[string]any:
+		if s, _ := v[field].(string); strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+// extractCodexThreadHint extracts a Codex request's own thread_id from
+// X-Codex-Turn-Metadata (or client_metadata) so successful parent turns record
+// thread_id affinity even when prompt_cache_key differs or is absent.
+func extractCodexThreadHint(r *http.Request, body []byte) string {
+	if tid := extractTurnMetaField(r.Header.Get("X-Codex-Turn-Metadata"), "thread_id"); tid != "" && len(tid) <= 256 {
+		return tid
+	}
+	if len(body) == 0 || !bytes.Contains(body, []byte("thread_id")) {
+		return ""
+	}
+	var parsed struct {
+		ClientMetadata map[string]any `json:"client_metadata"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || parsed.ClientMetadata == nil {
+		return ""
+	}
+	if tid, _ := parsed.ClientMetadata["thread_id"].(string); strings.TrimSpace(tid) != "" && len(tid) <= 256 {
+		return strings.TrimSpace(tid)
+	}
+	if tid := extractTurnMetaField(parsed.ClientMetadata["x-codex-turn-metadata"], "thread_id"); tid != "" && len(tid) <= 256 {
+		return tid
+	}
+	return ""
+}
+
 // extractCodexParentThreadHint extracts a MultiAgentV2 subagent's parent thread
 // ID (matching Magpie's leadFirst) so newly spawned subagents route to the same
 // Codex account that sealed their amsg_* task/message payload.
@@ -803,27 +849,7 @@ func extractCodexParentThreadHint(r *http.Request, body []byte) string {
 	if v := strings.TrimSpace(r.Header.Get("X-Codex-Parent-Thread-Id")); v != "" && len(v) <= 256 {
 		return v
 	}
-	extractFromTurnMeta := func(raw any) string {
-		switch v := raw.(type) {
-		case string:
-			v = strings.TrimSpace(v)
-			if v == "" || v[0] != '{' {
-				return ""
-			}
-			var meta struct {
-				ParentThreadID string `json:"parent_thread_id"`
-			}
-			if json.Unmarshal([]byte(v), &meta) == nil {
-				return strings.TrimSpace(meta.ParentThreadID)
-			}
-		case map[string]any:
-			if s, _ := v["parent_thread_id"].(string); strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-		return ""
-	}
-	if p := extractFromTurnMeta(r.Header.Get("X-Codex-Turn-Metadata")); p != "" && len(p) <= 256 {
+	if p := extractTurnMetaField(r.Header.Get("X-Codex-Turn-Metadata"), "parent_thread_id"); p != "" && len(p) <= 256 {
 		return p
 	}
 	if len(body) == 0 || !bytes.Contains(body, []byte("parent_thread_id")) {
@@ -838,7 +864,7 @@ func extractCodexParentThreadHint(r *http.Request, body []byte) string {
 	if p, _ := parsed.ClientMetadata["parent_thread_id"].(string); strings.TrimSpace(p) != "" && len(p) <= 256 {
 		return strings.TrimSpace(p)
 	}
-	if p := extractFromTurnMeta(parsed.ClientMetadata["x-codex-turn-metadata"]); p != "" && len(p) <= 256 {
+	if p := extractTurnMetaField(parsed.ClientMetadata["x-codex-turn-metadata"], "parent_thread_id"); p != "" && len(p) <= 256 {
 		return p
 	}
 	return ""
@@ -1183,6 +1209,12 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	incomingCallIDs := clientCallIDs
 	stickyPod, stickySession, isToolWakeup := gw.peekToolCallRoutes(keyRec.ID, meta.Model, incomingCallIDs)
 	affKey := hashSessionAffinityKey(keyRec.ID, extractClientSessionHint(r, inspectable))
+	var codexThreadAffKey string
+	if !explicitProv || prov == provider.ProviderCodex {
+		if tid := extractCodexThreadHint(r, inspectable); tid != "" {
+			codexThreadAffKey = hashSessionAffinityKey(keyRec.ID, tid)
+		}
+	}
 	if !isToolWakeup && len(clientCallIDs) > 0 && (!explicitProv || prov == provider.ProviderClaudeCode || prov == provider.ProviderAgy) {
 		if ids := gw.remapToolIDs(keyRec.ID, affKey, meta.Model, r.URL.Path, inspectable, clientCallIDs); len(ids) > 0 {
 			if pod, sid, live := gw.peekToolCallRoutes(keyRec.ID, meta.Model, ids); live {
@@ -1208,6 +1240,9 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isToolWakeup && stickyPod == "" && affKey != "" {
 		stickyPod = gw.peekSessionAffinity(keyRec.ID, affKey)
+	}
+	if !isToolWakeup && stickyPod == "" && codexThreadAffKey != "" && codexThreadAffKey != affKey {
+		stickyPod = gw.peekSessionAffinity(keyRec.ID, codexThreadAffKey)
 	}
 	if !isToolWakeup && stickyPod == "" && (!explicitProv || prov == provider.ProviderCodex) {
 		if parentThread := extractCodexParentThreadHint(r, inspectable); parentThread != "" {
@@ -1668,11 +1703,19 @@ func (gw *Gateway) handleTurn(w http.ResponseWriter, r *http.Request) {
 			}
 			gw.consumeToolBatch(keyRec.ID, consumed, wake.origin)
 		}
-		if answered && affKey != "" {
-			gw.recordSessionAffinity(keyRec.ID, affKey, seat.AccountID, meta.Model)
+		if answered {
+			if affKey != "" {
+				gw.recordSessionAffinity(keyRec.ID, affKey, seat.AccountID, meta.Model)
+			}
+			if seat.Provider == provider.ProviderCodex && codexThreadAffKey != "" && codexThreadAffKey != affKey {
+				gw.recordSessionAffinity(keyRec.ID, codexThreadAffKey, seat.AccountID, meta.Model)
+			}
 		} else if !isToolWakeup && !strings.HasSuffix(r.URL.Path, "/responses/compact") && code != 499 && r.Context().Err() == nil &&
 			(terminal == "response.cancelled" || errCode == "upstream_cancelled" || (!retryable && tw.isSSE && isErr && tw.statusCode < 400)) {
 			gw.forgetUnanswered(affKey, seat.AccountID, turnStart)
+			if seat.Provider == provider.ProviderCodex && codexThreadAffKey != "" && codexThreadAffKey != affKey {
+				gw.forgetUnanswered(codexThreadAffKey, seat.AccountID, turnStart)
+			}
 		}
 
 		if gw.Traffic != nil && (turnIn > 0 || turnOut > 0 || turnCC > 0 || turnCR > 0) {

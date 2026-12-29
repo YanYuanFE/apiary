@@ -1,12 +1,14 @@
 package agybridge
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Each terminal remembers the logs that predate it and the owners of new
@@ -235,4 +237,35 @@ func agyConversationResumed(home, work, convID string, logs *agyLogs) (known boo
 		return true, true
 	}
 	return false, false
+}
+
+// waitAgyConversationResumed briefly polls the terminal log after startup so a slightly
+// delayed "Conversation <id> not found" / "Resuming conversation <id>" line is observed
+// before pasting an incremental prompt. Returns immediately when already logged.
+func waitAgyConversationResumed(ctx context.Context, home, work, convID string, logs *agyLogs, exited <-chan error, timeout time.Duration) (known bool, resumed bool) {
+	if convID == "" {
+		return false, false
+	}
+	if known, resumed = agyConversationResumed(home, work, convID, logs); known {
+		return true, resumed
+	}
+	if timeout <= 0 {
+		return false, false
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return agyConversationResumed(home, work, convID, logs)
+		case <-exited:
+			return agyConversationResumed(home, work, convID, logs)
+		case <-ticker.C:
+			if known, resumed = agyConversationResumed(home, work, convID, logs); known {
+				return true, resumed
+			}
+		}
+	}
+	return agyConversationResumed(home, work, convID, logs)
 }

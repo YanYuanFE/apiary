@@ -1234,7 +1234,18 @@ func (h *WorkerHandler) runInteractiveTurn(
 		return true
 	}
 	if convID != "" {
-		if known, resumed := agyConversationResumed(h.cfg.HomeDir, term.workDir, convID, term.logsBefore); known && !resumed {
+		known, resumed := waitAgyConversationResumed(
+			ctx, h.cfg.HomeDir, term.workDir, convID, term.logsBefore, term.exitedCh,
+			agyDuration("AGY_TUI_RESUME_SETTLE_MS", 1500*time.Millisecond),
+		)
+		if ctx.Err() != nil {
+			term.cleanup()
+			if seededConv {
+				forgetAgyConversation(h.cfg.HomeDir, convID)
+			}
+			return true
+		}
+		if known && !resumed {
 			term.cleanup()
 			if seededConv {
 				forgetAgyConversation(h.cfg.HomeDir, convID)

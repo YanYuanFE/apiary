@@ -300,6 +300,7 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 		reader := ctx.Value(checkpointReaderKey{}) == true && resp.Header.Get("X-Apiary-No-Retry") != "1"
 		nativeMessages := fromProto == provider.ProtocolMessages && toProto == provider.ProtocolMessages
 		wholeReply := resp.StatusCode == http.StatusOK
+		var accountRestricted400 bool
 		if e := inspectWorkerFailure(resp, compact, nativeMessages); e != nil {
 			if provider.IsPolicyRefusal(e.Code, e.Type, e.Message) {
 				// Native Messages clients need the original stop_details and the
@@ -314,6 +315,7 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 			reader = reader && !workerNoRetry(resp.Header)
 			rejectHistory := reader && provider.RejectedHistory(*e)
 			agyUnserved := seat.Provider == provider.ProviderAgy && resp.StatusCode == http.StatusBadRequest && e.Code == "agy_model_unserved" && !workerNoRetry(resp.Header)
+			accountRestricted400 = resp.StatusCode == http.StatusBadRequest && !workerNoRetry(resp.Header) && ClassifyForbidden(e.Code, e.Message, "") != ForbiddenPlain
 			if wholeReply || rejectHistory || agyUnserved {
 				if cb := getErrorCallback(ctx); cb != nil {
 					cb(e.Code, e.Message, "")
@@ -334,9 +336,10 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 			return 503, false
 		}
 		// Retryable per-account or upstream failures before any response bytes are committed:
-		// 401/402/403 (account auth/credits/forbidden), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
-		// 400 client/safety policy errors are NEVER retried.
-		if resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(resp.StatusCode) || compact && resp.StatusCode >= 500) {
+		// 401/402/403 (account auth/credits/forbidden), explicit account-restriction 400
+		// (e.g. Anthropic org disabled), 429/529/503 (rate/overload), 500/502/504 (upstream 5xx).
+		// Ordinary 400 client/safety policy errors are NEVER retried.
+		if resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(resp.StatusCode) || accountRestricted400 || compact && resp.StatusCode >= 500) {
 			rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			headers := provider.ResponseErrorHeaders(provider.WithCarriedWait(resp.Header, rawSnippet))
 			if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
@@ -446,13 +449,16 @@ func NewManagedUnixWorkerForwarderWithResolver(resolveSock func(accountID string
 				// selects an untried account, just as for an HTTP refusal.
 				accountRefused := seat.Provider == provider.ProviderAgy && peek.status == 403 && ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
 				agyUnserved := seat.Provider == provider.ProviderAgy && peek.status == http.StatusBadRequest && peek.errCode == "agy_model_unserved"
+				accountRestricted400SSE := peek.status == http.StatusBadRequest &&
+					!provider.IsPolicyRefusal(peek.errCode, "", peek.errMsg) &&
+					ClassifyForbidden(peek.errCode, peek.errMsg, "") != ForbiddenPlain
 				if reader && !peek.started && peek.failure != nil && !peek.failure.NoRetry && provider.RejectedHistory(*peek.failure) {
 					if cb := getErrorCallback(ctx); cb != nil {
 						cb(peek.errCode, peek.errMsg, "")
 					}
 					return peek.status, true
 				}
-				if !sharedTurn && !peek.started && resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(peek.status) || agyUnserved) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
+				if !sharedTurn && !peek.started && resp.Header.Get("X-Apiary-No-Retry") != "1" && (retryableWorkerStatus(peek.status) || agyUnserved || accountRestricted400SSE) && (peek.failure == nil || !peek.failure.NoRetry || accountRefused) {
 					if dst, _ := ctx.Value(retryHeadersKey{}).(*map[string]string); dst != nil {
 						h := resp.Header
 						if e := peek.failure; e != nil {
