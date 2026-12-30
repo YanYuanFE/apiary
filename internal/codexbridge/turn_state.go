@@ -117,22 +117,42 @@ func extractCodexTurnKey(hdr http.Header, thread, turn string) string {
 
 type codexTurnCacheKey struct{ scope, id string }
 type codexTurnStateEntry struct {
-	state string
-	at    time.Time
+	state   string
+	turnKey string // non-empty when bound to a specific thread+turn
+	at      time.Time
 }
 
 type codexTurnCache map[codexTurnCacheKey]codexTurnStateEntry
 
 // The worker owns one account. Scope both the implicit lookup and the
-// explicit client-supplied state to the gateway key that received it.
+// explicit client-supplied state to the gateway key that received it, and
+// enforce official Codex OnceLock semantics (first value per turn is sticky;
+// a state bound to one turn is never reused by a different turn).
 func (h *WorkerHandler) loadTurnState(scope, turnKey, incomingState string) string {
 	now := time.Now()
+	incoming := strings.TrimSpace(incomingState)
 	h.turnStateMu.Lock()
 	defer h.turnStateMu.Unlock()
-	if s := h.knownTurnStates.get(scope, strings.TrimSpace(incomingState), now); s != "" {
-		return s
+	if turnKey != "" {
+		if s := h.turnStates.get(scope, turnKey, now); s != "" {
+			return s
+		}
+		if incoming != "" {
+			if e, ok := h.knownTurnStates.getEntry(scope, incoming, now); ok {
+				if e.turnKey != "" && e.turnKey != turnKey {
+					return ""
+				}
+				return e.state
+			}
+		}
+		return ""
 	}
-	return h.turnStates.get(scope, turnKey, now)
+	if incoming != "" {
+		if s := h.knownTurnStates.get(scope, incoming, now); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (h *WorkerHandler) saveTurnState(scope, turnKey, state string) {
@@ -143,26 +163,64 @@ func (h *WorkerHandler) saveTurnState(scope, turnKey, state string) {
 	now := time.Now()
 	h.turnStateMu.Lock()
 	defer h.turnStateMu.Unlock()
-	h.knownTurnStates.put(scope, state, state, now)
-	h.turnStates.put(scope, turnKey, state, now)
+	if turnKey != "" {
+		// Official Codex uses OnceLock per turn: once a turn receives its first
+		// non-empty turn state, subsequent metadata frames must not overwrite it.
+		if existing := h.turnStates.get(scope, turnKey, now); existing != "" {
+			return
+		}
+		h.turnStates.putEntry(scope, turnKey, codexTurnStateEntry{
+			state:   state,
+			turnKey: turnKey,
+			at:      now,
+		})
+	}
+	if existing, ok := h.knownTurnStates.getEntry(scope, state, now); ok {
+		if existing.turnKey == "" && turnKey != "" {
+			existing.turnKey = turnKey
+			existing.at = now
+			h.knownTurnStates.putEntry(scope, state, existing)
+		}
+		return
+	}
+	h.knownTurnStates.putEntry(scope, state, codexTurnStateEntry{
+		state:   state,
+		turnKey: turnKey,
+		at:      now,
+	})
 }
 
-func (c codexTurnCache) get(scope, id string, now time.Time) string {
+func (c codexTurnCache) getEntry(scope, id string, now time.Time) (codexTurnStateEntry, bool) {
+	if id == "" {
+		return codexTurnStateEntry{}, false
+	}
 	key := codexTurnCacheKey{scope, id}
 	e, ok := c[key]
 	if !ok {
-		return ""
+		return codexTurnStateEntry{}, false
 	}
 	if now.Sub(e.at) > codexTurnStateTTL {
 		delete(c, key)
-		return ""
+		return codexTurnStateEntry{}, false
 	}
 	e.at = now
 	c[key] = e
+	return e, true
+}
+
+func (c codexTurnCache) get(scope, id string, now time.Time) string {
+	e, ok := c.getEntry(scope, id, now)
+	if !ok {
+		return ""
+	}
 	return e.state
 }
 
 func (c *codexTurnCache) put(scope, id, state string, now time.Time) {
+	c.putEntry(scope, id, codexTurnStateEntry{state: state, at: now})
+}
+
+func (c *codexTurnCache) putEntry(scope, id string, entry codexTurnStateEntry) {
 	if id == "" {
 		return
 	}
@@ -180,7 +238,7 @@ func (c *codexTurnCache) put(scope, id, state string, now time.Time) {
 		}
 		delete(*c, oldest)
 	}
-	(*c)[key] = codexTurnStateEntry{state, now}
+	(*c)[key] = entry
 }
 
 // AuxiliaryCall identifies Codex calls outside the main conversation.

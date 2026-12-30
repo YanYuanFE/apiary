@@ -84,6 +84,10 @@ func (p *socketPool) close() {
 // A nil response and nil error leaves the original request to HTTP. Retry a
 // stale connection once with the complete input, before exposing any reply.
 func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope string) (*http.Response, error) {
+	return h.socketResponseWithTurn(req, body, scope, "")
+}
+
+func (h *WorkerHandler) socketResponseWithTurn(req *http.Request, body []byte, scope, turnKey string) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
@@ -190,7 +194,17 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	obj["type"] = "response.create"
 	obj["input"] = input
 	model, _ := obj["model"].(string)
-	turn := socketTurn{model: model, pool: &h.sockets, host: host, key: key, input: input, keep: header.Get("Session-Id") != ""}
+	turn := socketTurn{
+		model: model,
+		pool:  &h.sockets,
+		host:  host,
+		key:   key,
+		input: input,
+		keep:  header.Get("Session-Id") != "",
+		onTurnState: func(ts string) {
+			h.saveTurnState(scope, turnKey, ts)
+		},
+	}
 	if s := h.sockets.take(key); s != nil {
 		after := ""
 		if delta := s.delta(input); delta != nil {
@@ -242,7 +256,8 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 			if handshake.Header.Get(hdrTransportError) != "" {
 				// Sidecar transport/dial error before upstream HTTP response: do not treat as HTTP 502.
 				handshake.Body.Close()
-			} else if retryVetoed(handshake.Header) && handshake.StatusCode >= 400 {
+			} else if handshake.StatusCode >= 400 && (retryVetoed(handshake.Header) ||
+				(isRateOrOverloadStatus(handshake.StatusCode) && hasRetryAfterWait(handshake.Header, nil))) {
 				return handshake, nil
 			} else {
 				status = handshake.StatusCode
@@ -273,13 +288,27 @@ func retryVetoed(h http.Header) bool {
 	return strings.EqualFold(strings.TrimSpace(h.Get("X-Should-Retry")), "false")
 }
 
+func isRateOrOverloadStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == 529
+}
+
+func hasRetryAfterWait(h http.Header, body []byte) bool {
+	merged := provider.WithCarriedWait(h, body)
+	if merged == nil {
+		return false
+	}
+	return strings.TrimSpace(merged.Get("Retry-After")) != "" ||
+		strings.TrimSpace(merged.Get("Retry-After-Ms")) != ""
+}
+
 type socketTurn struct {
-	model string
-	pool  *socketPool
-	host  string
-	key   socketKey
-	input []any
-	keep  bool
+	model       string
+	pool        *socketPool
+	host        string
+	key         socketKey
+	input       []any
+	keep        bool
+	onTurnState func(string)
 }
 
 func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers http.Header, reused bool, after string) (*http.Response, error) {
@@ -358,8 +387,11 @@ func (t *socketTurn) send(req *http.Request, s *codexSocket, msg []byte, headers
 			}
 			// A reused socket can reject a delta with an ordinary 400 or
 			// 429. Before exposing a reply, try the full turn once on a
-			// fresh connection. Explicit policy refusals above are final.
-			if (reused || e.Code == "websocket_connection_limit_reached" || e.Code == "previous_response_not_found") && !retryVetoed(headers) && !provider.ResponseStarted(frame) {
+			// fresh connection — EXCEPT when the server gave an explicit
+			// Retry-After / reset wait, which must be honored by Gateway
+			// cooldown instead of re-hammering the same account immediately.
+			carriedWait := hasRetryAfterWait(headers, frame) || e.ResetsInSeconds > 0
+			if ((reused && !carriedWait) || e.Code == "websocket_connection_limit_reached" || e.Code == "previous_response_not_found") && !retryVetoed(headers) && !provider.ResponseStarted(frame) {
 				return failed(nil)
 			}
 			if status := ev.errorStatus(); status != 0 {
@@ -420,6 +452,13 @@ func (r *socketStream) Read(p []byte) (int, error) {
 }
 
 func (r *socketStream) enqueue(frame []byte, ev socketEvent) {
+	if (ev.Type == "codex.response.metadata" || ev.Type == "response.metadata") && r.turn.onTurnState != nil {
+		metaHdr := make(http.Header)
+		ev.addHeaders(metaHdr)
+		if ts := strings.TrimSpace(metaHdr.Get("x-codex-turn-state")); ts != "" {
+			r.turn.onTurnState(ts)
+		}
+	}
 	if strings.HasPrefix(ev.Type, "response.") {
 		r.tail.Observe(ev.Sequence, ev.Response.ResponseIdentity)
 	}

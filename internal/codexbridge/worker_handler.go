@@ -684,8 +684,11 @@ func (h *WorkerHandler) prepareResponsesRequestWithOptions(ctx context.Context, 
 		if !lite {
 			codex = h.defaultInstructions(ctx, model)
 		}
+		if codex != "" && inputHasBaseInstructions(inputSlice, codex) {
+			codex = ""
+		}
 		if strings.TrimSpace(own) != "" {
-			if firstLine(own) == firstLine(codex) {
+			if codex != "" && firstLine(own) == firstLine(codex) {
 				codex = own
 			} else {
 				inputSlice = append([]any{codexDeveloperMessage(own)}, inputSlice...)
@@ -785,6 +788,56 @@ func firstLine(s string) string {
 		s = s[:i]
 	}
 	return s
+}
+
+// inputHasBaseInstructions reports whether the leading developer message(s) in
+// input already carry Codex's base system instructions (as official codex-rs
+// v0.180.0 places base_instructions in input[0] rather than top-level instructions).
+func inputHasBaseInstructions(input []any, codex string) bool {
+	want := firstLine(codex)
+	if want == "" {
+		return false
+	}
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := item["type"].(string); typ == "additional_tools" {
+			continue
+		}
+		role, _ := item["role"].(string)
+		if role != "developer" && role != "system" {
+			break
+		}
+		if firstLine(codexInputItemText(item["content"])) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func codexInputItemText(content any) string {
+	switch c := content.(type) {
+	case string:
+		return c
+	case []any:
+		var buf strings.Builder
+		for _, raw := range c {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if txt, ok := part["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				if buf.Len() > 0 {
+					buf.WriteByte('\n')
+				}
+				buf.WriteString(txt)
+			}
+		}
+		return buf.String()
+	}
+	return ""
 }
 
 // codexConversationKey derives a deterministic UUID from the client's instructions and
@@ -888,7 +941,7 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	if ts := h.loadTurnState(scope, turnKey, incomingTurnState); ts != "" {
 		req.Header.Set("x-codex-turn-state", ts)
 	}
-	resp, err := h.socketResponse(req, body, scope)
+	resp, err := h.socketResponseWithTurn(req, body, scope, turnKey)
 	if resp == nil && err == nil {
 		h.routingAffinity.mergeHeader(req.URL, req.Header, time.Now())
 		prepareCodexHTTPBody(req, body, h.cfg.HTTPClient)

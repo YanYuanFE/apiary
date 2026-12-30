@@ -216,11 +216,18 @@ func TestWorkerHandlerCachesAndReplaysTurnStatePerCacheKey(t *testing.T) {
 	if got := h.loadTurnState("key", k2, ""); got != "" {
 		t.Fatalf("expected new turn in same thread not to inherit stale turn state, got %q", got)
 	}
-	// Foreign incoming turn state must be rejected; own issued state must be accepted.
+	// Foreign incoming turn state and another turn's state must both be rejected;
+	// the issuing turn (or a turn-key-less caller in the same scope) still accepts its own state.
 	if got := h.loadTurnState("key", k2, "ts-foreign"); got != "" {
 		t.Fatalf("expected foreign incoming turn state to be rejected, got %q", got)
 	}
-	if got := h.loadTurnState("key", k2, "ts-token-1"); got != "ts-token-1" {
-		t.Fatalf("expected own issued turn state to be accepted, got %q", got)
+	if got := h.loadTurnState("key", k2, "ts-token-1"); got != "" {
+		t.Fatalf("expected previous turn's state to be rejected on new turn, got %q", got)
+	}
+	if got := h.loadTurnState("key", k1, "ts-token-1"); got != "ts-token-1" {
+		t.Fatalf("expected issuing turn to accept its own turn state, got %q", got)
+	}
+	if got := h.loadTurnState("key", "", "ts-token-1"); got != "ts-token-1" {
+		t.Fatalf("expected turn-key-less caller in same scope to accept own issued turn state, got %q", got)
 	}
 }
