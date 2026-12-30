@@ -23,7 +23,7 @@ const (
 	DefaultIssuer       = "https://auth.openai.com"
 	DefaultCodexBase    = "https://chatgpt.com/backend-api/codex"
 	DefaultCodexClient  = "app_EMoamEEZ73f0CkXaXp7hrann"
-	DefaultCodexVersion = "0.177.3"
+	DefaultCodexVersion = "0.180.0"
 	codexNpmLatestURL   = "https://registry.npmjs.org/@openai/codex/latest"
 	refreshMargin       = 3 * time.Minute
 )
@@ -247,7 +247,7 @@ func codexUserAgent(version, clientKind string) string {
 	if arch == "amd64" {
 		arch = "x86_64"
 	}
-	osLabel := "Linux 6.8.0"
+	osLabel := "Ubuntu 24.04"
 	term := "xterm-256color"
 	switch runtime.GOOS {
 	case "darwin":

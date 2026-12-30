@@ -242,46 +242,109 @@ func TestCodexAccountIdentityThreeCarrierConsistencyAndIsolation(t *testing.T) {
 	}
 }
 
-func TestCodexAccountIdentityInjectsInstallationIDWithoutInventingClientMetadata(t *testing.T) {
-	var gotHeader http.Header
-	var gotBody map[string]any
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if websocket.IsWebSocketUpgrade(r) {
-			w.WriteHeader(http.StatusUpgradeRequired)
-			return
-		}
-		gotHeader = r.Header.Clone()
-		rawBody, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(rawBody, &gotBody)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n"))
-	}))
-	defer upstream.Close()
+func TestCodexAccountIdentitySynthesizesOfficialClientMetadataAndHeaders(t *testing.T) {
+	for _, useSocket := range []bool{false, true} {
+		t.Run(fmt.Sprintf("socket=%v", useSocket), func(t *testing.T) {
+			var gotHeader http.Header
+			var gotBody map[string]any
+			const completedEvt = `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}`
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if websocket.IsWebSocketUpgrade(r) {
+					if !useSocket {
+						w.WriteHeader(http.StatusUpgradeRequired)
+						return
+					}
+					gotHeader = r.Header.Clone()
+					up := websocket.Upgrader{}
+					c, err := up.Upgrade(w, r, nil)
+					if err != nil {
+						t.Errorf("upgrade ws: %v", err)
+						return
+					}
+					defer c.Close()
+					_, rawFrame, err := c.ReadMessage()
+					if err != nil {
+						t.Errorf("read ws frame: %v", err)
+						return
+					}
+					_ = json.Unmarshal(rawFrame, &gotBody)
+					_ = c.WriteMessage(websocket.TextMessage, []byte(completedEvt))
+					return
+				}
+				gotHeader = r.Header.Clone()
+				rawBody, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(rawBody, &gotBody)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: " + completedEvt + "\n\n"))
+			}))
+			defer upstream.Close()
 
-	dir := t.TempDir()
-	_ = SaveCredentials(dir, &Credentials{AccessToken: "tok-test", AccountID: "acct-ws-2"})
-	h := NewWorkerHandler(Config{
-		AccountID:    "hv-acc-minimal",
-		VolumeDir:    dir,
-		CodexBaseURL: upstream.URL,
-		HTTPClient:   upstream.Client(),
-	})
-	h.basePrompts["gpt-5.4"] = "base"
-	defer h.Close()
+			dir := t.TempDir()
+			_ = SaveCredentials(dir, &Credentials{AccessToken: "tok-test", AccountID: "acct-ws-2"})
+			h := NewWorkerHandler(Config{
+				AccountID:    "hv-acc-minimal",
+				VolumeDir:    dir,
+				CodexBaseURL: upstream.URL,
+				HTTPClient:   upstream.Client(),
+			})
+			h.basePrompts["gpt-5.4"] = "base"
+			defer h.Close()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"input":"hi"}`))
-	rec := httptest.NewRecorder()
-	h.handleResponses(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if id := gotHeader.Get("X-Codex-Installation-Id"); id == "" {
-		t.Fatal("expected X-Codex-Installation-Id to be auto-injected")
-	} else if _, err := uuid.Parse(id); err != nil {
-		t.Fatalf("auto-injected X-Codex-Installation-Id invalid UUID: %q", id)
-	}
-	if _, exists := gotBody["client_metadata"]; exists {
-		t.Fatalf("must not invent client_metadata on HTTP body when caller omitted it: %+v", gotBody["client_metadata"])
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"input":"hi"}`))
+			rec := httptest.NewRecorder()
+			h.handleResponses(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+
+			installID := gotHeader.Get("X-Codex-Installation-Id")
+			if installID == "" {
+				t.Fatal("expected X-Codex-Installation-Id to be auto-injected")
+			}
+			if _, err := uuid.Parse(installID); err != nil {
+				t.Fatalf("auto-injected X-Codex-Installation-Id invalid UUID: %q", installID)
+			}
+			if got := gotHeader.Get("version"); got != "" {
+				t.Fatalf("obsolete version header must not be sent, got %q", got)
+			}
+			if got := gotHeader.Get("x-codex-exclude"); got != "tools,usage.attribution" {
+				t.Fatalf("x-codex-exclude = %q, want tools,usage.attribution", got)
+			}
+			if got := gotHeader.Get("x-codex-exclude-stream-fields"); got != "delta.sequence_number,reasoning.added.encrypted_content" {
+				t.Fatalf("x-codex-exclude-stream-fields = %q", got)
+			}
+
+			threadID := gotHeader.Get("thread-id")
+			if threadID == "" {
+				t.Fatal("expected scoped thread-id header")
+			}
+			if got := gotHeader.Get("x-client-request-id"); got != threadID {
+				t.Fatalf("x-client-request-id = %q, want thread-id %q", got, threadID)
+			}
+			wantWin := threadID + ":0"
+			if got := gotHeader.Get("X-Codex-Window-Id"); got != wantWin {
+				t.Fatalf("X-Codex-Window-Id = %q, want %q", got, wantWin)
+			}
+
+			cm, ok := gotBody["client_metadata"].(map[string]any)
+			if !ok || cm == nil {
+				t.Fatalf("expected synthesized client_metadata in upstream body")
+			}
+			if cm["x-codex-installation-id"] != installID ||
+				cm["originator"] != "codex_cli_rs" ||
+				cm["session_id"] != threadID ||
+				cm["thread_id"] != threadID ||
+				cm["x-codex-window-id"] != wantWin {
+				t.Fatalf("synthesized client_metadata mismatch: %+v", cm)
+			}
+			if useSocket {
+				if ts, _ := cm["x-codex-ws-stream-request-start-ms"].(string); ts == "" {
+					t.Fatalf("expected x-codex-ws-stream-request-start-ms on WS frame: %+v", cm)
+				}
+			} else if _, exists := cm["x-codex-ws-stream-request-start-ms"]; exists {
+				t.Fatalf("HTTP body must not include x-codex-ws-stream-request-start-ms: %+v", cm)
+			}
+		})
 	}
 }
 
@@ -343,6 +406,8 @@ func TestCodexAccountIdentitySanitizesHyphenatedMetadataAndMalformedHeader(t *te
 			"x-codex-parent-thread-id":             rawV7,
 			"guardian_classifier_source_thread_id": rawV7,
 			"workspaces":                           map[string]any{"/secret": "repo"},
+			"client_name":                          "Kettu",
+			"clientName":                           "Kettu",
 			"originator":                           "Codex Desktop",
 			"client_type":                          "desktop_app",
 			"x-codex-turn-metadata":                "not-valid-json",
@@ -376,8 +441,27 @@ func TestCodexAccountIdentitySanitizesHyphenatedMetadataAndMalformedHeader(t *te
 			t.Fatalf("client_metadata[%q] = %v, want %q", k, cm[k], want)
 		}
 	}
-	if _, hasWS := cm["workspaces"]; hasWS {
-		t.Fatalf("client_metadata.workspaces must be stripped")
+	for _, stripped := range []string{"workspaces", "client_name", "clientName"} {
+		if _, exists := cm[stripped]; exists {
+			t.Fatalf("client_metadata.%s must be stripped", stripped)
+		}
+	}
+	if rewritten, ok := rewriteTurnMetadataString(`{"client_name":"Kettu","clientName":"Kettu","originator":"Kettu","turn_id":"t1"}`, ns, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", ""); !ok {
+		t.Fatalf("rewriteTurnMetadataString failed")
+	} else {
+		var tm map[string]any
+		if err := json.Unmarshal([]byte(rewritten), &tm); err != nil {
+			t.Fatalf("unmarshal rewritten turn metadata: %v", err)
+		}
+		if _, has := tm["client_name"]; has {
+			t.Fatalf("turn metadata client_name must be stripped: %+v", tm)
+		}
+		if _, has := tm["clientName"]; has {
+			t.Fatalf("turn metadata clientName must be stripped: %+v", tm)
+		}
+		if tm["originator"] != "codex_cli_rs" || tm["turn_id"] != "t1" {
+			t.Fatalf("unexpected rewritten turn metadata: %+v", tm)
+		}
 	}
 	if cm["originator"] != "codex_cli_rs" || cm["client_type"] != "cli" {
 		t.Fatalf("client_metadata originator/client_type not aligned: %v / %v", cm["originator"], cm["client_type"])
@@ -396,14 +480,22 @@ func TestCodexAccountIdentitySanitizesHyphenatedMetadataAndMalformedHeader(t *te
 
 func TestCodexUserAgentForAccountLinuxDiversity(t *testing.T) {
 	seen := make(map[string]bool)
+	hasKnownDistro := func(ua, prefix string) bool {
+		for _, osLabel := range codexLinuxOSLabels {
+			if strings.HasPrefix(ua, prefix+" ("+osLabel+"; x86_64) ") {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < 40; i++ {
 		seed := uuid.NewString()
-		ua1 := codexUserAgentForAccount("0.118.0", "", seed)
-		ua2 := codexUserAgentForAccount("0.118.0", "", seed)
+		ua1 := codexUserAgentForAccount("0.180.0", "", seed)
+		ua2 := codexUserAgentForAccount("0.180.0", "", seed)
 		if ua1 != ua2 {
 			t.Fatalf("non-deterministic UA for %s: %q vs %q", seed, ua1, ua2)
 		}
-		if !strings.HasPrefix(ua1, "codex_cli_rs/0.118.0 (Linux ") || !strings.Contains(ua1, "; x86_64) ") {
+		if !hasKnownDistro(ua1, "codex_cli_rs/0.180.0") {
 			t.Fatalf("unexpected Linux CLI UA format: %q", ua1)
 		}
 		seen[ua1] = true
@@ -411,8 +503,8 @@ func TestCodexUserAgentForAccountLinuxDiversity(t *testing.T) {
 	if len(seen) < 4 {
 		t.Fatalf("expected diverse Linux UA pool, got only %d unique UAs", len(seen))
 	}
-	desktopUA := codexUserAgentForAccount("0.118.0", "desktop", "hv-desktop-1")
-	if !strings.HasPrefix(desktopUA, "Codex Desktop/0.118.0 (Linux ") {
+	desktopUA := codexUserAgentForAccount("0.180.0", "desktop", "hv-desktop-1")
+	if !hasKnownDistro(desktopUA, "Codex Desktop/0.180.0") {
 		t.Fatalf("unexpected desktop UA: %q", desktopUA)
 	}
 }

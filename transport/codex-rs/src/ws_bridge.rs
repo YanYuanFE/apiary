@@ -77,6 +77,8 @@ pub fn text_frames(text: Utf8Bytes) -> impl Iterator<Item = Message> {
 /// Official Codex CLI header insertion order matching codex-proxy-rs headers.rs.
 const OFFICIAL_WS_HEADER_ORDER: &[&str] = &[
     "version",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
     "x-codex-beta-features",
     "x-client-request-id",
     "session-id",

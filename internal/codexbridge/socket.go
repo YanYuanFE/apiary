@@ -147,7 +147,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	header.Set("OpenAI-Beta", "responses_websockets=2026-02-06")
 	key := socketKey(socketDigest([]any{
 		req.URL.String(), scope, header.Get("Session-Id"), header.Get("Chatgpt-Account-Id"),
-		header.Get("Authorization"), header.Get("version"), header.Get("X-OpenAI-Subagent"),
+		header.Get("Authorization"), header.Get("User-Agent"), header.Get("X-OpenAI-Subagent"),
 		header.Get("X-Codex-Parent-Thread-Id"), header.Get("X-Codex-Window-Id"),
 		header.Get("X-Codex-Beta-Features"), obj,
 	}))
@@ -167,9 +167,11 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		}
 	}
 	header.Del(liteHeader)
-	if meta != nil {
-		obj["client_metadata"] = meta
+	if meta == nil {
+		meta = make(map[string]any, 1)
 	}
+	meta["x-codex-ws-stream-request-start-ms"] = strconv.FormatInt(time.Now().UnixMilli(), 10)
+	obj["client_metadata"] = meta
 	obj["type"] = "response.create"
 	obj["input"] = input
 	model, _ := obj["model"].(string)
@@ -209,6 +211,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	default:
 		return nil, nil
 	}
+	h.routingAffinity.mergeHeader(req.URL, header, time.Now())
 	var (
 		conn      *websocket.Conn
 		handshake *http.Response
@@ -217,6 +220,9 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 		conn, handshake, err = sidecarTr.dialWebSocket(req.Context(), u.String(), header)
 	} else {
 		conn, handshake, err = dialer.DialContext(req.Context(), u.String(), header)
+	}
+	if handshake != nil {
+		h.routingAffinity.capture(req.URL, handshake.Header, time.Now())
 	}
 	if err != nil {
 		status := 0

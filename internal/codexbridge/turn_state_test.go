@@ -121,7 +121,7 @@ func TestCodexClientVersionFloor(t *testing.T) {
 	} {
 		t.Run(tc.client, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("version") != tc.want || !strings.Contains(r.UserAgent(), "/"+tc.want+" ") {
+				if r.Header.Get("version") != "" || !strings.Contains(r.UserAgent(), "/"+tc.want+" ") {
 					t.Errorf("%s version %q User-Agent %q", r.Method, r.Header.Get("version"), r.UserAgent())
 				}
 				if websocket.IsWebSocketUpgrade(r) {

@@ -23,13 +23,13 @@ const (
 )
 
 var (
-	// Linux OS & terminal pools aligned with the Linux vendored OpenSSL 3.x TLS
-	// fingerprint emitted by apiary-codex-transportd.
+	// Linux OS & terminal pools aligned with os_info::get() on Linux and the
+	// Linux vendored OpenSSL 3.x TLS fingerprint emitted by apiary-codex-transportd.
 	codexLinuxOSLabels = []string{
-		"Linux 6.6.72",
-		"Linux 6.8.0",
-		"Linux 6.11.4",
-		"Linux 6.12.10",
+		"Ubuntu 24.04",
+		"Ubuntu 22.04",
+		"Debian 12",
+		"Fedora 41",
 	}
 	codexLinuxTerminals = []string{
 		"xterm-256color",
@@ -275,8 +275,11 @@ func normalizeTurnMetadataMap(meta map[string]any, namespace, installID, clientK
 	for k, v := range meta {
 		out[k] = v
 	}
-	// Strip local workspace paths / git remotes / commits to avoid cross-user correlation leaks.
+	// Strip local workspace paths / git remotes / commits and third-party client_name
+	// markers to avoid cross-user correlation or non-official client leaks.
 	delete(out, "workspaces")
+	delete(out, "client_name")
+	delete(out, "clientName")
 	if installID != "" {
 		out["installation_id"] = installID
 		if _, hasCamel := out["installationId"]; hasCamel {
@@ -357,19 +360,33 @@ func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte
 
 	// Scope header-level correlation IDs.
 	scopedCacheKey := scopeCodexFieldID(namespace, "prompt_cache_key", cacheKey)
+	var scopedSessionID, scopedThreadID string
 	if scopedCacheKey != "" {
-		req.Header.Set("session-id", scopedCacheKey)
-		req.Header.Set("thread-id", scopedCacheKey)
+		scopedSessionID = scopedCacheKey
+		scopedThreadID = scopedCacheKey
+		req.Header.Set("session-id", scopedSessionID)
+		req.Header.Set("thread-id", scopedThreadID)
 	} else {
 		if sid := strings.TrimSpace(req.Header.Get("session-id")); sid != "" {
-			req.Header.Set("session-id", scopeCodexFieldID(namespace, "session_id", sid))
+			scopedSessionID = scopeCodexFieldID(namespace, "session_id", sid)
+			req.Header.Set("session-id", scopedSessionID)
 		}
 		if tid := strings.TrimSpace(req.Header.Get("thread-id")); tid != "" {
-			req.Header.Set("thread-id", scopeCodexFieldID(namespace, "thread_id", tid))
+			scopedThreadID = scopeCodexFieldID(namespace, "thread_id", tid)
+			req.Header.Set("thread-id", scopedThreadID)
 		}
 	}
+	if scopedThreadID != "" {
+		// Official Codex sets x-client-request-id to thread_id on both HTTP and WS.
+		req.Header.Set("x-client-request-id", scopedThreadID)
+	}
+	var scopedWindowID string
 	if wid := strings.TrimSpace(req.Header.Get("X-Codex-Window-Id")); wid != "" {
-		req.Header.Set("X-Codex-Window-Id", scopeCodexFieldID(namespace, "window_id", wid))
+		scopedWindowID = scopeCodexFieldID(namespace, "window_id", wid)
+		req.Header.Set("X-Codex-Window-Id", scopedWindowID)
+	} else if scopedThreadID != "" {
+		scopedWindowID = scopedThreadID + ":0"
+		req.Header.Set("X-Codex-Window-Id", scopedWindowID)
 	}
 	if pid := strings.TrimSpace(req.Header.Get("X-Codex-Parent-Thread-Id")); pid != "" {
 		req.Header.Set("X-Codex-Parent-Thread-Id", scopeCodexFieldID(namespace, "parent_thread_id", pid))
@@ -383,8 +400,8 @@ func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte
 		}
 	}
 
-	// Rewrite body prompt_cache_key and client_metadata (only when present).
-	rewrittenBody, changed := rewriteCodexBodyIdentity(body, namespace, installID, h.cfg.ClientKind)
+	// Rewrite body prompt_cache_key and synthesize/normalize client_metadata.
+	rewrittenBody, changed := rewriteCodexBodyIdentity(body, namespace, installID, h.cfg.ClientKind, scopedSessionID, scopedThreadID, scopedWindowID)
 	if changed {
 		body = rewrittenBody
 		req.Body = io.NopCloser(bytes.NewReader(body))
@@ -397,7 +414,7 @@ func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte
 	return body, scopedCacheKey
 }
 
-func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind string) ([]byte, bool) {
+func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind, scopedSessionID, scopedThreadID, scopedWindowID string) ([]byte, bool) {
 	if len(body) == 0 || namespace == "" {
 		return body, false
 	}
@@ -415,70 +432,98 @@ func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind stri
 			m["prompt_cache_key"] = scoped
 			changed = true
 		}
+		if scopedSessionID == "" {
+			scopedSessionID = scoped
+		}
+		if scopedThreadID == "" {
+			scopedThreadID = scoped
+		}
 	}
 
-	if cm, ok := m["client_metadata"].(map[string]any); ok && cm != nil {
-		if _, hasWS := cm["workspaces"]; hasWS {
-			delete(cm, "workspaces")
+	cm, ok := m["client_metadata"].(map[string]any)
+	if !ok || cm == nil {
+		cm = make(map[string]any, 6)
+		m["client_metadata"] = cm
+		changed = true
+	}
+	for _, strippedKey := range []string{"workspaces", "client_name", "clientName"} {
+		if _, exists := cm[strippedKey]; exists {
+			delete(cm, strippedKey)
 			changed = true
 		}
-		if installID != "" {
-			if cur, _ := cm["x-codex-installation-id"].(string); cur != installID {
-				cm["x-codex-installation-id"] = installID
-				changed = true
-			}
-			if _, exists := cm["installation_id"]; exists {
-				if cur, _ := cm["installation_id"].(string); cur != installID {
-					cm["installation_id"] = installID
-					changed = true
-				}
-			}
-			if _, exists := cm["installationId"]; exists {
-				if cur, _ := cm["installationId"].(string); cur != installID {
-					cm["installationId"] = installID
-					changed = true
-				}
-			}
+	}
+	if installID != "" {
+		if cur, _ := cm["x-codex-installation-id"].(string); cur != installID {
+			cm["x-codex-installation-id"] = installID
+			changed = true
 		}
-		if _, hasClientType := cm["client_type"]; hasClientType {
-			expected := codexExpectedClientType(clientKind)
-			if cur, _ := cm["client_type"].(string); cur != expected {
-				cm["client_type"] = expected
+		if _, exists := cm["installation_id"]; exists {
+			if cur, _ := cm["installation_id"].(string); cur != installID {
+				cm["installation_id"] = installID
 				changed = true
 			}
 		}
-		if _, hasOriginator := cm["originator"]; hasOriginator {
-			expected := codexExpectedOriginator(clientKind)
-			if cur, _ := cm["originator"].(string); cur != expected {
-				cm["originator"] = expected
+		if _, exists := cm["installationId"]; exists {
+			if cur, _ := cm["installationId"].(string); cur != installID {
+				cm["installationId"] = installID
 				changed = true
 			}
 		}
-		for _, field := range codexScopedMetadataFields {
-			if raw, ok := cm[field].(string); ok && strings.TrimSpace(raw) != "" {
-				scoped := scopeCodexFieldID(namespace, field, raw)
-				if scoped != raw {
-					cm[field] = scoped
-					changed = true
-				}
-			}
+	}
+	if _, hasClientType := cm["client_type"]; hasClientType {
+		expected := codexExpectedClientType(clientKind)
+		if cur, _ := cm["client_type"].(string); cur != expected {
+			cm["client_type"] = expected
+			changed = true
 		}
-		for _, metaKey := range codexTurnMetadataKeys {
-			switch rawTurnMeta := cm[metaKey].(type) {
-			case string:
-				if rewritten, ok := rewriteTurnMetadataString(rawTurnMeta, namespace, installID, clientKind); ok {
-					if rewritten != rawTurnMeta {
-						cm[metaKey] = rewritten
-						changed = true
-					}
-				} else if strings.TrimSpace(rawTurnMeta) != "" {
-					delete(cm, metaKey)
-					changed = true
-				}
-			case map[string]any:
-				cm[metaKey] = normalizeTurnMetadataMap(rawTurnMeta, namespace, installID, clientKind)
+	}
+	expectedOriginator := codexExpectedOriginator(clientKind)
+	if cur, _ := cm["originator"].(string); cur != expectedOriginator {
+		cm["originator"] = expectedOriginator
+		changed = true
+	}
+	for _, field := range codexScopedMetadataFields {
+		if raw, ok := cm[field].(string); ok && strings.TrimSpace(raw) != "" {
+			scoped := scopeCodexFieldID(namespace, field, raw)
+			if scoped != raw {
+				cm[field] = scoped
 				changed = true
 			}
+		}
+	}
+	if scopedSessionID != "" {
+		if cur, _ := cm["session_id"].(string); strings.TrimSpace(cur) == "" {
+			cm["session_id"] = scopedSessionID
+			changed = true
+		}
+	}
+	if scopedThreadID != "" {
+		if cur, _ := cm["thread_id"].(string); strings.TrimSpace(cur) == "" {
+			cm["thread_id"] = scopedThreadID
+			changed = true
+		}
+	}
+	if scopedWindowID != "" {
+		if cur, _ := cm["x-codex-window-id"].(string); strings.TrimSpace(cur) == "" {
+			cm["x-codex-window-id"] = scopedWindowID
+			changed = true
+		}
+	}
+	for _, metaKey := range codexTurnMetadataKeys {
+		switch rawTurnMeta := cm[metaKey].(type) {
+		case string:
+			if rewritten, ok := rewriteTurnMetadataString(rawTurnMeta, namespace, installID, clientKind); ok {
+				if rewritten != rawTurnMeta {
+					cm[metaKey] = rewritten
+					changed = true
+				}
+			} else if strings.TrimSpace(rawTurnMeta) != "" {
+				delete(cm, metaKey)
+				changed = true
+			}
+		case map[string]any:
+			cm[metaKey] = normalizeTurnMetadataMap(rawTurnMeta, namespace, installID, clientKind)
+			changed = true
 		}
 	}
 

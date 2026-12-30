@@ -37,7 +37,8 @@ type WorkerHandler struct {
 	turnStates      codexTurnCache // (gateway key, thread + turn) -> state
 	knownTurnStates codexTurnCache // (gateway key, state) -> last seen
 
-	refusedSeals refusedSealCache // per-(account, conversation) refused encrypted_content hashes
+	refusedSeals    refusedSealCache     // per-(account, conversation) refused encrypted_content hashes
+	routingAffinity codexRoutingAffinity // per-worker ChatGPT routing pin cookies (__oailb, __cflb)
 }
 
 func NewWorkerHandler(cfg Config) *WorkerHandler {
@@ -854,9 +855,14 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	if requested := codexClientVersionRE.FindString(client.Get("version")); requested != "" && compareSemver(requested, ver) > 0 {
 		ver = requested
 	}
-	req.Header.Set("version", ver)
+	req.Header.Set("x-codex-exclude", "tools,usage.attribution")
+	req.Header.Set("x-codex-exclude-stream-fields", "delta.sequence_number,reasoning.added.encrypted_content")
 	CopyTurnHeaders(req.Header, client)
-	req.Header.Set("x-client-request-id", uuid.NewString())
+	if cacheKey != "" {
+		req.Header.Set("x-client-request-id", cacheKey)
+	} else {
+		req.Header.Set("x-client-request-id", uuid.NewString())
+	}
 	ApplyClientHeadersForAccount(req.Header, ver, h.cfg.ClientKind, h.cfg.identitySeed())
 	if hint := codexRoutingHint(body); hint != "" {
 		req.Header.Set("x-codex-routing-hint", hint)
@@ -872,10 +878,12 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 	}
 	resp, err := h.socketResponse(req, body, scope)
 	if resp == nil && err == nil {
+		h.routingAffinity.mergeHeader(req.URL, req.Header, time.Now())
 		prepareCodexHTTPBody(req, body, h.cfg.HTTPClient)
 		resp, err = h.cfg.HTTPClient.Do(req)
 	}
 	if err == nil && resp != nil {
+		h.routingAffinity.capture(req.URL, resp.Header, time.Now())
 		if ts := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); ts != "" {
 			h.saveTurnState(scope, turnKey, ts)
 		}
