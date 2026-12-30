@@ -126,3 +126,52 @@ func TestWorkerHandlerSharesRoutingAffinityBetweenWSAndHTTP(t *testing.T) {
 		t.Fatalf("HTTP fallback did not carry WS routing pin cookie: %q", gotHTTPCookie)
 	}
 }
+
+func TestWorkerHandlerIgnoresRoutingCookiesFromFailedResponses(t *testing.T) {
+	const reply = `{"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","role":"assistant","content":"ok"}]}}`
+	var httpAttempt int
+	var gotCookieOnOK string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			// Failed WS upgrade tries to plant a bad routing pin.
+			w.Header().Add("Set-Cookie", "__oailb=bad-ws-426; Path=/; Max-Age=300")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			return
+		}
+		httpAttempt++
+		if httpAttempt == 1 {
+			// Failed HTTP 502 tries to plant a bad routing pin.
+			w.Header().Add("Set-Cookie", "__oailb=bad-http-502; Path=/; Max-Age=300")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"type":"api_error","message":"bad gateway"}}`))
+			return
+		}
+		gotCookieOnOK = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: "+reply+"\n\n")
+	}))
+	defer srv.Close()
+
+	h := socketWorker(t, srv)
+	h.basePrompts["gpt-5.4"] = "base"
+
+	// Turn 1: WS 426 + HTTP 502 both fail and must NOT plant __oailb.
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"conv-fail","input":"turn 1"}`))
+	rec1 := httptest.NewRecorder()
+	h.handleResponses(rec1, req1)
+	if rec1.Code != http.StatusBadGateway {
+		t.Fatalf("turn 1 status=%d, want 502", rec1.Code)
+	}
+
+	// Turn 2: succeeds and must NOT receive any bad-ws-426 or bad-http-502 cookie.
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"conv-ok","input":"turn 2"}`))
+	rec2 := httptest.NewRecorder()
+	h.handleResponses(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if strings.Contains(gotCookieOnOK, "bad-ws-426") || strings.Contains(gotCookieOnOK, "bad-http-502") {
+		t.Fatalf("failed responses leaked routing pin cookie into next turn: %q", gotCookieOnOK)
+	}
+}

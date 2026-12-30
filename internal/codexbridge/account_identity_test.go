@@ -326,23 +326,23 @@ func TestCodexAccountIdentitySynthesizesOfficialClientMetadataAndHeaders(t *test
 				t.Fatalf("X-Codex-Window-Id = %q, want %q", got, wantWin)
 			}
 
-			cm, ok := gotBody["client_metadata"].(map[string]any)
-			if !ok || cm == nil {
-				t.Fatalf("expected synthesized client_metadata in upstream body")
-			}
-			if cm["x-codex-installation-id"] != installID ||
-				cm["originator"] != "codex_cli_rs" ||
-				cm["session_id"] != threadID ||
-				cm["thread_id"] != threadID ||
-				cm["x-codex-window-id"] != wantWin {
-				t.Fatalf("synthesized client_metadata mismatch: %+v", cm)
-			}
 			if useSocket {
+				cm, ok := gotBody["client_metadata"].(map[string]any)
+				if !ok || cm == nil {
+					t.Fatalf("expected synthesized client_metadata on WS response.create frame")
+				}
+				if cm["x-codex-installation-id"] != installID ||
+					cm["originator"] != "codex_cli_rs" ||
+					cm["session_id"] != threadID ||
+					cm["thread_id"] != threadID ||
+					cm["x-codex-window-id"] != wantWin {
+					t.Fatalf("synthesized WS client_metadata mismatch: %+v", cm)
+				}
 				if ts, _ := cm["x-codex-ws-stream-request-start-ms"].(string); ts == "" {
 					t.Fatalf("expected x-codex-ws-stream-request-start-ms on WS frame: %+v", cm)
 				}
-			} else if _, exists := cm["x-codex-ws-stream-request-start-ms"]; exists {
-				t.Fatalf("HTTP body must not include x-codex-ws-stream-request-start-ms: %+v", cm)
+			} else if _, exists := gotBody["client_metadata"]; exists {
+				t.Fatalf("must not invent client_metadata on HTTP body when caller omitted it: %+v", gotBody["client_metadata"])
 			}
 		})
 	}

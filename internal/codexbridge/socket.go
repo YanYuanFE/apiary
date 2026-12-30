@@ -168,7 +168,21 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	}
 	header.Del(liteHeader)
 	if meta == nil {
-		meta = make(map[string]any, 1)
+		meta = make(map[string]any, 6)
+	}
+	// Official Codex WS response.create frames carry canonical client_metadata fields.
+	for _, pair := range [][2]string{
+		{"x-codex-installation-id", header.Get("X-Codex-Installation-Id")},
+		{"originator", header.Get("originator")},
+		{"session_id", header.Get("session-id")},
+		{"thread_id", header.Get("thread-id")},
+		{"x-codex-window-id", header.Get("X-Codex-Window-Id")},
+	} {
+		if v := strings.TrimSpace(pair[1]); v != "" {
+			if cur, _ := meta[pair[0]].(string); strings.TrimSpace(cur) == "" {
+				meta[pair[0]] = v
+			}
+		}
 	}
 	meta["x-codex-ws-stream-request-start-ms"] = strconv.FormatInt(time.Now().UnixMilli(), 10)
 	obj["client_metadata"] = meta
@@ -221,9 +235,6 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	} else {
 		conn, handshake, err = dialer.DialContext(req.Context(), u.String(), header)
 	}
-	if handshake != nil {
-		h.routingAffinity.capture(req.URL, handshake.Header, time.Now())
-	}
 	if err != nil {
 		status := 0
 		if handshake != nil {
@@ -244,6 +255,9 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 			h.sockets.limits.remember(host, 0, time.Now())
 		}
 		return nil, nil
+	}
+	if handshake != nil {
+		h.routingAffinity.capture(req.URL, handshake.Header, time.Now())
 	}
 	conn.SetReadLimit(16 << 20)
 	headers := handshake.Header.Clone()

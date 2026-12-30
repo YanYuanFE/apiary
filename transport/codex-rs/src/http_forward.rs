@@ -22,12 +22,15 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use reqwest::Client;
+use reqwest::{
+    Client,
+    cookie::{CookieStore as _, Jar},
+};
 use sha2::{Digest, Sha256};
 use tokio::{net::UnixListener, sync::Notify};
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::{tls::build_reqwest_client, ws_bridge::handle_ws_bridge};
+use crate::{tls::build_reqwest_client_with_jar, ws_bridge::handle_ws_bridge};
 
 pub const HDR_METHOD: &str = "x-apiary-transport-method";
 pub const HDR_TARGET: &str = "x-apiary-transport-target";
@@ -43,8 +46,14 @@ const MAX_CACHED_CLIENTS: usize = 256;
 
 pub type RespBody = UnsyncBoxBody<Bytes, io::Error>;
 
+#[derive(Clone)]
+struct CachedClient {
+    client: Client,
+    jar: Option<Arc<Jar>>,
+}
+
 pub struct TransportState {
-    clients: Mutex<HashMap<String, Client>>,
+    clients: Mutex<HashMap<String, CachedClient>>,
     connect_timeout: Duration,
     active_ws: Arc<AtomicUsize>,
     ws_drained: Arc<Notify>,
@@ -88,9 +97,11 @@ impl TransportState {
         account_id: &str,
         proxy_url: Option<&str>,
         fresh_conn: bool,
-    ) -> Result<Client, String> {
+    ) -> Result<CachedClient, String> {
         if fresh_conn {
-            return build_reqwest_client(proxy_url, true, false, self.connect_timeout);
+            let (client, jar) =
+                build_reqwest_client_with_jar(proxy_url, true, false, self.connect_timeout)?;
+            return Ok(CachedClient { client, jar });
         }
         let key = client_cache_key(account_id, proxy_url);
         {
@@ -102,12 +113,74 @@ impl TransportState {
         // Only enable per-client cookie jars for account-scoped pools so anonymous
         // calls cannot leak cookies across unrelated callers.
         let enable_cookies = !account_id.is_empty();
-        let client = build_reqwest_client(proxy_url, false, enable_cookies, self.connect_timeout)?;
+        let (client, jar) =
+            build_reqwest_client_with_jar(proxy_url, false, enable_cookies, self.connect_timeout)?;
+        let cached = CachedClient { client, jar };
         let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_CACHED_CLIENTS {
             guard.clear();
         }
-        Ok(guard.entry(key).or_insert(client).clone())
+        Ok(guard.entry(key).or_insert(cached).clone())
+    }
+}
+
+/// Merges cookies from the client's `Jar` into an explicit incoming `Cookie`
+/// header without letting incoming routing pins (e.g. `__oailb`, `__cflb`)
+/// cause `reqwest` to skip stored Cloudflare cookies (`__cf_bm`, `_cfuvid`).
+/// Explicit incoming cookie values take precedence on name collisions.
+fn merge_jar_cookies_into_header(
+    jar: &Jar,
+    target_url: &reqwest::Url,
+    headers: &mut HeaderMap,
+) {
+    if !headers.contains_key(http::header::COOKIE) {
+        return;
+    }
+    let Some(jar_val) = jar.cookies(target_url) else {
+        return;
+    };
+    let Ok(jar_str) = jar_val.to_str() else {
+        return;
+    };
+
+    let mut explicit_parts: Vec<String> = Vec::new();
+    let mut explicit_names: Vec<String> = Vec::new();
+    for val in headers.get_all(http::header::COOKIE) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for seg in s.split(';') {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((name, _)) = trimmed.split_once('=') {
+                explicit_names.push(name.trim().to_owned());
+            }
+            explicit_parts.push(trimmed.to_owned());
+        }
+    }
+
+    let mut merged: Vec<String> = Vec::new();
+    for seg in jar_str.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = trimmed.split_once('=') {
+            let name = name.trim();
+            if explicit_names.iter().any(|n| n == name) {
+                continue;
+            }
+        }
+        merged.push(trimmed.to_owned());
+    }
+    merged.extend(explicit_parts);
+    if merged.is_empty() {
+        return;
+    }
+    if let Ok(hv) = HeaderValue::from_str(&merged.join("; ")) {
+        headers.insert(http::header::COOKIE, hv);
     }
 }
 
@@ -295,7 +368,7 @@ async fn handle_http_forward(
     let compress_zstd =
         header_str(&parts.headers, HDR_COMPRESS).is_some_and(|v| v.eq_ignore_ascii_case("zstd"));
 
-    let client = match state.get_or_build_client(&account, proxy.as_deref(), fresh_conn) {
+    let cached = match state.get_or_build_client(&account, proxy.as_deref(), fresh_conn) {
         Ok(c) => c,
         Err(e) => {
             return json_response(
@@ -305,6 +378,7 @@ async fn handle_http_forward(
             );
         }
     };
+    let client = cached.client;
 
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in &parts.headers {
@@ -360,6 +434,9 @@ async fn handle_http_forward(
         raw_body
     };
 
+    if let Some(jar) = cached.jar.as_deref() {
+        merge_jar_cookies_into_header(jar, &target_url, &mut upstream_headers);
+    }
     let mut req_builder = client.request(method, target_url).headers(upstream_headers);
     if !final_body.is_empty() {
         req_builder = req_builder.body(final_body);

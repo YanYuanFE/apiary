@@ -646,3 +646,118 @@ async fn serve_unix_refuses_to_overwrite_regular_file_or_active_socket() {
     running.await.unwrap().unwrap();
     assert_eq!(std::fs::read(&swap_sock).unwrap(), b"replacement-file");
 }
+
+#[tokio::test]
+async fn http_forward_merges_explicit_cookie_with_cookie_jar() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut seen_cookies = Vec::new();
+        for idx in 0..3 {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let cookie = head_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            seen_cookies.push(cookie);
+
+            let resp = if idx == 0 {
+                "HTTP/1.1 200 OK\r\n\
+                 Set-Cookie: __cf_bm=cf-session-1; Path=/\r\n\
+                 Set-Cookie: __oailb=old-http-pin; Path=/\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\nok"
+            };
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        seen_cookies
+    });
+
+    let (_dir, sock, stop) = start_sidecar().await;
+    let target = format!("http://{addr}/backend-api/codex/responses");
+
+    // 1. First request populates the account jar with __cf_bm and __oailb.
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/v1/http")
+        .header(HDR_METHOD, "GET")
+        .header(HDR_TARGET, &target)
+        .header(HDR_ACCOUNT, "hv-cookie-merge")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status1, _, _) = send_unix(&sock, req1).await;
+    assert_eq!(status1, StatusCode::OK);
+
+    // 2. Second request carries an explicit WS-learned __oailb pin:
+    //    must preserve jar's __cf_bm AND prefer the explicit __oailb without duplicating it.
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/v1/http")
+        .header(HDR_METHOD, "GET")
+        .header(HDR_TARGET, &target)
+        .header(HDR_ACCOUNT, "hv-cookie-merge")
+        .header("Cookie", "__oailb=ws-pin-2; __cflb=cf-pin-2")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status2, _, _) = send_unix(&sock, req2).await;
+    assert_eq!(status2, StatusCode::OK);
+
+    // 3. Third request without explicit Cookie still receives jar cookies automatically.
+    let req3 = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/v1/http")
+        .header(HDR_METHOD, "GET")
+        .header(HDR_TARGET, &target)
+        .header(HDR_ACCOUNT, "hv-cookie-merge")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status3, _, _) = send_unix(&sock, req3).await;
+    assert_eq!(status3, StatusCode::OK);
+
+    let seen = server_task.await.unwrap();
+    assert_eq!(seen[0], "");
+    assert!(
+        seen[1].contains("__cf_bm=cf-session-1"),
+        "jar __cf_bm dropped when explicit Cookie was present: {:?}",
+        seen[1]
+    );
+    assert!(
+        seen[1].contains("__oailb=ws-pin-2") && !seen[1].contains("old-http-pin"),
+        "explicit __oailb must override stale jar pin: {:?}",
+        seen[1]
+    );
+    assert!(
+        seen[1].contains("__cflb=cf-pin-2"),
+        "explicit __cflb missing: {:?}",
+        seen[1]
+    );
+    assert!(
+        seen[2].contains("__cf_bm=cf-session-1"),
+        "jar __cf_bm missing on subsequent automatic request: {:?}",
+        seen[2]
+    );
+
+    let _ = stop.send(());
+}

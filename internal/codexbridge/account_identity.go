@@ -440,90 +440,89 @@ func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind, sco
 		}
 	}
 
-	cm, ok := m["client_metadata"].(map[string]any)
-	if !ok || cm == nil {
-		cm = make(map[string]any, 6)
-		m["client_metadata"] = cm
-		changed = true
-	}
-	for _, strippedKey := range []string{"workspaces", "client_name", "clientName"} {
-		if _, exists := cm[strippedKey]; exists {
-			delete(cm, strippedKey)
-			changed = true
-		}
-	}
-	if installID != "" {
-		if cur, _ := cm["x-codex-installation-id"].(string); cur != installID {
-			cm["x-codex-installation-id"] = installID
-			changed = true
-		}
-		if _, exists := cm["installation_id"]; exists {
-			if cur, _ := cm["installation_id"].(string); cur != installID {
-				cm["installation_id"] = installID
+	// Only normalize client_metadata when the caller already provided it on the HTTP body;
+	// WebSocket response.create frames synthesize missing client_metadata fields in socket.go
+	// so HTTP fallback and rawProbe never invent an unexpected top-level HTTP body parameter.
+	if cm, ok := m["client_metadata"].(map[string]any); ok && cm != nil {
+		for _, strippedKey := range []string{"workspaces", "client_name", "clientName"} {
+			if _, exists := cm[strippedKey]; exists {
+				delete(cm, strippedKey)
 				changed = true
 			}
 		}
-		if _, exists := cm["installationId"]; exists {
-			if cur, _ := cm["installationId"].(string); cur != installID {
-				cm["installationId"] = installID
+		if installID != "" {
+			if cur, _ := cm["x-codex-installation-id"].(string); cur != installID {
+				cm["x-codex-installation-id"] = installID
 				changed = true
 			}
-		}
-	}
-	if _, hasClientType := cm["client_type"]; hasClientType {
-		expected := codexExpectedClientType(clientKind)
-		if cur, _ := cm["client_type"].(string); cur != expected {
-			cm["client_type"] = expected
-			changed = true
-		}
-	}
-	expectedOriginator := codexExpectedOriginator(clientKind)
-	if cur, _ := cm["originator"].(string); cur != expectedOriginator {
-		cm["originator"] = expectedOriginator
-		changed = true
-	}
-	for _, field := range codexScopedMetadataFields {
-		if raw, ok := cm[field].(string); ok && strings.TrimSpace(raw) != "" {
-			scoped := scopeCodexFieldID(namespace, field, raw)
-			if scoped != raw {
-				cm[field] = scoped
-				changed = true
-			}
-		}
-	}
-	if scopedSessionID != "" {
-		if cur, _ := cm["session_id"].(string); strings.TrimSpace(cur) == "" {
-			cm["session_id"] = scopedSessionID
-			changed = true
-		}
-	}
-	if scopedThreadID != "" {
-		if cur, _ := cm["thread_id"].(string); strings.TrimSpace(cur) == "" {
-			cm["thread_id"] = scopedThreadID
-			changed = true
-		}
-	}
-	if scopedWindowID != "" {
-		if cur, _ := cm["x-codex-window-id"].(string); strings.TrimSpace(cur) == "" {
-			cm["x-codex-window-id"] = scopedWindowID
-			changed = true
-		}
-	}
-	for _, metaKey := range codexTurnMetadataKeys {
-		switch rawTurnMeta := cm[metaKey].(type) {
-		case string:
-			if rewritten, ok := rewriteTurnMetadataString(rawTurnMeta, namespace, installID, clientKind); ok {
-				if rewritten != rawTurnMeta {
-					cm[metaKey] = rewritten
+			if _, exists := cm["installation_id"]; exists {
+				if cur, _ := cm["installation_id"].(string); cur != installID {
+					cm["installation_id"] = installID
 					changed = true
 				}
-			} else if strings.TrimSpace(rawTurnMeta) != "" {
-				delete(cm, metaKey)
+			}
+			if _, exists := cm["installationId"]; exists {
+				if cur, _ := cm["installationId"].(string); cur != installID {
+					cm["installationId"] = installID
+					changed = true
+				}
+			}
+		}
+		if _, hasClientType := cm["client_type"]; hasClientType {
+			expected := codexExpectedClientType(clientKind)
+			if cur, _ := cm["client_type"].(string); cur != expected {
+				cm["client_type"] = expected
 				changed = true
 			}
-		case map[string]any:
-			cm[metaKey] = normalizeTurnMetadataMap(rawTurnMeta, namespace, installID, clientKind)
+		}
+		expectedOriginator := codexExpectedOriginator(clientKind)
+		if cur, _ := cm["originator"].(string); cur != expectedOriginator {
+			cm["originator"] = expectedOriginator
 			changed = true
+		}
+		for _, field := range codexScopedMetadataFields {
+			if raw, ok := cm[field].(string); ok && strings.TrimSpace(raw) != "" {
+				scoped := scopeCodexFieldID(namespace, field, raw)
+				if scoped != raw {
+					cm[field] = scoped
+					changed = true
+				}
+			}
+		}
+		if scopedSessionID != "" {
+			if cur, _ := cm["session_id"].(string); strings.TrimSpace(cur) == "" {
+				cm["session_id"] = scopedSessionID
+				changed = true
+			}
+		}
+		if scopedThreadID != "" {
+			if cur, _ := cm["thread_id"].(string); strings.TrimSpace(cur) == "" {
+				cm["thread_id"] = scopedThreadID
+				changed = true
+			}
+		}
+		if scopedWindowID != "" {
+			if cur, _ := cm["x-codex-window-id"].(string); strings.TrimSpace(cur) == "" {
+				cm["x-codex-window-id"] = scopedWindowID
+				changed = true
+			}
+		}
+		for _, metaKey := range codexTurnMetadataKeys {
+			switch rawTurnMeta := cm[metaKey].(type) {
+			case string:
+				if rewritten, ok := rewriteTurnMetadataString(rawTurnMeta, namespace, installID, clientKind); ok {
+					if rewritten != rawTurnMeta {
+						cm[metaKey] = rewritten
+						changed = true
+					}
+				} else if strings.TrimSpace(rawTurnMeta) != "" {
+					delete(cm, metaKey)
+					changed = true
+				}
+			case map[string]any:
+				cm[metaKey] = normalizeTurnMetadataMap(rawTurnMeta, namespace, installID, clientKind)
+				changed = true
+			}
 		}
 	}
 

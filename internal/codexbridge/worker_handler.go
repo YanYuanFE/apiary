@@ -881,9 +881,11 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 		h.routingAffinity.mergeHeader(req.URL, req.Header, time.Now())
 		prepareCodexHTTPBody(req, body, h.cfg.HTTPClient)
 		resp, err = h.cfg.HTTPClient.Do(req)
+		if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			h.routingAffinity.capture(req.URL, resp.Header, time.Now())
+		}
 	}
 	if err == nil && resp != nil {
-		h.routingAffinity.capture(req.URL, resp.Header, time.Now())
 		if ts := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); ts != "" {
 			h.saveTurnState(scope, turnKey, ts)
 		}
