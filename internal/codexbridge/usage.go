@@ -26,6 +26,10 @@ func whamUsageURL(codexBase string) string {
 // For SIWC accounts, OpenAI's API does not expose wham/usage; return an inference_only report
 // without issuing a doomed wham/usage call that would falsely trigger 401 expiration.
 func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.UsageReport, int, error) {
+	return fetchUsageWithDo(ctx, cfg, tm, getUsage)
+}
+
+func fetchUsageWithDo(ctx context.Context, cfg Config, tm *TokenManager, do func(*http.Client, *http.Request) (*http.Response, error)) (*provider.UsageReport, int, error) {
 	cfg.normalize()
 	if cur, err := LoadCredentials(cfg.VolumeDir); err == nil && cur != nil && cur.IsSIWC() {
 		return &provider.UsageReport{
@@ -34,7 +38,10 @@ func FetchUsage(ctx context.Context, cfg Config, tm *TokenManager) (*provider.Us
 			Windows:    []provider.UsageWindow{},
 		}, http.StatusOK, nil
 	}
-	body, status, err := tm.fetchAccountJSON(ctx, cfg, whamUsageURL(cfg.CodexBaseURL), 2<<20, getUsage, true, false)
+	if do == nil {
+		do = getUsage
+	}
+	body, status, err := tm.fetchAccountJSON(ctx, cfg, whamUsageURL(cfg.CodexBaseURL), 2<<20, do, true, false)
 	if err != nil {
 		return nil, status, fmt.Errorf("fetch wham usage: %w", err)
 	}

@@ -70,12 +70,23 @@ func (h *WorkerHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *WorkerHandler) wrapAccountHTTP(base func(*http.Client, *http.Request) (*http.Response, error)) func(*http.Client, *http.Request) (*http.Response, error) {
+	return func(client *http.Client, req *http.Request) (*http.Response, error) {
+		h.routingAffinity.mergeHeader(req.URL, req.Header, time.Now())
+		res, err := base(client, req)
+		if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			h.routingAffinity.capture(req.URL, res.Header, time.Now())
+		}
+		return res, err
+	}
+}
+
 func (h *WorkerHandler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	rep, code, err := FetchUsage(r.Context(), h.cfg, h.tm)
+	rep, code, err := fetchUsageWithDo(r.Context(), h.cfg, h.tm, h.wrapAccountHTTP(getUsage))
 	if err != nil {
 		setSignInHeader(w, err)
 		writeErr(w, code, "api_error", "codex_usage_error", err.Error())
@@ -135,7 +146,7 @@ func (h *WorkerHandler) fetchModels(ctx context.Context, forceRefresh, renew boo
 	if siwc {
 		targetURL = h.cfg.SIWCAPIBaseURL + "/models"
 	}
-	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, targetURL, 4<<20, (*http.Client).Do, renew, true)
+	body, statusCode, err := h.tm.fetchAccountJSON(ctx, h.cfg, targetURL, 4<<20, h.wrapAccountHTTP((*http.Client).Do), renew, true)
 	if err != nil {
 		return nil, statusCode, err
 	}
@@ -872,7 +883,8 @@ func (h *WorkerHandler) doUpstream(ctx context.Context, scope string, body []byt
 		req.Header.Set("session-id", cacheKey)
 		req.Header.Set("thread-id", cacheKey)
 	}
-	body, _ = h.applyCodexAccountIdentity(req, body, cacheKey)
+	synthesizeMeta := client.Get("X-Apiary-Raw-Probe") != "1"
+	body, _ = h.applyCodexAccountIdentityWithOptions(req, body, cacheKey, synthesizeMeta)
 	if ts := h.loadTurnState(scope, turnKey, incomingTurnState); ts != "" {
 		req.Header.Set("x-codex-turn-state", ts)
 	}

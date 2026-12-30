@@ -175,3 +175,106 @@ func TestWorkerHandlerIgnoresRoutingCookiesFromFailedResponses(t *testing.T) {
 		t.Fatalf("failed responses leaked routing pin cookie into next turn: %q", gotCookieOnOK)
 	}
 }
+
+func TestCloudflareCookiesSyncBidirectionallyAcrossHTTPModelsUsageAndWS(t *testing.T) {
+	const reply = `{"type":"response.completed","response":{"id":"resp_cf","output":[{"type":"message","role":"assistant","content":"ok"}]}}`
+	var wsCookie, usageCookie, respHTTPCookie string
+	var wsAttempt int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/codex/models":
+			w.Header().Add("Set-Cookie", "__cf_bm=cf-from-models; Path=/; Max-Age=1800")
+			w.Header().Add("Set-Cookie", "_cfuvid=uvid-1; Path=/; Max-Age=1800")
+			w.Header().Add("Set-Cookie", "__oailb=models-only-pin; Path=/; Max-Age=300")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-5.4","supported_reasoning_levels":[{"effort":"medium"}]}]}`))
+		case "/backend-api/codex/responses":
+			if websocket.IsWebSocketUpgrade(r) {
+				wsAttempt++
+				if wsAttempt == 1 {
+					wsCookie = r.Header.Get("Cookie")
+					hdr := http.Header{}
+					hdr.Add("Set-Cookie", "__cf_bm=cf-from-ws; Path=/; Max-Age=1800")
+					hdr.Add("Set-Cookie", "__oailb=resp-ws-pin; Path=/; Max-Age=300")
+					up := websocket.Upgrader{}
+					c, err := up.Upgrade(w, r, hdr)
+					if err != nil {
+						t.Errorf("upgrade ws: %v", err)
+						return
+					}
+					defer c.Close()
+					_, _, _ = c.ReadMessage()
+					_ = c.WriteMessage(websocket.TextMessage, []byte(reply))
+					return
+				}
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
+			respHTTPCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: "+reply+"\n\n")
+		case "/backend-api/wham/usage":
+			usageCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limit":{"allowed":true}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	_ = SaveCredentials(dir, &Credentials{AccessToken: "tok", AccountID: "acct-cf"})
+	h := NewWorkerHandler(Config{
+		AccountID:    "hv-cf-sync",
+		VolumeDir:    dir,
+		CodexBaseURL: srv.URL + "/backend-api/codex",
+		HTTPClient:   srv.Client(),
+	})
+	defer h.Close()
+
+	// 1. HTTP /models populates origin-scoped __cf_bm + _cfuvid and path-scoped __oailb.
+	recModels := httptest.NewRecorder()
+	h.handleModels(recModels, httptest.NewRequest(http.MethodGet, "/_internal/models?refresh=1", nil))
+	if recModels.Code != http.StatusOK {
+		t.Fatalf("models status=%d body=%s", recModels.Code, recModels.Body.String())
+	}
+
+	// 2. WS /responses handshake must receive __cf_bm + _cfuvid (HTTP -> WS), NOT models' __oailb,
+	//    and updates __cf_bm + captures responses' __oailb.
+	recWS := httptest.NewRecorder()
+	h.handleResponses(recWS, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"c1","input":"hi"}`)))
+	if recWS.Code != http.StatusOK {
+		t.Fatalf("ws status=%d body=%s", recWS.Code, recWS.Body.String())
+	}
+	if !strings.Contains(wsCookie, "__cf_bm=cf-from-models") || !strings.Contains(wsCookie, "_cfuvid=uvid-1") {
+		t.Fatalf("WS handshake missing HTTP Cloudflare cookies: %q", wsCookie)
+	}
+	if strings.Contains(wsCookie, "models-only-pin") {
+		t.Fatalf("path-scoped __oailb leaked from /models to /responses WS: %q", wsCookie)
+	}
+
+	// 3. HTTP /wham/usage receives WS-refreshed __cf_bm + _cfuvid (WS -> HTTP), NOT responses' __oailb.
+	recUsage := httptest.NewRecorder()
+	h.handleUsage(recUsage, httptest.NewRequest(http.MethodGet, "/_internal/usage", nil))
+	if recUsage.Code != http.StatusOK {
+		t.Fatalf("usage status=%d body=%s", recUsage.Code, recUsage.Body.String())
+	}
+	if !strings.Contains(usageCookie, "__cf_bm=cf-from-ws") || !strings.Contains(usageCookie, "_cfuvid=uvid-1") {
+		t.Fatalf("HTTP /wham/usage missing WS-refreshed Cloudflare cookies: %q", usageCookie)
+	}
+	if strings.Contains(usageCookie, "resp-ws-pin") {
+		t.Fatalf("path-scoped __oailb leaked from /responses to /wham/usage: %q", usageCookie)
+	}
+
+	// 4. HTTP /responses fallback receives BOTH WS-refreshed __cf_bm + _cfuvid AND responses' __oailb.
+	recHTTP := httptest.NewRecorder()
+	h.handleResponses(recHTTP, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"c2","input":"hi2"}`)))
+	if recHTTP.Code != http.StatusOK {
+		t.Fatalf("http fallback status=%d body=%s", recHTTP.Code, recHTTP.Body.String())
+	}
+	if !strings.Contains(respHTTPCookie, "__cf_bm=cf-from-ws") || !strings.Contains(respHTTPCookie, "__oailb=resp-ws-pin") {
+		t.Fatalf("HTTP /responses fallback missing synced cookies: %q", respHTTPCookie)
+	}
+}

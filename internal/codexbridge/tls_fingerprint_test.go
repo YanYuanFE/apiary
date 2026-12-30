@@ -467,6 +467,7 @@ func TestCodexUTLSEndToEndHTTP1AndWebSocketWithOrderedJSON(t *testing.T) {
 	wantKeys := []string{
 		"type",
 		"model",
+		"stream",
 		"instructions",
 		"input",
 		"tools",
@@ -474,7 +475,6 @@ func TestCodexUTLSEndToEndHTTP1AndWebSocketWithOrderedJSON(t *testing.T) {
 		"parallel_tool_calls",
 		"reasoning",
 		"store",
-		"stream",
 		"include",
 		"prompt_cache_key",
 		"client_metadata",

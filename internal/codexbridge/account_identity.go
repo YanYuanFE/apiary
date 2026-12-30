@@ -345,6 +345,10 @@ func escapeNonASCIIJSON(raw []byte) string {
 // It is active whenever the worker has an AccountID or InstallationID configured.
 // Callers must pass the returned body to both socketResponse and HTTP Do.
 func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte, cacheKey string) ([]byte, string) {
+	return h.applyCodexAccountIdentityWithOptions(req, body, cacheKey, true)
+}
+
+func (h *WorkerHandler) applyCodexAccountIdentityWithOptions(req *http.Request, body []byte, cacheKey string, synthesizeClientMetadata bool) ([]byte, string) {
 	installID := h.cfg.resolvedInstallationID()
 	if installID == "" {
 		return body, cacheKey
@@ -400,8 +404,8 @@ func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte
 		}
 	}
 
-	// Rewrite body prompt_cache_key and synthesize/normalize client_metadata.
-	rewrittenBody, changed := rewriteCodexBodyIdentity(body, namespace, installID, h.cfg.ClientKind, scopedSessionID, scopedThreadID, scopedWindowID)
+	// Rewrite body prompt_cache_key and synthesize/normalize client_metadata (skipped for raw probes).
+	rewrittenBody, changed := rewriteCodexBodyIdentity(body, namespace, installID, h.cfg.ClientKind, scopedSessionID, scopedThreadID, scopedWindowID, synthesizeClientMetadata)
 	if changed {
 		body = rewrittenBody
 		req.Body = io.NopCloser(bytes.NewReader(body))
@@ -414,7 +418,7 @@ func (h *WorkerHandler) applyCodexAccountIdentity(req *http.Request, body []byte
 	return body, scopedCacheKey
 }
 
-func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind, scopedSessionID, scopedThreadID, scopedWindowID string) ([]byte, bool) {
+func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind, scopedSessionID, scopedThreadID, scopedWindowID string, synthesizeClientMetadata bool) ([]byte, bool) {
 	if len(body) == 0 || namespace == "" {
 		return body, false
 	}
@@ -440,10 +444,15 @@ func rewriteCodexBodyIdentity(body []byte, namespace, installID, clientKind, sco
 		}
 	}
 
-	// Only normalize client_metadata when the caller already provided it on the HTTP body;
-	// WebSocket response.create frames synthesize missing client_metadata fields in socket.go
-	// so HTTP fallback and rawProbe never invent an unexpected top-level HTTP body parameter.
-	if cm, ok := m["client_metadata"].(map[string]any); ok && cm != nil {
+	// Official Codex v0.180.0 includes client_metadata on both HTTP and WS Responses requests
+	// (core/src/client.rs build_responses_request). Keep rawProbe minimal without synthesizing it.
+	cm, ok := m["client_metadata"].(map[string]any)
+	if (!ok || cm == nil) && synthesizeClientMetadata {
+		cm = make(map[string]any, 6)
+		m["client_metadata"] = cm
+		changed = true
+	}
+	if cm != nil {
 		for _, strippedKey := range []string{"workspaces", "client_name", "clientName"} {
 			if _, exists := cm[strippedKey]; exists {
 				delete(cm, strippedKey)

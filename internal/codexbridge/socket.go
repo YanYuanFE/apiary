@@ -145,6 +145,7 @@ func (h *WorkerHandler) socketResponse(req *http.Request, body []byte, scope str
 	header.Del("Content-Type")
 	header.Del("Accept")
 	header.Set("OpenAI-Beta", "responses_websockets=2026-02-06")
+	header.Set("x-responsesapi-include-timing-metrics", "true")
 	key := socketKey(socketDigest([]any{
 		req.URL.String(), scope, header.Get("Session-Id"), header.Get("Chatgpt-Account-Id"),
 		header.Get("Authorization"), header.Get("User-Agent"), header.Get("X-OpenAI-Subagent"),
@@ -542,10 +543,12 @@ func readSocketEvent(conn *websocket.Conn) ([]byte, socketEvent, error) {
 }
 
 // officialResponseCreateKeyOrder matches official Codex CLI's response.create wire key order
-// (locked in codex-proxy-rs tests/transport/websocket/fingerprint.rs).
+// (openai/codex rust-v0.180.0 codex-api/src/common.rs ResponseCreateWsRequest).
 var officialResponseCreateKeyOrder = []string{
 	"type",
 	"model",
+	"stream",
+	"service_tier",
 	"instructions",
 	"previous_response_id",
 	"input",
@@ -554,11 +557,14 @@ var officialResponseCreateKeyOrder = []string{
 	"parallel_tool_calls",
 	"reasoning",
 	"store",
-	"stream",
+	"stream_options",
 	"include",
 	"prompt_cache_key",
+	"prompt_cache_options",
+	"text",
 	"generate",
 	"client_metadata",
+	"access_programs",
 	"request_country",
 }
 

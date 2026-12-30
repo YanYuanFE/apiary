@@ -326,26 +326,73 @@ func TestCodexAccountIdentitySynthesizesOfficialClientMetadataAndHeaders(t *test
 				t.Fatalf("X-Codex-Window-Id = %q, want %q", got, wantWin)
 			}
 
+			cm, ok := gotBody["client_metadata"].(map[string]any)
+			if !ok || cm == nil {
+				t.Fatalf("expected synthesized client_metadata in upstream body")
+			}
+			if cm["x-codex-installation-id"] != installID ||
+				cm["originator"] != "codex_cli_rs" ||
+				cm["session_id"] != threadID ||
+				cm["thread_id"] != threadID ||
+				cm["x-codex-window-id"] != wantWin {
+				t.Fatalf("synthesized client_metadata mismatch: %+v", cm)
+			}
 			if useSocket {
-				cm, ok := gotBody["client_metadata"].(map[string]any)
-				if !ok || cm == nil {
-					t.Fatalf("expected synthesized client_metadata on WS response.create frame")
-				}
-				if cm["x-codex-installation-id"] != installID ||
-					cm["originator"] != "codex_cli_rs" ||
-					cm["session_id"] != threadID ||
-					cm["thread_id"] != threadID ||
-					cm["x-codex-window-id"] != wantWin {
-					t.Fatalf("synthesized WS client_metadata mismatch: %+v", cm)
-				}
 				if ts, _ := cm["x-codex-ws-stream-request-start-ms"].(string); ts == "" {
 					t.Fatalf("expected x-codex-ws-stream-request-start-ms on WS frame: %+v", cm)
 				}
-			} else if _, exists := gotBody["client_metadata"]; exists {
-				t.Fatalf("must not invent client_metadata on HTTP body when caller omitted it: %+v", gotBody["client_metadata"])
+				if got := gotHeader.Get("x-responsesapi-include-timing-metrics"); got != "true" {
+					t.Fatalf("expected x-responsesapi-include-timing-metrics=true on WS handshake, got %q", got)
+				}
+				if got := gotHeader.Get("x-codex-routing-hint"); got != "model=gpt-5.4" {
+					t.Fatalf("expected x-codex-routing-hint=model=gpt-5.4 on WS handshake, got %q", got)
+				}
+			} else {
+				if _, exists := cm["x-codex-ws-stream-request-start-ms"]; exists {
+					t.Fatalf("HTTP body must not include x-codex-ws-stream-request-start-ms: %+v", cm)
+				}
+				if got := gotHeader.Get("x-codex-routing-hint"); got != "model=gpt-5.4" {
+					t.Fatalf("expected x-codex-routing-hint=model=gpt-5.4 on HTTP request, got %q", got)
+				}
 			}
 		})
 	}
+
+	t.Run("rawProbe_does_not_invent_client_metadata_on_http", func(t *testing.T) {
+		var gotBody map[string]any
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if websocket.IsWebSocketUpgrade(r) {
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
+			rawBody, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(rawBody, &gotBody)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_probe\",\"status\":\"completed\",\"output\":[]}}\n\n"))
+		}))
+		defer upstream.Close()
+
+		dir := t.TempDir()
+		_ = SaveCredentials(dir, &Credentials{AccessToken: "tok-test", AccountID: "acct-probe"})
+		h := NewWorkerHandler(Config{
+			AccountID:    "hv-acc-probe",
+			VolumeDir:    dir,
+			CodexBaseURL: upstream.URL,
+			HTTPClient:   upstream.Client(),
+		})
+		defer h.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"input":"hi"}`))
+		req.Header.Set("X-Apiary-Raw-Probe", "1")
+		rec := httptest.NewRecorder()
+		h.handleResponses(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rawProbe status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if _, exists := gotBody["client_metadata"]; exists {
+			t.Fatalf("rawProbe must not invent client_metadata on HTTP body: %+v", gotBody["client_metadata"])
+		}
+	})
 }
 
 func TestScopeCodexFieldIDPrefixesAndOpaqueStrings(t *testing.T) {
